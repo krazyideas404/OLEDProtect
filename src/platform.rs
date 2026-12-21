@@ -21,6 +21,7 @@ pub struct WindowItemInfo {
     pub process_name: String,
     pub class_name: String,
     pub title: String,
+    #[allow(dead_code)]
     pub has_minimize_box: bool,
 }
 
@@ -158,8 +159,8 @@ mod win_impl {
     };
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE, XInputGetState};
@@ -172,13 +173,14 @@ mod win_impl {
         SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FindWindowW, GW_OWNER,
-        GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        HWND_MESSAGE, IsIconic, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
-        MessageBoxW, PostMessageW, RegisterClassW, SW_MINIMIZE, ShowWindowAsync, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_INPUT, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FLASHW_STOP, FLASHWINFO,
+        FindWindowW, FlashWindowEx, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, IsWindowVisible,
+        MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostMessageW, RegisterClassW,
+        SW_FORCEMINIMIZE, SW_MINIMIZE, SW_SHOWMINNOACTIVE, SetForegroundWindow, ShowWindowAsync,
+        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_INPUT, WNDCLASSW,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
     };
     use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 
@@ -395,6 +397,10 @@ mod win_impl {
         "Shell_InputSwitchTopLevelWindow",
         "EdgeUiInputTopWndClass",
         "DV2ControlHost",
+        "TaskListThumbnailWnd",
+        "ForegroundStaging",
+        "ApplicationFrameInputSinkWindow",
+        "Windows.UI.Input.InputSite.WindowClass",
     ];
 
     pub fn to_wide(s: &str) -> Vec<u16> {
@@ -1035,14 +1041,17 @@ mod win_impl {
                 if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                     return BOOL(1);
                 }
-                if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
-                    if !owner.0.is_null() {
-                        return BOOL(1);
-                    }
-                }
                 let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                 if (ex_style & WS_EX_TOOLWINDOW.0) != 0 || (ex_style & WS_EX_NOACTIVATE.0) != 0 {
                     return BOOL(1);
+                }
+                let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+                if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                    // Include owned windows that explicitly appear on the taskbar (WS_EX_APPWINDOW)
+                    // or whose owner is hidden (e.g., Steam Chat / Friends popouts & CEF apps).
+                    if !owner.0.is_null() && !is_app_window && IsWindowVisible(owner).as_bool() {
+                        return BOOL(1);
+                    }
                 }
                 if is_window_cloaked(hwnd) {
                     return BOOL(1);
@@ -1057,8 +1066,8 @@ mod win_impl {
                 }
                 let mut rect = RECT::default();
                 if GetWindowRect(hwnd, &mut rect).is_err()
-                    || (rect.right - rect.left) <= 1
-                    || (rect.bottom - rect.top) <= 1
+                    || (rect.right - rect.left) <= 10
+                    || (rect.bottom - rect.top) <= 10
                 {
                     return BOOL(1);
                 }
@@ -1117,8 +1126,101 @@ mod win_impl {
         state.matched
     }
 
+    fn stop_window_flash(hwnd: HWND) {
+        let fi = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_STOP,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        unsafe {
+            let _ = FlashWindowEx(&fi);
+        }
+    }
+
     pub fn minimize_window(handle: isize) -> bool {
-        unsafe { ShowWindowAsync(HWND(handle as *mut _), SW_MINIMIZE).as_bool() }
+        let hwnd = HWND(handle as *mut _);
+        stop_window_flash(hwnd);
+        unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool() }
+    }
+
+    /// Fallback minimizer for stubborn frameless CEF/Electron windows (e.g. Steam Chat)
+    /// that ignore standard `Win+M` / `SW_MINIMIZE` requests.
+    pub fn force_minimize_window(handle: isize) -> bool {
+        let hwnd = HWND(handle as *mut _);
+        stop_window_flash(hwnd);
+        unsafe {
+            let a = ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE).as_bool();
+            let b = ShowWindowAsync(hwnd, SW_FORCEMINIMIZE).as_bool();
+            a || b
+        }
+    }
+
+    /// Stops pending/flashing orange taskbar attention highlights (`FLASHW_TRAY`) on all
+    /// top-level app windows (including already-minimized windows like Steam Chat or Discord),
+    /// then focuses the desktop (`Progman`) and re-asserts taskbar auto-hide so Windows
+    /// cleanly slides the taskbar down (and closes any open Start/notification flyouts).
+    pub fn clear_taskbar_flashes_and_dismiss(dismiss_taskbar: bool) {
+        unsafe extern "system" fn stop_flash_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+            unsafe {
+                // Note: Minimized (IsIconic) taskbar windows still report IsWindowVisible == true.
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let cls = get_window_class(hwnd);
+                if is_shell_class(&cls) {
+                    return BOOL(1);
+                }
+                stop_window_flash(hwnd);
+            }
+            BOOL(1)
+        }
+
+        unsafe {
+            let _ = EnumWindows(Some(stop_flash_cb), LPARAM(0));
+
+            if dismiss_taskbar {
+                // Move focus cleanly to the desktop (dismisses Start Menu / taskbar focus
+                // without generating any synthetic mouse or keyboard input). Briefly attach
+                // to the current foreground thread so Windows allows SetForegroundWindow
+                // from the background tray process.
+                let progman = to_wide("Progman");
+                if let Ok(desk) = FindWindowW(PCWSTR(progman.as_ptr()), PCWSTR::null()) {
+                    if !desk.0.is_null() {
+                        let fg = GetForegroundWindow();
+                        let cur_tid = GetCurrentThreadId();
+                        let fg_tid = if !fg.0.is_null() {
+                            GetWindowThreadProcessId(fg, None)
+                        } else {
+                            0
+                        };
+                        let attached = fg_tid != 0
+                            && fg_tid != cur_tid
+                            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                        let _ = SetForegroundWindow(desk);
+                        if attached {
+                            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                        }
+                    }
+                }
+
+                // Re-assert ABS_AUTOHIDE on Shell_TrayWnd so Explorer slides the taskbar down
+                // once flashing alerts are cleared.
+                let tray = to_wide("Shell_TrayWnd");
+                if let Ok(tray_hwnd) = FindWindowW(PCWSTR(tray.as_ptr()), PCWSTR::null()) {
+                    if !tray_hwnd.0.is_null() {
+                        let mut abd = APPBARDATA {
+                            cbSize: size_of::<APPBARDATA>() as u32,
+                            hWnd: tray_hwnd,
+                            lParam: LPARAM(ABS_AUTOHIDE as isize),
+                            ..Default::default()
+                        };
+                        let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+                    }
+                }
+            }
+        }
     }
 
     pub fn try_shell_minimize_all() -> bool {
@@ -1215,6 +1317,10 @@ mod win_impl {
     pub fn minimize_window(_: isize) -> bool {
         false
     }
+    pub fn force_minimize_window(_: isize) -> bool {
+        false
+    }
+    pub fn clear_taskbar_flashes_and_dismiss(_: bool) {}
     pub fn try_shell_minimize_all() -> bool {
         false
     }

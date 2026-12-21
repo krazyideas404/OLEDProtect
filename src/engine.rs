@@ -34,6 +34,7 @@ pub struct MonitorEngine {
     pub has_minimized_current_idle: bool,
     pub is_manual_paused: bool,
     pub paused_until: Option<Instant>,
+    consecutive_audio_only_ticks: u32,
 }
 
 impl MonitorEngine {
@@ -51,6 +52,7 @@ impl MonitorEngine {
             has_minimized_current_idle: false,
             is_manual_paused: false,
             paused_until: None,
+            consecutive_audio_only_ticks: 0,
         };
         engine.load_config_if_changed();
         engine
@@ -175,8 +177,13 @@ impl MonitorEngine {
 
         let activity = self.evaluate_activity();
         if activity.is_exempt_active {
-            self.last_media_or_gamepad_time = Some(now);
-            self.has_minimized_current_idle = false;
+            if should_reset_idle_for_exemption(
+                &activity.reasons,
+                &mut self.consecutive_audio_only_ticks,
+            ) {
+                self.last_media_or_gamepad_time = Some(now);
+                self.has_minimized_current_idle = false;
+            }
             let summary = activity
                 .reasons
                 .iter()
@@ -186,6 +193,7 @@ impl MonitorEngine {
                 .join(", ");
             return format!("Exempt ({summary})");
         }
+        self.consecutive_audio_only_ticks = 0;
 
         let media_idle = self
             .last_media_or_gamepad_time
@@ -205,18 +213,17 @@ impl MonitorEngine {
                 || since_min >= f64::from(self.config.recheck_minimize_cooldown_seconds)
             {
                 let minimized = self.minimize_all_apps();
+                self.last_minimize_time = Some(now);
+                self.has_minimized_current_idle = true;
                 if minimized > 0 {
-                    self.last_minimize_time = Some(now);
-                    self.has_minimized_current_idle = true;
                     self.log(
                         "INFO",
                         &format!(
-                            "Idle for {effective_idle:.0}s -> minimized {minimized} window(s)."
+                            "Idle for {effective_idle:.0}s -> minimized {minimized} window(s) and cleared taskbar alerts."
                         ),
                     );
                     return "Protected (apps minimized)".to_string();
                 }
-                self.has_minimized_current_idle = true;
                 return "Protected (desktop clear)".to_string();
             }
             return "Protected (apps minimized)".to_string();
@@ -426,36 +433,115 @@ pub fn evaluate_activity_with_config(cfg: &AppConfig) -> ActivityReport {
     }
 }
 
+/// Returns `true` if active exemptions should reset `last_media_or_gamepad_time`.
+/// Brief single-poll notification sounds (e.g. a 0.5-second Steam/chat ping) defer
+/// minimization for one poll without wiping out a multi-minute idle countdown; sustained
+/// video/media audio (2+ consecutive polls) or any non-audio exemption resets immediately.
+fn should_reset_idle_for_exemption(
+    reasons: &[String],
+    consecutive_audio_only_ticks: &mut u32,
+) -> bool {
+    if reasons.is_empty() {
+        *consecutive_audio_only_ticks = 0;
+        return false;
+    }
+    let audio_only = reasons.iter().all(|r| r.starts_with("Audio("));
+    if audio_only {
+        *consecutive_audio_only_ticks = consecutive_audio_only_ticks.saturating_add(1);
+        *consecutive_audio_only_ticks >= 2
+    } else {
+        *consecutive_audio_only_ticks = 0;
+        true
+    }
+}
+
 pub fn minimize_all_apps_with_config(cfg: &AppConfig) -> usize {
     let visible = platform::get_visible_app_windows();
     let targets: Vec<WindowItemInfo> = visible
         .into_iter()
         .filter(|w| !name_in_list(&w.process_name, &cfg.never_minimize_processes))
         .collect();
-    if targets.is_empty() {
-        return 0;
-    }
 
     let mut count = 0usize;
-    if cfg.never_minimize_processes.is_empty() {
-        if platform::try_shell_minimize_all() {
-            count = targets.len();
-        }
-        thread::sleep(Duration::from_millis(150));
-        for w in platform::get_visible_app_windows() {
-            if w.has_minimize_box {
+    if !targets.is_empty() {
+        if cfg.never_minimize_processes.is_empty() {
+            if platform::try_shell_minimize_all() {
+                count = targets.len();
+            }
+            thread::sleep(Duration::from_millis(150));
+            // Sweep any remaining visible windows — including frameless/custom-chrome apps
+            // (Steam Chat, Discord, Spotify, GPUI) that omit WS_MINIMIZEBOX.
+            let remaining: Vec<WindowItemInfo> = platform::get_visible_app_windows();
+            for w in &remaining {
                 platform::minimize_window(w.handle);
                 if count == 0 {
                     count += 1;
                 }
             }
-        }
-    } else {
-        for w in &targets {
-            if w.has_minimize_box && platform::minimize_window(w.handle) {
-                count += 1;
+            if !remaining.is_empty() {
+                thread::sleep(Duration::from_millis(120));
+                for w in platform::get_visible_app_windows() {
+                    platform::force_minimize_window(w.handle);
+                }
+            }
+        } else {
+            for w in &targets {
+                if platform::minimize_window(w.handle) {
+                    count += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(120));
+            for w in platform::get_visible_app_windows() {
+                if !name_in_list(&w.process_name, &cfg.never_minimize_processes) {
+                    platform::force_minimize_window(w.handle);
+                }
             }
         }
     }
+
+    // Always clear pending/flashing orange taskbar attention icons (e.g. Steam chat messages)
+    // and dismiss taskbar focus to the desktop so Windows auto-hide slides the taskbar down cleanly.
+    let should_dismiss_taskbar = platform::get_taskbar_auto_hide();
+    platform::clear_taskbar_flashes_and_dismiss(should_dismiss_taskbar);
+
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_reset_idle_for_exemption;
+
+    #[test]
+    fn brief_notification_chime_does_not_reset_idle_timer() {
+        let mut streak = 0u32;
+        let chime = vec!["Audio(steamwebhelper:0.080)".to_string()];
+        // First single-poll audio hit defers this tick without wiping idle timer
+        assert!(!should_reset_idle_for_exemption(&chime, &mut streak));
+        assert_eq!(streak, 1);
+
+        // Next poll is silent -> streak clears
+        assert!(!should_reset_idle_for_exemption(&[], &mut streak));
+        assert_eq!(streak, 0);
+
+        // Sustained video playback across 2 consecutive polls DOES reset idle timer
+        let video = vec!["Audio(chrome:0.150)".to_string()];
+        assert!(!should_reset_idle_for_exemption(&video, &mut streak));
+        assert!(should_reset_idle_for_exemption(&video, &mut streak));
+        assert_eq!(streak, 2);
+    }
+
+    #[test]
+    fn non_audio_exemptions_reset_idle_immediately() {
+        let mut streak = 0u32;
+        let game = vec!["D3DFullscreen".to_string()];
+        assert!(should_reset_idle_for_exemption(&game, &mut streak));
+        assert_eq!(streak, 0);
+
+        let mixed = vec![
+            "Audio(obs64:0.050)".to_string(),
+            "Recording(obs64)".to_string(),
+        ];
+        assert!(should_reset_idle_for_exemption(&mixed, &mut streak));
+        assert_eq!(streak, 0);
+    }
 }
