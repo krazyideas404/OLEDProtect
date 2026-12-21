@@ -32,7 +32,9 @@ pub const RADIUS_CHIP: Pixels = px(6.0);
 
 // Motion timings (clamped to 0ms when OS reduced-motion is enabled)
 pub const DUR_HOVER_MS: u64 = 120;
+#[allow(dead_code)]
 pub const DUR_TOGGLE_MS: u64 = 170;
+#[allow(dead_code)]
 pub const DUR_EXPANDER_MS: u64 = 200;
 
 pub fn motion_duration(ms: u64, reduced_motion: bool) -> Duration {

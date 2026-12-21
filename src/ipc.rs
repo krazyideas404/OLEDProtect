@@ -52,13 +52,12 @@ pub fn runtime_state_path(app_dir: &Path) -> PathBuf {
 pub fn write_runtime_state(app_dir: &Path, state: &RuntimeState) {
     let path = runtime_state_path(app_dir);
     let tmp = app_dir.join("runtime_state.json.tmp");
-    if let Ok(json) = serde_json::to_string(state) {
-        if fs::write(&tmp, json).is_ok() {
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::remove_file(&path);
-                let _ = fs::rename(&tmp, &path);
-            }
-        }
+    if let Ok(json) = serde_json::to_string(state)
+        && fs::write(&tmp, json).is_ok()
+        && fs::rename(&tmp, &path).is_err()
+    {
+        let _ = fs::remove_file(&path);
+        let _ = fs::rename(&tmp, &path);
     }
 }
 
@@ -81,7 +80,7 @@ pub fn send_daemon_command(cmd: u32, wparam: usize) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, PostMessageW};
     use windows::core::PCWSTR;
 
     let wide: Vec<u16> = OsStr::new(TRAY_WND_CLASS)
@@ -90,22 +89,21 @@ pub fn send_daemon_command(cmd: u32, wparam: usize) -> bool {
         .collect();
     // SAFETY: `wide` is a valid null-terminated UTF-16 class name; PostMessageW takes scalar args only.
     unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR(wide.as_ptr()), PCWSTR::null()) {
-            if !hwnd.0.is_null() {
-                return PostMessageW(Some(hwnd), cmd, WPARAM(wparam), LPARAM(0)).is_ok();
-            }
+        if let Ok(hwnd) = FindWindowW(PCWSTR(wide.as_ptr()), PCWSTR::null())
+            && !hwnd.0.is_null()
+        {
+            return PostMessageW(Some(hwnd), cmd, WPARAM(wparam), LPARAM(0)).is_ok();
         }
         // Fallback: search message-only windows in case an older instance is running.
         let hwnd_msg = HWND((-3isize) as *mut core::ffi::c_void);
-        if let Ok(hwnd) = windows::Win32::UI::WindowsAndMessaging::FindWindowExW(
+        if let Ok(hwnd) = FindWindowExW(
             Some(hwnd_msg),
             None,
             PCWSTR(wide.as_ptr()),
             PCWSTR::null(),
-        ) {
-            if !hwnd.0.is_null() {
-                return PostMessageW(Some(hwnd), cmd, WPARAM(wparam), LPARAM(0)).is_ok();
-            }
+        ) && !hwnd.0.is_null()
+        {
+            return PostMessageW(Some(hwnd), cmd, WPARAM(wparam), LPARAM(0)).is_ok();
         }
     }
     false

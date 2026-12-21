@@ -8,6 +8,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct ActiveAudioSessionInfo {
+    #[allow(dead_code)]
     pub process_id: u32,
     pub process_name: String,
     pub peak_level: f32,
@@ -17,8 +18,10 @@ pub struct ActiveAudioSessionInfo {
 #[derive(Debug, Clone)]
 pub struct WindowItemInfo {
     pub handle: isize,
+    #[allow(dead_code)]
     pub process_id: u32,
     pub process_name: String,
+    #[allow(dead_code)]
     pub class_name: String,
     pub title: String,
     #[allow(dead_code)]
@@ -27,9 +30,12 @@ pub struct WindowItemInfo {
 
 #[derive(Debug, Clone)]
 pub struct ForegroundInfo {
+    #[allow(dead_code)]
     pub handle: isize,
+    #[allow(dead_code)]
     pub process_id: u32,
     pub process_name: String,
+    #[allow(dead_code)]
     pub class_name: String,
     pub title: String,
     pub is_fullscreen: bool,

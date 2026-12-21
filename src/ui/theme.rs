@@ -17,6 +17,7 @@ pub struct ThemePalette {
     pub bg_stage: Rgba,
     pub bg_card_top: Rgba,
     pub bg_card_bottom: Rgba,
+    #[allow(dead_code)]
     pub bg_card_recessed: Rgba,
     pub bg_row_hover: Rgba,
     pub bg_control: Rgba,
@@ -28,7 +29,9 @@ pub struct ThemePalette {
     pub bg_inspector: Rgba,
     pub bg_tooltip: Rgba,
     pub bg_modal_scrim: Rgba,
+    #[allow(dead_code)]
     pub bg_bottom_fade_start: Rgba,
+    #[allow(dead_code)]
     pub bg_bottom_fade_end: Rgba,
 
     // Specular & hairline borders

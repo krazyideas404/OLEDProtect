@@ -16,6 +16,7 @@ pub struct ActivityReport {
     pub is_exempt_active: bool,
     pub reasons: Vec<String>,
     pub notification_state: i32,
+    #[allow(dead_code)]
     pub execution_state: u32,
     pub foreground: Option<ForegroundInfo>,
     pub visible_windows: Vec<WindowItemInfo>,
@@ -120,17 +121,6 @@ impl MonitorEngine {
         }
     }
 
-    pub fn save_config(&mut self, mut updated: AppConfig) -> Result<(), String> {
-        updated.normalize();
-        updated.save_to_file(&self.config_path)?;
-        self.config = updated;
-        self.config_last_write = fs::metadata(&self.config_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        self.log("INFO", "Saved updated config.json from Settings UI.");
-        Ok(())
-    }
-
     pub fn pause_for_hours(&mut self, hours: u64) {
         self.is_manual_paused = true;
         self.paused_until = Some(Instant::now() + Duration::from_secs(hours * 3600));
@@ -148,10 +138,6 @@ impl MonitorEngine {
 
     pub fn evaluate_activity(&self) -> ActivityReport {
         evaluate_activity_with_config(&self.config)
-    }
-
-    pub fn minimize_all_apps(&self) -> usize {
-        minimize_all_apps_with_config(&self.config)
     }
 
     /// Executes a window sweep and records the timestamp and minimized window count
