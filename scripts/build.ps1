@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-    Compiles src\OledProtect.cs into OledProtect.exe using Windows' built-in .NET Framework 4.x C# compiler.
-    Zero external SDKs, Visual Studio, or NuGet packages required.
+    Builds the native Windows Rust + GPUI StillGuard.exe release binary via Cargo.
 #>
 [CmdletBinding()]
 param(
@@ -12,63 +11,63 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
-$SourcePath = Join-Path $RootDir "src\OledProtect.cs"
-$OutputPath = Join-Path $RootDir "OledProtect.exe"
+$ManifestPath = Join-Path $RootDir "Cargo.toml"
+$OutputPath = Join-Path $RootDir "StillGuard.exe"
 
-if (-not (Test-Path -LiteralPath $SourcePath)) {
-    throw "Source file not found: $SourcePath"
+if (-not (Test-Path -LiteralPath $ManifestPath)) {
+    throw "Cargo.toml not found at: $ManifestPath"
 }
 
-# Dynamically locate Windows' built-in .NET Framework 4.x C# compiler (no hardcoded drive letters)
-$winDir = [Environment]::GetFolderPath("Windows")
-if ([string]::IsNullOrWhiteSpace($winDir)) { $winDir = $env:WINDIR }
-
-$cscCandidates = @(
-    (Join-Path $winDir "Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
-    (Join-Path $winDir "Microsoft.NET\Framework\v4.0.30319\csc.exe")
-)
-$csc = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if (-not $csc) {
-    throw "Could not find Windows' built-in C# compiler (csc.exe under Microsoft.NET\Framework*\v4.0.30319). Ensure .NET Framework 4.x is enabled."
+# Dynamically locate Cargo (either on PATH or under %USERPROFILE%\.cargo\bin)
+$cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+$cargoExe = if ($null -ne $cargoCmd) { $cargoCmd.Source } else { $null }
+if ([string]::IsNullOrWhiteSpace($cargoExe)) {
+    $fallbackCargo = Join-Path ([Environment]::GetFolderPath("UserProfile")) ".cargo\bin\cargo.exe"
+    if (Test-Path -LiteralPath $fallbackCargo) {
+        $cargoExe = $fallbackCargo
+    }
+}
+if ([string]::IsNullOrWhiteSpace($cargoExe)) {
+    throw "Rust / Cargo was not found on PATH. Install the Rust MSVC toolchain from https://rustup.rs (with Visual Studio C++ Build Tools), then re-run Build.bat — or download a prebuilt StillGuard.exe from GitHub Releases."
 }
 
-# Stop any running StillGuard (OledProtect.exe) instance before rebuilding in place
-$running = @(Get-Process -Name "OledProtect" -ErrorAction SilentlyContinue)
-$wasRunning = ($running.Count -gt 0)
-if ($wasRunning) {
-    Write-Host "Stopping running StillGuard (OledProtect.exe) before rebuild..." -ForegroundColor Yellow
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+# Stop any running StillGuard (or legacy OledProtect) instance that might lock the output binary
+$runningStillGuard = @(Get-Process -Name "StillGuard" -ErrorAction SilentlyContinue)
+$runningLegacy = @(Get-Process -Name "OledProtect" -ErrorAction SilentlyContinue)
+$wasRunning = ($runningStillGuard.Count -gt 0)
+
+if ($runningStillGuard.Count -gt 0 -or $runningLegacy.Count -gt 0) {
+    Write-Host "Stopping running StillGuard processes before build..." -ForegroundColor Yellow
+    $runningStillGuard | Stop-Process -Force -ErrorAction SilentlyContinue
+    $runningLegacy | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 350
 }
 
-Write-Host "Building StillGuard (OledProtect.exe) from src\OledProtect.cs..." -ForegroundColor Cyan
-
-$argsList = @(
-    "/nologo",
-    "/target:winexe",
-    "/optimize+",
-    "/platform:anycpu",
-    "/out:$OutputPath",
-    "/reference:System.dll",
-    "/reference:System.Core.dll",
-    "/reference:System.Drawing.dll",
-    "/reference:System.Windows.Forms.dll",
-    "/reference:System.Web.Extensions.dll",
-    $SourcePath
-)
-
-& $csc @argsList
-if ($LASTEXITCODE -ne 0) {
-    throw "Compilation failed with exit code $LASTEXITCODE."
+Write-Host "Building native Rust + GPUI StillGuard.exe (release profile)..." -ForegroundColor Cyan
+Push-Location -LiteralPath $RootDir
+try {
+    & $cargoExe build --release
+    if ($LASTEXITCODE -ne 0) {
+        throw "Cargo build failed with exit code $LASTEXITCODE."
+    }
+}
+finally {
+    Pop-Location
 }
 
+$builtBinary = Join-Path $RootDir "target\release\StillGuard.exe"
+if (-not (Test-Path -LiteralPath $builtBinary)) {
+    throw "Expected compiled binary not found at: $builtBinary"
+}
+
+Copy-Item -LiteralPath $builtBinary -Destination $OutputPath -Force
 $fi = Get-Item -LiteralPath $OutputPath
-Write-Host ("Build succeeded: {0} ({1:N1} KB)" -f $OutputPath, ($fi.Length / 1KB)) -ForegroundColor Green
+Write-Host ("Build succeeded: {0} ({1:N2} MB)" -f $OutputPath, ($fi.Length / 1MB)) -ForegroundColor Green
 
 if ($RestartIfRunning -and $wasRunning) {
     Start-Process -FilePath $OutputPath -WorkingDirectory $RootDir
     Write-Host "Restarted StillGuard in the background." -ForegroundColor Cyan
 }
 elseif ($wasRunning) {
-    Write-Host "Note: StillGuard was stopped for the rebuild. Run Install.bat or double-click OledProtect.exe to restart it." -ForegroundColor Gray
+    Write-Host "Note: StillGuard was stopped for the build. Run Install.bat or launch StillGuard.exe to restart it." -ForegroundColor Gray
 }

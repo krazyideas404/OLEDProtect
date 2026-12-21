@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Shows current StillGuard status, taskbar auto-hide state, scheduled task state,
-    and runs OledProtect.exe --dry-run diagnostics.
+    Shows StillGuard installation status, Windows boot auto-start state, taskbar auto-hide state,
+    running daemon status, and executes StillGuard.exe --dry-run live diagnostics.
 #>
 [CmdletBinding()]
 param()
@@ -9,12 +9,20 @@ param()
 Set-StrictMode -Version Latest
 
 $RootDir = Split-Path -Parent $PSScriptRoot
-$TaskName = "OLED_Protection_AutoMinimize"
-$ExePath = Join-Path $RootDir "OledProtect.exe"
+$InstallDir = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Programs\StillGuard"
+$InstalledExe = Join-Path $InstallDir "StillGuard.exe"
+$LocalExe = Join-Path $RootDir "StillGuard.exe"
 $BuildScript = Join-Path $PSScriptRoot "build.ps1"
 $TaskbarScript = Join-Path $PSScriptRoot "set_taskbar_autohide.ps1"
 
 Write-Host "=== StillGuard Status ===" -ForegroundColor Cyan
+
+$isInstalled = Test-Path -LiteralPath $InstalledExe
+Write-Host ("Installation      : {0}" -f $(if ($isInstalled) { "Installed ($InstallDir)" } else { "Portable / Not installed (run Install.bat)" })) -ForegroundColor $(if ($isInstalled) { "Green" } else { "Yellow" })
+
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\StillGuard"
+$hasAppsEntry = Test-Path -LiteralPath $uninstallKey
+Write-Host ("Installed Apps UI : {0}" -f $(if ($hasAppsEntry) { "Registered (Settings -> Apps -> Installed Apps)" } else { "Not registered" })) -ForegroundColor $(if ($hasAppsEntry) { "Green" } else { "Gray" })
 
 if (Test-Path -LiteralPath $TaskbarScript) {
     $autoHide = [bool](& $TaskbarScript -Status)
@@ -22,20 +30,22 @@ if (Test-Path -LiteralPath $TaskbarScript) {
 }
 
 $task = $null
-try { $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
+try { $task = Get-ScheduledTask -TaskName "StillGuard_AutoStart" -ErrorAction SilentlyContinue } catch { }
 if ($null -ne $task) {
-    Write-Host ("Scheduled Task    : Installed (State: {0})" -f $task.State) -ForegroundColor Green
-    $taskExe = $null
-    try { $taskExe = $task.Actions[0].Execute } catch { }
-    if (-not [string]::IsNullOrWhiteSpace($taskExe) -and ($taskExe -ine $ExePath)) {
-        Write-Host ("  Note            : Task points to '{0}'. Re-run Install.bat if you moved this folder." -f $taskExe) -ForegroundColor Yellow
-    }
+    Write-Host ("Start at Logon    : Enabled (StillGuard_AutoStart, State: {0})" -f $task.State) -ForegroundColor Green
 }
 else {
-    Write-Host "Scheduled Task    : Not installed (run Install.bat to enable at logon)" -ForegroundColor Yellow
+    $legacy = $null
+    try { $legacy = Get-ScheduledTask -TaskName "OLED_Protection_AutoMinimize" -ErrorAction SilentlyContinue } catch { }
+    if ($null -ne $legacy) {
+        Write-Host "Start at Logon    : Legacy task found (OLED_Protection_AutoMinimize) — run Install.bat to upgrade" -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "Start at Logon    : Disabled (enable in Settings -> System & Startup, or run Install.bat)" -ForegroundColor Yellow
+    }
 }
 
-$procs = @(Get-Process -Name "OledProtect" -ErrorAction SilentlyContinue)
+$procs = @(Get-Process -Name "StillGuard" -ErrorAction SilentlyContinue)
 if ($procs.Count -gt 0) {
     $pids = ($procs | ForEach-Object { $_.Id }) -join ", "
     Write-Host ("Background App    : Running (PID: {0})" -f $pids) -ForegroundColor Green
@@ -44,11 +54,13 @@ else {
     Write-Host "Background App    : Not running" -ForegroundColor Yellow
 }
 
-if (-not (Test-Path -LiteralPath $ExePath)) {
+$exeToRun = if ($isInstalled) { $InstalledExe } else { $LocalExe }
+if (-not (Test-Path -LiteralPath $exeToRun)) {
     Write-Host ""
-    Write-Host "OledProtect.exe has not been built yet. Building from src\OledProtect.cs..." -ForegroundColor Yellow
+    Write-Host "StillGuard.exe has not been built yet. Building from Rust sources..." -ForegroundColor Yellow
     & $BuildScript
+    $exeToRun = $LocalExe
 }
 
 Write-Host ""
-& $ExePath --dry-run | Out-Host
+& $exeToRun --dry-run | Out-Host
