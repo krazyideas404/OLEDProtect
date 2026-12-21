@@ -522,7 +522,7 @@ mod win_impl {
             let Ok(hmod) = GetModuleHandleW(PCWSTR(module_name.as_ptr())) else {
                 return true;
             };
-            let Some(proc) = GetProcAddress(hmod, PCSTR(b"RtlGetVersion\0".as_ptr())) else {
+            let Some(proc) = GetProcAddress(hmod, PCSTR(c"RtlGetVersion".as_ptr().cast::<u8>())) else {
                 return true;
             };
             let rtl_get_version: RtlGetVersionFn =
