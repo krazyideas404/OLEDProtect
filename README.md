@@ -32,7 +32,7 @@ StillGuard compiles to a single native Windows executable (`StillGuard.exe`) wit
 
 ### When Minimization Is Deferred (Smart Exemptions)
 Auto-minimize pauses **only** while you are:
-1. **Working / Not Idle** — Active mouse or keyboard input (`GetLastInputInfo`).
+1. **Working / Not Idle** — Active mouse or keyboard input tracked via **Win32 Raw Input (`WM_INPUT` + `RIDEV_INPUTSINK`)**, automatically filtering out phantom 0-pixel HID packets, ±1–3 px optical mouse micro-jitter, USB hub/controller HID spam, and injected keep-awake signals that normally break Windows' `GetLastInputInfo()`.
 2. **Gaming** — Xbox/XInput controllers (`XInputGetState`), PlayStation DualSense/DS4, Switch Pro, wheels, or flight sticks (`winmm.dll` `joyGetPosEx` with analog stick deadzone filtering so stick drift never defeats protection), fullscreen Direct3D games (`SHQueryUserNotificationState`), or visible game windows producing audio.
 3. **Watching Videos / Streams with Volume** — A visible (non-minimized) video player or browser window producing audible sound (Core Audio / WASAPI `IAudioMeterInformation` across all active render devices). Muted or paused videos still minimize after the idle timeout; brief quiet scenes inside a movie won't cause false triggers.
 4. **On a Video/Voice Call** — Active webcam or microphone usage (via Windows `ConsentStore`, ignoring always-on mic utilities like NVIDIA Broadcast, Krisp, Voicemeeter, SteelSeries Sonar, WaveLink).

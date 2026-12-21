@@ -34,14 +34,104 @@ pub struct ForegroundInfo {
     pub is_fullscreen: bool,
 }
 
+/// Stateful filter that separates genuine human mouse/keyboard activity from
+/// phantom 0-pixel synthetic moves, 1-3 px optical mouse jitter, vendor HID spam,
+/// and software-injected keep-awake keystrokes.
+#[derive(Debug, Default)]
+pub struct RawInputFilter {
+    acc_dx: i32,
+    acc_dy: i32,
+    last_rel_ms: u64,
+    last_abs: Option<(i32, i32)>,
+}
+
+impl RawInputFilter {
+    pub const REL_THRESHOLD_PX: i32 = 4;
+    pub const ABS_THRESHOLD_UNITS: i32 = 16;
+    pub const ACCUM_WINDOW_MS: u64 = 600;
+
+    /// Returns `true` if a raw mouse packet represents genuine human activity.
+    pub fn accept_mouse(
+        &mut self,
+        now_ms: u64,
+        button_flags: u16,
+        is_absolute: bool,
+        dx_or_x: i32,
+        dy_or_y: i32,
+    ) -> bool {
+        if button_flags != 0 {
+            self.acc_dx = 0;
+            self.acc_dy = 0;
+            self.last_rel_ms = now_ms;
+            return true;
+        }
+
+        if is_absolute {
+            let prev = self.last_abs;
+            self.last_abs = Some((dx_or_x, dy_or_y));
+            if let Some((px, py)) = prev {
+                let dist = (dx_or_x - px).abs() + (dy_or_y - py).abs();
+                return dist >= Self::ABS_THRESHOLD_UNITS;
+            }
+            return false;
+        }
+
+        // Relative movement: ignore 0-pixel phantom packets completely
+        if dx_or_x == 0 && dy_or_y == 0 {
+            return false;
+        }
+
+        if now_ms.saturating_sub(self.last_rel_ms) > Self::ACCUM_WINDOW_MS {
+            self.acc_dx = 0;
+            self.acc_dy = 0;
+        }
+        self.last_rel_ms = now_ms;
+        self.acc_dx = self.acc_dx.saturating_add(dx_or_x);
+        self.acc_dy = self.acc_dy.saturating_add(dy_or_y);
+
+        if self.acc_dx.abs() + self.acc_dy.abs() >= Self::REL_THRESHOLD_PX {
+            self.acc_dx = 0;
+            self.acc_dy = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if a raw keyboard packet represents genuine human activity.
+    pub fn accept_keyboard(vkey: u16, is_key_up: bool, is_injected: bool) -> bool {
+        // Ignore key-release events so spurious/stuck break packets never reset idle
+        if is_key_up {
+            return false;
+        }
+        // Ignore null or vendor dummy HID virtual keys
+        if vkey == 0 || vkey == 0xFF {
+            return false;
+        }
+        // Ignore software-injected keep-awake keys (F13-F24, standalone Shift/Ctrl/Alt/NumLock/ScrollLock)
+        if is_injected
+            && ((0x7C..=0x87).contains(&vkey)
+                || matches!(vkey, 0x10 | 0x11 | 0x12 | 0x90 | 0x91 | 0xA0..=0xA5))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::*;
+    use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::process::Command;
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Once, OnceLock, mpsc};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{
+        CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -60,6 +150,7 @@ mod win_impl {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_VALUE_TYPE, RegCloseKey,
@@ -72,20 +163,222 @@ mod win_impl {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE, XInputGetState};
+    use windows::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+        RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    };
     use windows::Win32::UI::Shell::{
         ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
         SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION,
-        MB_OK, MessageBoxW, PostMessageW, SW_MINIMIZE, ShowWindowAsync, WM_COMMAND,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FindWindowW, GW_OWNER,
+        GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        HWND_MESSAGE, IsIconic, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
+        MessageBoxW, PostMessageW, RegisterClassW, SW_MINIMIZE, ShowWindowAsync, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_INPUT, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
     };
     use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 
     const JOY_RETURNALL: u32 = 0x0000_00FF;
+
+    static START_RAW_TRACKER: Once = Once::new();
+    static TRACKER_EPOCH: OnceLock<Instant> = OnceLock::new();
+    static TRACKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LAST_REAL_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+    static FILTERED_PHANTOM_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_CURSOR_PACKED: AtomicU64 = AtomicU64::new(0);
+    static HAS_CURSOR_SNAPSHOT: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static RAW_FILTER: RefCell<RawInputFilter> = RefCell::new(RawInputFilter::default());
+    }
+
+    fn elapsed_since_epoch_ms() -> u64 {
+        let epoch = TRACKER_EPOCH.get_or_init(Instant::now);
+        epoch.elapsed().as_millis() as u64
+    }
+
+    fn sync_cursor_snapshot() {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            LAST_CURSOR_PACKED.store(pack_cursor(pt), Ordering::Release);
+            HAS_CURSOR_SNAPSHOT.store(true, Ordering::Release);
+        }
+    }
+
+    fn mark_real_input_now() {
+        LAST_REAL_INPUT_MS.store(elapsed_since_epoch_ms(), Ordering::Release);
+        sync_cursor_snapshot();
+    }
+
+    fn pack_cursor(pt: POINT) -> u64 {
+        ((pt.x as u32 as u64) << 32) | (pt.y as u32 as u64)
+    }
+
+    fn unpack_cursor(packed: u64) -> (i32, i32) {
+        ((packed >> 32) as u32 as i32, (packed & 0xFFFF_FFFF) as u32 as i32)
+    }
+
+    fn poll_cursor_delta_and_mark() {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let packed = pack_cursor(pt);
+        if !HAS_CURSOR_SNAPSHOT.swap(true, Ordering::AcqRel) {
+            LAST_CURSOR_PACKED.store(packed, Ordering::Release);
+            return;
+        }
+        let prev_packed = LAST_CURSOR_PACKED.load(Ordering::Acquire);
+        let (px, py) = unpack_cursor(prev_packed);
+        let dist = (pt.x - px).abs() + (pt.y - py).abs();
+        if dist >= RawInputFilter::REL_THRESHOLD_PX {
+            LAST_CURSOR_PACKED.store(packed, Ordering::Release);
+            mark_real_input_now();
+        }
+    }
+
+    unsafe extern "system" fn raw_input_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_INPUT {
+            let mut raw = RAWINPUT::default();
+            let mut size = size_of::<RAWINPUT>() as u32;
+            let res = unsafe {
+                GetRawInputData(
+                    HRAWINPUT(lparam.0 as *mut core::ffi::c_void),
+                    RID_INPUT,
+                    Some((&mut raw as *mut RAWINPUT).cast()),
+                    &mut size,
+                    size_of::<RAWINPUTHEADER>() as u32,
+                )
+            };
+            if res != u32::MAX && res >= size_of::<RAWINPUTHEADER>() as u32 {
+                let now_ms = elapsed_since_epoch_ms();
+                if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                    let mouse = unsafe { raw.data.mouse };
+                    let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+                    let is_abs = (mouse.usFlags.0 & 1) != 0;
+                    let accepted = RAW_FILTER.with(|cell| {
+                        cell.borrow_mut().accept_mouse(
+                            now_ms,
+                            btn_flags,
+                            is_abs,
+                            mouse.lLastX,
+                            mouse.lLastY,
+                        )
+                    });
+                    if accepted {
+                        mark_real_input_now();
+                    } else {
+                        FILTERED_PHANTOM_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+                    let kb = unsafe { raw.data.keyboard };
+                    let is_key_up = (kb.Flags & 1) != 0;
+                    let is_injected = raw.header.hDevice.0.is_null();
+                    if RawInputFilter::accept_keyboard(kb.VKey, is_key_up, is_injected) {
+                        mark_real_input_now();
+                    } else if !is_key_up {
+                        FILTERED_PHANTOM_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Starts the dedicated background Win32 Raw Input message-only sink so StillGuard
+    /// tracks genuine mouse/keyboard input and ignores phantom 0-pixel / HID spam that
+    /// defeats Windows' GetLastInputInfo(). Safe to call multiple times.
+    pub fn start_real_input_tracker() {
+        START_RAW_TRACKER.call_once(|| {
+            let _ = TRACKER_EPOCH.get_or_init(Instant::now);
+            LAST_REAL_INPUT_MS.store(0, Ordering::Release);
+            poll_cursor_delta_and_mark();
+
+            let (tx, rx) = mpsc::sync_channel::<bool>(1);
+            let _ = std::thread::Builder::new()
+                .name("stillguard-raw-input".to_string())
+                .spawn(move || unsafe {
+                    let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+                    let class_name = to_wide("StillGuardRawInputSinkWnd");
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(raw_input_wnd_proc),
+                        hInstance: hinst,
+                        lpszClassName: PCWSTR(class_name.as_ptr()),
+                        ..Default::default()
+                    };
+                    let _ = RegisterClassW(&wc);
+
+                    let hwnd = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(class_name.as_ptr()),
+                        WINDOW_STYLE::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        Some(hinst),
+                        None,
+                    );
+
+                    let Ok(hwnd) = hwnd else {
+                        let _ = tx.send(false);
+                        return;
+                    };
+
+                    let devices = [
+                        RAWINPUTDEVICE {
+                            usUsagePage: 0x01,
+                            usUsage: 0x02, // Mouse
+                            dwFlags: RIDEV_INPUTSINK,
+                            hwndTarget: hwnd,
+                        },
+                        RAWINPUTDEVICE {
+                            usUsagePage: 0x01,
+                            usUsage: 0x06, // Keyboard
+                            dwFlags: RIDEV_INPUTSINK,
+                            hwndTarget: hwnd,
+                        },
+                    ];
+
+                    let ok =
+                        RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok();
+                    TRACKER_ACTIVE.store(ok, Ordering::Release);
+                    let _ = tx.send(ok);
+                    if !ok {
+                        return;
+                    }
+
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                });
+
+            let _ = rx.recv_timeout(Duration::from_millis(250));
+        });
+    }
+
+    pub fn is_raw_input_tracker_active() -> bool {
+        TRACKER_ACTIVE.load(Ordering::Acquire)
+    }
+
+    pub fn get_filtered_phantom_input_count() -> u64 {
+        FILTERED_PHANTOM_COUNT.load(Ordering::Relaxed)
+    }
 
     const STUCK_RECTS_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3";
@@ -119,7 +412,10 @@ mod win_impl {
         }
     }
 
-    pub fn get_input_idle_seconds() -> f64 {
+    /// Raw Windows OS idle time reported by `GetLastInputInfo`.
+    /// Note: Some USB HID hubs, controllers, or keep-awake tools reset this every ~50ms
+    /// even when the user isn't touching mouse or keyboard.
+    pub fn get_os_last_input_seconds() -> f64 {
         unsafe {
             let mut lii = LASTINPUTINFO {
                 cbSize: size_of::<LASTINPUTINFO>() as u32,
@@ -129,9 +425,24 @@ mod win_impl {
                 return 0.0;
             }
             let now = GetTickCount();
-            let elapsed_ms = now.wrapping_sub(lii.dwTime);
-            f64::from(elapsed_ms) / 1000.0
+            let diff = now.wrapping_sub(lii.dwTime) as i32;
+            if diff <= 0 {
+                return 0.0;
+            }
+            f64::from(diff) / 1000.0
         }
+    }
+
+    /// Filtered real-input idle seconds using Win32 Raw Input (mouse + keyboard) + cursor
+    /// movement fallback when the Raw Input sink is active, falling back to `GetLastInputInfo`.
+    pub fn get_input_idle_seconds() -> f64 {
+        if TRACKER_ACTIVE.load(Ordering::Acquire) {
+            poll_cursor_delta_and_mark();
+            let now_ms = elapsed_since_epoch_ms();
+            let last_ms = LAST_REAL_INPUT_MS.load(Ordering::Acquire);
+            return (now_ms.saturating_sub(last_ms) as f64) / 1000.0;
+        }
+        get_os_last_input_seconds()
     }
 
     pub struct ControllerTracker {
@@ -856,6 +1167,16 @@ mod win_impl {
     }
 
     pub fn attach_parent_console() {}
+    pub fn start_real_input_tracker() {}
+    pub fn is_raw_input_tracker_active() -> bool {
+        false
+    }
+    pub fn get_filtered_phantom_input_count() -> u64 {
+        0
+    }
+    pub fn get_os_last_input_seconds() -> f64 {
+        0.0
+    }
     pub fn get_input_idle_seconds() -> f64 {
         0.0
     }
@@ -903,3 +1224,55 @@ mod win_impl {
 }
 
 pub use win_impl::*;
+
+#[cfg(test)]
+mod tests {
+    use super::RawInputFilter;
+
+    #[test]
+    fn mouse_filter_ignores_zero_pixel_and_micro_jitter() {
+        let mut f = RawInputFilter::default();
+        // Repeated 0-pixel phantom packets never trigger activity
+        for t in (0..5000).step_by(50) {
+            assert!(!f.accept_mouse(t, 0, false, 0, 0));
+        }
+        // Alternating +1 / -1 optical jitter cancels out and never triggers activity
+        for i in 0..20u64 {
+            let dx = if i % 2 == 0 { 1 } else { -1 };
+            assert!(!f.accept_mouse(5000 + i * 50, 0, false, dx, 0));
+        }
+        // Real deliberate movement >= 4px triggers immediately
+        assert!(f.accept_mouse(7000, 0, false, 3, 2));
+        // Any mouse button click or wheel triggers immediately even with 0px delta
+        assert!(f.accept_mouse(7100, 0x0001, false, 0, 0));
+    }
+
+    #[test]
+    fn mouse_filter_resets_small_drift_after_window() {
+        let mut f = RawInputFilter::default();
+        assert!(!f.accept_mouse(1000, 0, false, 2, 0));
+        // More than 600ms later, small drift resets instead of accumulating indefinitely
+        assert!(!f.accept_mouse(2000, 0, false, 2, 0));
+        // Continuous movement within 600ms accumulates and triggers
+        assert!(f.accept_mouse(2100, 0, false, 2, 0));
+    }
+
+    #[test]
+    fn keyboard_filter_ignores_phantom_and_keep_awake_keys() {
+        // Key-up never triggers
+        assert!(!RawInputFilter::accept_keyboard(0x41, true, false));
+        // Dummy/vendor virtual keys never trigger
+        assert!(!RawInputFilter::accept_keyboard(0, false, false));
+        assert!(!RawInputFilter::accept_keyboard(0xFF, false, false));
+        // Software-injected keep-awake keys (F15, Shift, ScrollLock) ignored
+        assert!(!RawInputFilter::accept_keyboard(0x7E, false, true));
+        assert!(!RawInputFilter::accept_keyboard(0x10, false, true));
+        assert!(!RawInputFilter::accept_keyboard(0x91, false, true));
+        // Real hardware typing triggers
+        assert!(RawInputFilter::accept_keyboard(0x41, false, false)); // 'A'
+        assert!(RawInputFilter::accept_keyboard(0x0D, false, false)); // Enter
+        assert!(RawInputFilter::accept_keyboard(0x10, false, false)); // Physical Shift
+        // Remote desktop real typing triggers
+        assert!(RawInputFilter::accept_keyboard(0x41, false, true));
+    }
+}

@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - rust-gpui
     tags:
       - "v*"
   pull_request:

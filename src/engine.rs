@@ -262,6 +262,14 @@ impl MonitorEngine {
             }
         );
         println!("Current Input Idle : {input_idle:.1}s");
+        println!(
+            "Idle Tracker Mode  : {}",
+            if platform::is_raw_input_tracker_active() {
+                "Win32 Raw Input (phantom/jitter filtered)"
+            } else {
+                "OS GetLastInputInfo (one-shot dry-run; daemon uses filtered Raw Input)"
+            }
+        );
         println!("Controller Active  : {controller}");
         println!("Exempt Active      : {}", report.is_exempt_active);
         if !report.reasons.is_empty() {

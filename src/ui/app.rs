@@ -271,8 +271,10 @@ pub struct StillGuardView {
     // Cached running processes/windows for visual App Picker
     running_apps: BTreeMap<String, String>,
 
-    // Live diagnostics snapshot (updated every 2s via GPUI async executor)
+    // Live diagnostics snapshot (updated every 1s via GPUI async executor)
     live_idle_secs: f64,
+    live_os_idle_secs: f64,
+    filtered_phantom_count: u64,
     live_report: ActivityReport,
     live_taskbar: bool,
     status_toast: Option<String>,
@@ -298,13 +300,15 @@ impl StillGuardView {
         let startup_enabled = installer::is_startup_enabled();
         let is_installed_app = installer::is_installed();
         let live_idle_secs = platform::get_input_idle_seconds();
+        let live_os_idle_secs = platform::get_os_last_input_seconds();
+        let filtered_phantom_count = platform::get_filtered_phantom_input_count();
         let live_report = evaluate_activity_with_config(&working);
         let running_apps = Self::scan_running_apps();
 
-        // Spawn 2-second background refresh loop for "Now Protecting" capsule & Live Diagnostics
+        // Spawn 1-second background refresh loop for "Now Protecting" capsule & Live Diagnostics
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = this.update(cx, |view, cx| {
                     view.refresh_live_snapshot();
                     cx.notify();
@@ -334,6 +338,8 @@ impl StillGuardView {
             rule_add_input: String::new(),
             running_apps,
             live_idle_secs,
+            live_os_idle_secs,
+            filtered_phantom_count,
             live_report,
             live_taskbar: taskbar_auto_hide,
             status_toast: None,
@@ -377,6 +383,8 @@ impl StillGuardView {
 
     fn refresh_live_snapshot(&mut self) {
         self.live_idle_secs = platform::get_input_idle_seconds();
+        self.live_os_idle_secs = platform::get_os_last_input_seconds();
+        self.filtered_phantom_count = platform::get_filtered_phantom_input_count();
         self.live_report = evaluate_activity_with_config(&self.working);
         self.live_taskbar = platform::get_taskbar_auto_hide();
         self.is_installed_app = installer::is_installed();
@@ -2931,8 +2939,31 @@ impl StillGuardView {
             )
             .into_any_element();
 
+        let os_phantom_detected =
+            self.live_idle_secs >= 3.0 && self.live_os_idle_secs < 1.5;
+        let signal_text = if !platform::is_raw_input_tracker_active() {
+            format!("OS GetLastInputInfo ({:.0}s)", self.live_os_idle_secs)
+        } else if os_phantom_detected {
+            format!(
+                "Raw Input active • filtering phantom OS resets (OS={:.1}s, {} ignored)",
+                self.live_os_idle_secs, self.filtered_phantom_count
+            )
+        } else if self.filtered_phantom_count > 0 {
+            format!(
+                "Raw Input active • OS={:.0}s ({} micro-jitter/phantom events ignored)",
+                self.live_os_idle_secs, self.filtered_phantom_count
+            )
+        } else {
+            format!("Raw Input active • OS={:.0}s (clean)", self.live_os_idle_secs)
+        };
+        let signal_col = if os_phantom_detected {
+            c(theme::ACCENT)
+        } else {
+            c(theme::TEXT_SECONDARY)
+        };
+
         let monitor_card = render_section_card(
-            "Real-Time OLED Protection Monitor (Auto-Updates Every 2s)",
+            "Real-Time OLED Protection Monitor (Auto-Updates Every 1s)",
             vec![
                 metric_row(
                     "diag-state",
@@ -2943,6 +2974,14 @@ impl StillGuardView {
                     cx,
                 ),
                 progress_row,
+                metric_row(
+                    "diag-signal",
+                    "Idle Signal Filter",
+                    signal_text,
+                    signal_col,
+                    "StillGuard uses Win32 Raw Input (WM_INPUT) to track real mouse moves (>= 4 px), clicks, and keystrokes while ignoring phantom 0-pixel HID packets, controller/hub spam, and optical micro-jitter that defeat Windows GetLastInputInfo().",
+                    cx,
+                ),
                 metric_row(
                     "diag-exempt",
                     "Active Exemptions Right Now",
