@@ -1,0 +1,16 @@
+# Built executables (reproducible locally via Build.bat / scripts/build.ps1)
+OledProtect.exe
+StillGuard.exe
+*.pdb
+
+# Runtime state & logs
+oled_protect.log
+oled_protect.log.old
+oled_protect.pid
+backup_state.json
+*.tmp
+
+# OS & editor files
+Thumbs.db
+Desktop.ini
+.DS_Store
