@@ -16,6 +16,7 @@ pub struct ActivityReport {
     pub is_exempt_active: bool,
     pub reasons: Vec<String>,
     pub notification_state: i32,
+    #[allow(dead_code)]
     pub execution_state: u32,
     pub foreground: Option<ForegroundInfo>,
     pub visible_windows: Vec<WindowItemInfo>,
@@ -34,6 +35,8 @@ pub struct MonitorEngine {
     pub has_minimized_current_idle: bool,
     pub is_manual_paused: bool,
     pub paused_until: Option<Instant>,
+    pub last_sweep_unix_secs: Option<u64>,
+    pub last_sweep_count: usize,
     consecutive_audio_only_ticks: u32,
 }
 
@@ -52,6 +55,8 @@ impl MonitorEngine {
             has_minimized_current_idle: false,
             is_manual_paused: false,
             paused_until: None,
+            last_sweep_unix_secs: None,
+            last_sweep_count: 0,
             consecutive_audio_only_ticks: 0,
         };
         engine.load_config_if_changed();
@@ -97,15 +102,23 @@ impl MonitorEngine {
         }
     }
 
-    pub fn save_config(&mut self, mut updated: AppConfig) -> Result<(), String> {
-        updated.normalize();
-        updated.save_to_file(&self.config_path)?;
-        self.config = updated;
-        self.config_last_write = fs::metadata(&self.config_path)
+    /// Unconditionally reloads `config.json` from disk (used by `WM_SG_RELOAD_CONFIG` IPC
+    /// so back-to-back saves within the same filesystem timestamp granularity are never missed).
+    pub fn reload_config_now(&mut self) -> bool {
+        let mtime = fs::metadata(&self.config_path)
             .ok()
             .and_then(|m| m.modified().ok());
-        self.log("INFO", "Saved updated config.json from Settings UI.");
-        Ok(())
+        match AppConfig::load_from_file(&self.config_path) {
+            Ok(parsed) => {
+                self.config = parsed;
+                self.config_last_write = mtime;
+                true
+            }
+            Err(err) => {
+                self.log("WARN", &format!("Failed to reload config.json: {err}"));
+                false
+            }
+        }
     }
 
     pub fn pause_for_hours(&mut self, hours: u64) {
@@ -127,8 +140,39 @@ impl MonitorEngine {
         evaluate_activity_with_config(&self.config)
     }
 
-    pub fn minimize_all_apps(&self) -> usize {
-        minimize_all_apps_with_config(&self.config)
+    /// Executes a window sweep and records the timestamp and minimized window count
+    /// for `runtime_state.json` telemetry.
+    pub fn run_minimize_sweep(&mut self) -> usize {
+        let minimized = minimize_all_apps_with_config(&self.config);
+        self.last_sweep_unix_secs = Some(crate::ipc::now_unix_secs());
+        self.last_sweep_count = minimized;
+        minimized
+    }
+
+    /// Captures an atomic daemon runtime snapshot for `runtime_state.json` IPC.
+    pub fn snapshot_runtime_state(&self, status_text: String) -> crate::ipc::RuntimeState {
+        let now_unix = crate::ipc::now_unix_secs();
+        let paused_until_unix_secs = if self.is_manual_paused {
+            self.paused_until.map(|until| {
+                let remaining = until.saturating_duration_since(Instant::now()).as_secs();
+                now_unix.saturating_add(remaining)
+            })
+        } else {
+            None
+        };
+
+        crate::ipc::RuntimeState {
+            daemon_pid: std::process::id(),
+            is_manual_paused: self.is_manual_paused,
+            paused_until_unix_secs,
+            status_text,
+            idle_secs: platform::get_input_idle_seconds(),
+            os_idle_secs: platform::get_os_last_input_seconds(),
+            filtered_phantom_count: platform::get_filtered_phantom_input_count(),
+            last_sweep_unix_secs: self.last_sweep_unix_secs,
+            last_sweep_count: self.last_sweep_count,
+            updated_unix_ms: crate::ipc::now_unix_ms(),
+        }
     }
 
     pub fn tick(&mut self) -> String {
@@ -151,7 +195,7 @@ impl MonitorEngine {
                     self.paused_until = None;
                     self.log("INFO", "Pause timer expired; protection resumed.");
                 } else {
-                    let mins_left = ((until - now).as_secs() + 59) / 60;
+                    let mins_left = (until - now).as_secs().div_ceil(60);
                     return format!("Paused ({mins_left}m left)");
                 }
             } else {
@@ -212,7 +256,7 @@ impl MonitorEngine {
             if !self.has_minimized_current_idle
                 || since_min >= f64::from(self.config.recheck_minimize_cooldown_seconds)
             {
-                let minimized = self.minimize_all_apps();
+                let minimized = self.run_minimize_sweep();
                 self.last_minimize_time = Some(now);
                 self.has_minimized_current_idle = true;
                 if minimized > 0 {
@@ -404,16 +448,16 @@ pub fn evaluate_activity_with_config(cfg: &AppConfig) -> ActivityReport {
 
     // 5. Optional explicit foreground exemptions
     let foreground = platform::get_foreground_window_info();
-    if let Some(ref fg) = foreground {
-        if !name_in_list(&fg.process_name, never_block) {
-            if name_in_list(&fg.process_name, &cfg.exempt_foreground_processes) {
-                reasons.push(format!("ExemptFg({})", fg.process_name));
-            } else if cfg.exempt_fullscreen_video_players_when_silent
-                && fg.is_fullscreen
-                && name_in_list(&fg.process_name, &cfg.video_player_processes)
-            {
-                reasons.push(format!("FullscreenVideo({})", fg.process_name));
-            }
+    if let Some(ref fg) = foreground
+        && !name_in_list(&fg.process_name, never_block)
+    {
+        if name_in_list(&fg.process_name, &cfg.exempt_foreground_processes) {
+            reasons.push(format!("ExemptFg({})", fg.process_name));
+        } else if cfg.exempt_fullscreen_video_players_when_silent
+            && fg.is_fullscreen
+            && name_in_list(&fg.process_name, &cfg.video_player_processes)
+        {
+            reasons.push(format!("FullscreenVideo({})", fg.process_name));
         }
     }
 
@@ -543,5 +587,31 @@ mod tests {
         ];
         assert!(should_reset_idle_for_exemption(&mixed, &mut streak));
         assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn snapshot_runtime_state_reflects_pause_and_sweep_fields() {
+        let dir = std::env::temp_dir().join(format!("stillguard_eng_test_{}", std::process::id()));
+        let cfg_path = dir.join("config.json");
+        let mut engine = super::MonitorEngine::new(dir, cfg_path);
+        engine.config.log_enabled = false;
+
+        let active_snap = engine.snapshot_runtime_state("Active (idle 0s / 300s)".to_string());
+        assert_eq!(active_snap.daemon_pid, std::process::id());
+        assert!(!active_snap.is_manual_paused);
+        assert!(active_snap.paused_until_unix_secs.is_none());
+        assert_eq!(active_snap.status_text, "Active (idle 0s / 300s)");
+        assert!(active_snap.last_sweep_unix_secs.is_none());
+        assert_eq!(active_snap.last_sweep_count, 0);
+        assert!(active_snap.updated_unix_ms > 0);
+
+        engine.pause_for_hours(1);
+        engine.last_sweep_unix_secs = Some(1_700_000_000);
+        engine.last_sweep_count = 3;
+        let paused_snap = engine.snapshot_runtime_state("Paused (60m left)".to_string());
+        assert!(paused_snap.is_manual_paused);
+        assert!(paused_snap.paused_until_unix_secs.is_some());
+        assert_eq!(paused_snap.last_sweep_unix_secs, Some(1_700_000_000));
+        assert_eq!(paused_snap.last_sweep_count, 3);
     }
 }

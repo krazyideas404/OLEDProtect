@@ -2,7 +2,7 @@
 // StillGuard — Native Windows Rust + GPUI OLED Panel Protection Application.
 // Compiles to a single Windows executable supporting:
 //   - Default mode   : Ultra-lightweight Win32 tray daemon (0 MB GPU usage)
-//   - --settings     : 120 FPS GPU-accelerated GPUI 0.3.0 Apple Music x Discord x Spotify OLED UI
+//   - --settings     : 120 FPS GPU-accelerated GPUI 0.3.0 Pure #000000 OLED Black x Smoked Mica-Glass UI
 //   - --install      : Clean zero-admin install to %LOCALAPPDATA%\Programs\StillGuard + Start Menu + Installed Apps + Boot Auto-Start
 //   - --uninstall    : 100% clean uninstall restoring taskbar auto-hide with zero leftover files or registry entries
 //   - --dry-run      : Live CLI diagnostic snapshot
@@ -12,6 +12,7 @@
 mod config;
 mod engine;
 mod installer;
+mod ipc;
 mod platform;
 mod tray;
 mod ui;
@@ -107,7 +108,6 @@ fn main() {
     }
 
     if open_settings {
-        platform::start_real_input_tracker();
         ui::launch_settings_window(app_dir, config_path);
         return;
     }

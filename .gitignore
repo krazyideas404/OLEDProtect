@@ -11,6 +11,8 @@ oled_protect.log
 oled_protect.log.old
 oled_protect.pid
 backup_state.json
+runtime_state.json
+StillGuard-windows-x64.zip
 *.tmp
 
 # OS & editor files

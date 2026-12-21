@@ -41,7 +41,7 @@ else {
         Write-Host "Start at Logon    : Legacy task found (OLED_Protection_AutoMinimize) — run Install.bat to upgrade" -ForegroundColor Yellow
     }
     else {
-        Write-Host "Start at Logon    : Disabled (enable in Settings -> System & Startup, or run Install.bat)" -ForegroundColor Yellow
+        Write-Host "Start at Logon    : Disabled (enable in Settings -> System & Live, or run Install.bat)" -ForegroundColor Yellow
     }
 }
 

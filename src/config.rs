@@ -1,11 +1,62 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // StillGuard configuration persistence, schema normalization, and rotating activity log.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Surface backdrop material for the GPUI Settings window (Pure OLED Black core + Win11 DWM translucency).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMaterial {
+    /// Pure #000000 OLED core with smoked Windows 11 MicaAltBackdrop translucency (default).
+    #[default]
+    Mica,
+    /// Apple Liquid Glass frosted smoked obsidian over Windows 11 Blurred acrylic.
+    Glass,
+    /// True 0-nit #000000 Opaque OLED Black.
+    Oled,
+}
+
+impl UiMaterial {
+    pub fn next(self) -> Self {
+        match self {
+            UiMaterial::Mica => UiMaterial::Glass,
+            UiMaterial::Glass => UiMaterial::Oled,
+            UiMaterial::Oled => UiMaterial::Mica,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            UiMaterial::Mica => "Mica",
+            UiMaterial::Glass => "Glass",
+            UiMaterial::Oled => "#000",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            UiMaterial::Mica => "OLED Mica-Glass",
+            UiMaterial::Glass => "Liquid Acrylic",
+            UiMaterial::Oled => "Pure #000000 OLED",
+        }
+    }
+}
+
+fn deserialize_ui_material_lenient<'de, D>(deserializer: D) -> Result<UiMaterial, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("glass") => UiMaterial::Glass,
+        Some(s) if s.eq_ignore_ascii_case("oled") => UiMaterial::Oled,
+        _ => UiMaterial::Mica,
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -15,6 +66,8 @@ pub struct AppConfig {
     pub recheck_minimize_cooldown_seconds: u32,
     pub audio_peak_threshold: f64,
     pub show_tray_icon: bool,
+    #[serde(default, deserialize_with = "deserialize_ui_material_lenient")]
+    pub ui_material: UiMaterial,
     pub log_enabled: bool,
     #[serde(rename = "maxLogSizeKB", alias = "maxLogSizeKb")]
     pub max_log_size_kb: u32,
@@ -56,6 +109,7 @@ impl Default for AppConfig {
             recheck_minimize_cooldown_seconds: 60,
             audio_peak_threshold: 0.001,
             show_tray_icon: true,
+            ui_material: UiMaterial::Mica,
             log_enabled: true,
             max_log_size_kb: 512,
             check_audio_playback: true,
@@ -175,21 +229,17 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn normalize(&mut self) {
-        if self.idle_timeout_seconds < 10 {
-            self.idle_timeout_seconds = 10;
-        }
-        if self.poll_interval_seconds < 1 {
-            self.poll_interval_seconds = 1;
-        }
-        if self.recheck_minimize_cooldown_seconds < 5 {
-            self.recheck_minimize_cooldown_seconds = 5;
-        }
-        if self.audio_peak_threshold <= 0.0 {
+        self.idle_timeout_seconds = self.idle_timeout_seconds.clamp(10, 86_400);
+        self.poll_interval_seconds = self.poll_interval_seconds.clamp(1, 300);
+        self.recheck_minimize_cooldown_seconds =
+            self.recheck_minimize_cooldown_seconds.clamp(5, 3_600);
+        if !self.audio_peak_threshold.is_finite()
+            || self.audio_peak_threshold <= 0.0
+            || self.audio_peak_threshold > 1.0
+        {
             self.audio_peak_threshold = 0.001;
         }
-        if self.max_log_size_kb < 32 {
-            self.max_log_size_kb = 512;
-        }
+        self.max_log_size_kb = self.max_log_size_kb.clamp(32, 16_384);
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
@@ -202,11 +252,24 @@ impl AppConfig {
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
         let mut normalized = self.clone();
         normalized.normalize();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             let _ = fs::create_dir_all(parent);
         }
         let pretty = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
-        fs::write(path, format!("{pretty}\n")).map_err(|e| e.to_string())
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        fs::write(&tmp_path, format!("{pretty}\n")).map_err(|e| e.to_string())?;
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp_path, path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e.to_string()
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -255,12 +318,12 @@ pub fn append_log(log_path: &Path, cfg: &AppConfig, level: &str, message: &str) 
         return;
     }
     let max_bytes = u64::from(cfg.max_log_size_kb.max(32)) * 1024;
-    if let Ok(meta) = fs::metadata(log_path) {
-        if meta.len() > max_bytes {
-            let old_path = log_path.with_extension("log.old");
-            let _ = fs::remove_file(&old_path);
-            let _ = fs::rename(log_path, &old_path);
-        }
+    if let Ok(meta) = fs::metadata(log_path)
+        && meta.len() > max_bytes
+    {
+        let old_path = log_path.with_extension("log.old");
+        let _ = fs::remove_file(&old_path);
+        let _ = fs::rename(log_path, &old_path);
     }
     let ts = unix_timestamp_label();
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
@@ -319,18 +382,20 @@ mod tests {
 
     #[test]
     fn normalize_clamps_invalid_values() {
-        let mut cfg = AppConfig::default();
-        cfg.idle_timeout_seconds = 1;
-        cfg.poll_interval_seconds = 0;
-        cfg.recheck_minimize_cooldown_seconds = 1;
-        cfg.audio_peak_threshold = -1.0;
-        cfg.max_log_size_kb = 4;
+        let mut cfg = AppConfig {
+            idle_timeout_seconds: 1,
+            poll_interval_seconds: 0,
+            recheck_minimize_cooldown_seconds: 1,
+            audio_peak_threshold: -1.0,
+            max_log_size_kb: 4,
+            ..AppConfig::default()
+        };
         cfg.normalize();
         assert_eq!(cfg.idle_timeout_seconds, 10);
         assert_eq!(cfg.poll_interval_seconds, 1);
         assert_eq!(cfg.recheck_minimize_cooldown_seconds, 5);
         assert!((cfg.audio_peak_threshold - 0.001).abs() < 1e-9);
-        assert_eq!(cfg.max_log_size_kb, 512);
+        assert_eq!(cfg.max_log_size_kb, 32);
     }
 
     #[test]
@@ -347,5 +412,87 @@ mod tests {
         let ser_keys: std::collections::BTreeSet<_> =
             ser_val.as_object().unwrap().keys().cloned().collect();
         assert_eq!(repo_keys, ser_keys);
+    }
+
+    #[test]
+    fn legacy_28_key_config_deserializes_with_default_material() {
+        let raw = include_str!("../config.json");
+        let mut obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(raw).expect("parse config.json as map");
+        assert!(obj.remove("uiMaterial").is_some());
+        assert_eq!(obj.len(), 28, "legacy v2 schema must have exactly 28 keys");
+
+        let legacy_json = serde_json::to_string(&obj).expect("serialize 28-key v2 config");
+        let parsed: AppConfig =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy 28-key config");
+        assert_eq!(parsed.ui_material, UiMaterial::Mica);
+        assert_eq!(parsed, AppConfig::default());
+    }
+
+    #[test]
+    fn normalize_sanitizes_nan_infinity_and_out_of_range() {
+        for bad_threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.25, 1.5] {
+            let mut cfg = AppConfig {
+                audio_peak_threshold: bad_threshold,
+                ..AppConfig::default()
+            };
+            cfg.normalize();
+            assert!(cfg.audio_peak_threshold.is_finite());
+            assert!((cfg.audio_peak_threshold - 0.001).abs() < 1e-9);
+        }
+
+        let mut high = AppConfig {
+            idle_timeout_seconds: 999_999,
+            poll_interval_seconds: 9_999,
+            recheck_minimize_cooldown_seconds: 99_999,
+            audio_peak_threshold: 0.25,
+            max_log_size_kb: 999_999,
+            ..AppConfig::default()
+        };
+        high.normalize();
+        assert_eq!(high.idle_timeout_seconds, 86_400);
+        assert_eq!(high.poll_interval_seconds, 300);
+        assert_eq!(high.recheck_minimize_cooldown_seconds, 3_600);
+        assert!((high.audio_peak_threshold - 0.25).abs() < 1e-9);
+        assert_eq!(high.max_log_size_kb, 16_384);
+    }
+
+    #[test]
+    fn deserialize_ui_material_lenient_handles_null_case_and_unknown() {
+        let cases = [
+            (r#"{"uiMaterial": null}"#, UiMaterial::Mica),
+            (r#"{"uiMaterial": "GLASS"}"#, UiMaterial::Glass),
+            (r#"{"uiMaterial": "  oled  "}"#, UiMaterial::Oled),
+            (r#"{"uiMaterial": "mica"}"#, UiMaterial::Mica),
+            (r#"{"uiMaterial": "unexpected_value"}"#, UiMaterial::Mica),
+        ];
+        for (raw, expected) in cases {
+            let parsed: AppConfig = serde_json::from_str(raw).expect("lenient deserialize");
+            assert_eq!(parsed.ui_material, expected, "input: {raw}");
+        }
+    }
+
+    #[test]
+    fn save_to_file_atomic_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "stillguard_cfg_test_{}_{}",
+            std::process::id(),
+            crate::ipc::now_unix_ms()
+        ));
+        let path = dir.join("config.json");
+        let cfg = AppConfig {
+            idle_timeout_seconds: 1, // out of bounds -> should normalize to 10 on save
+            ui_material: UiMaterial::Oled,
+            audio_peak_threshold: f64::NAN, // should normalize to 0.001 on save
+            ..AppConfig::default()
+        };
+        cfg.save_to_file(&path).expect("atomic save_to_file");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let loaded = AppConfig::load_from_file(&path).expect("load_from_file");
+        assert_eq!(loaded.idle_timeout_seconds, 10);
+        assert_eq!(loaded.ui_material, UiMaterial::Oled);
+        assert!((loaded.audio_peak_threshold - 0.001).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
