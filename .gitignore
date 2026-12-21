@@ -1,6 +1,9 @@
+# Rust build artifacts
+/target/
+
 # Built executables (reproducible locally via Build.bat / scripts/build.ps1)
-OledProtect.exe
 StillGuard.exe
+OledProtect.exe
 *.pdb
 
 # Runtime state & logs

@@ -1,84 +1,125 @@
 <#
 .SYNOPSIS
-    Completely undoes StillGuard setup:
-    stops OledProtect.exe, removes the Scheduled Task, restores the taskbar auto-hide setting,
-    and removes runtime state files.
+    Cleanly uninstalls StillGuard without leaving stray registry keys, scheduled tasks, or files.
+    Restores Windows taskbar auto-hide to its original pre-install state.
 #>
 [CmdletBinding()]
 param(
     [switch]$ForceDisableTaskbarAutoHide,
-    [switch]$KeepTaskbarAutoHide
+    [switch]$KeepTaskbarAutoHide,
+    [switch]$Quiet
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
-$TaskName = "OLED_Protection_AutoMinimize"
-$PidFile = Join-Path $RootDir "oled_protect.pid"
-$BackupFile = Join-Path $RootDir "backup_state.json"
+$InstallDir = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Programs\StillGuard"
+$InstalledExe = Join-Path $InstallDir "StillGuard.exe"
+$LocalExe = Join-Path $RootDir "StillGuard.exe"
 $TaskbarScript = Join-Path $PSScriptRoot "set_taskbar_autohide.ps1"
-$stoppedAny = $false
 
-# 1. Stop any running StillGuard (OledProtect.exe) process
-foreach ($proc in @(Get-Process -Name "OledProtect" -ErrorAction SilentlyContinue)) {
-    try {
-        Stop-Process -Id $proc.Id -Force -ErrorAction Stop
-        Write-Host ("Stopped running StillGuard (PID {0})." -f $proc.Id) -ForegroundColor Yellow
-        $stoppedAny = $true
-    }
-    catch {
-        Write-Warning ("Could not stop PID {0}: {1}" -f $proc.Id, $_.Exception.Message)
-    }
+$targetExe = if (Test-Path -LiteralPath $InstalledExe) {
+    $InstalledExe
 }
-
-if (Test-Path -LiteralPath $PidFile) {
-    Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
-}
-
-if (-not $stoppedAny) {
-    Write-Host "No running StillGuard process found." -ForegroundColor Gray
-}
-
-# 2. Unregister Windows Scheduled Task
-if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-    try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch { }
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-    Write-Host ("Removed scheduled task '{0}'." -f $TaskName) -ForegroundColor Green
+elseif (Test-Path -LiteralPath $LocalExe) {
+    $LocalExe
 }
 else {
-    Write-Host ("Scheduled task '{0}' was not installed." -f $TaskName) -ForegroundColor Gray
+    $null
 }
 
-# 3. Restore taskbar auto-hide setting
+if ($null -ne $targetExe) {
+    $uninstallArgs = @("--uninstall")
+    if ($ForceDisableTaskbarAutoHide) { $uninstallArgs += "--force-disable-taskbar" }
+    if ($KeepTaskbarAutoHide)         { $uninstallArgs += "--keep-taskbar" }
+    if ($Quiet)                       { $uninstallArgs += "--quiet" }
+
+    Write-Host "Running native StillGuard uninstaller..." -ForegroundColor Cyan
+    $proc = Start-Process -FilePath $targetExe -ArgumentList $uninstallArgs -WorkingDirectory $RootDir -Wait -PassThru -NoNewWindow
+    if ($proc.ExitCode -ne 0) {
+        throw "StillGuard uninstallation failed with exit code $($proc.ExitCode)."
+    }
+
+    Write-Host "StillGuard has been cleanly uninstalled." -ForegroundColor Green
+    return
+}
+
+# Fallback cleanup if StillGuard.exe is not present anywhere
+Write-Host "StillGuard.exe not found; performing clean PowerShell fallback uninstall..." -ForegroundColor Yellow
+
+foreach ($procName in @("StillGuard", "OledProtect")) {
+    foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+        try {
+            Stop-Process -Id $p.Id -Force -ErrorAction Stop
+            Write-Host ("Stopped {0} (PID {1})." -f $procName, $p.Id) -ForegroundColor Yellow
+        }
+        catch {
+            Write-Warning ("Could not stop PID {0}: {1}" -f $p.Id, $_.Exception.Message)
+        }
+    }
+}
+
+foreach ($taskName in @("StillGuard_AutoStart", "OLED_Protection_AutoMinimize")) {
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+        try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+        Write-Host ("Removed scheduled task '{0}'." -f $taskName) -ForegroundColor Green
+    }
+}
+
+$uninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\StillGuard"
+if (Test-Path -LiteralPath $uninstallRegPath) {
+    Remove-Item -LiteralPath $uninstallRegPath -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Removed per-user Installed Apps entry (HKCU\...\Uninstall\StillGuard)." -ForegroundColor Green
+}
+
+$startMenuDir = Join-Path ([Environment]::GetFolderPath("ApplicationData")) "Microsoft\Windows\Start Menu\Programs\StillGuard"
+if (Test-Path -LiteralPath $startMenuDir) {
+    Remove-Item -LiteralPath $startMenuDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Removed Start Menu shortcuts." -ForegroundColor Green
+}
+
+$backupCandidates = @(
+    (Join-Path $InstallDir "backup_state.json"),
+    (Join-Path $RootDir "backup_state.json")
+)
+$backupFile = $backupCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+
 if (-not $KeepTaskbarAutoHide -and (Test-Path -LiteralPath $TaskbarScript)) {
     if ($ForceDisableTaskbarAutoHide) {
         & $TaskbarScript -Disable | Out-Null
-        Write-Host "Taskbar auto-hide forced OFF (always visible)." -ForegroundColor Green
+        Write-Host "Taskbar auto-hide forced OFF." -ForegroundColor Green
     }
-    elseif (Test-Path -LiteralPath $BackupFile) {
+    elseif ($null -ne $backupFile) {
         try {
-            $backup = Get-Content -LiteralPath $BackupFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $backup = Get-Content -LiteralPath $backupFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ([bool]$backup.taskbarAutoHideBeforeSetup) {
                 & $TaskbarScript -Enable | Out-Null
-                Write-Host "Restored taskbar auto-hide to ON (your original pre-install setting)." -ForegroundColor Green
+                Write-Host "Restored taskbar auto-hide to ON (original pre-install setting)." -ForegroundColor Green
             }
             else {
                 & $TaskbarScript -Disable | Out-Null
-                Write-Host "Restored taskbar auto-hide to OFF (your original pre-install setting)." -ForegroundColor Green
+                Write-Host "Restored taskbar auto-hide to OFF (original pre-install setting)." -ForegroundColor Green
             }
         }
         catch {
-            Write-Warning ("Could not read backup_state.json; turning taskbar auto-hide OFF: {0}" -f $_.Exception.Message)
             & $TaskbarScript -Disable | Out-Null
         }
     }
     else {
         & $TaskbarScript -Disable | Out-Null
-        Write-Host "Taskbar auto-hide set to OFF (always visible)." -ForegroundColor Green
+        Write-Host "Taskbar auto-hide set to OFF." -ForegroundColor Green
     }
 }
 
-# 4. Clean up runtime state files (config.json is preserved unless you delete the folder)
-Remove-Item -LiteralPath $BackupFile -Force -ErrorAction SilentlyContinue
-Write-Host "StillGuard uninstall complete. You may now safely delete this folder if you no longer need it." -ForegroundColor Cyan
+foreach ($f in @((Join-Path $RootDir "backup_state.json"), (Join-Path $RootDir "oled_protect.pid"))) {
+    Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+}
+
+if (Test-Path -LiteralPath $InstallDir) {
+    Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host ("Removed install directory '{0}'." -f $InstallDir) -ForegroundColor Green
+}
+
+Write-Host "StillGuard fallback uninstall complete." -ForegroundColor Cyan

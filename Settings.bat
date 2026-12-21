@@ -1,6 +1,11 @@
 @echo off
 setlocal
-if not exist "%~dp0OledProtect.exe" (
+set "INSTALLED_EXE=%LOCALAPPDATA%\Programs\StillGuard\StillGuard.exe"
+if exist "%INSTALLED_EXE%" (
+    start "" "%INSTALLED_EXE%" --settings
+    exit /b 0
+)
+if not exist "%~dp0StillGuard.exe" (
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\build.ps1"
     if errorlevel 1 (
         echo.
@@ -9,9 +14,9 @@ if not exist "%~dp0OledProtect.exe" (
         exit /b 1
     )
 )
-if not exist "%~dp0OledProtect.exe" (
-    echo StillGuard executable was not found at "%~dp0OledProtect.exe".
+if not exist "%~dp0StillGuard.exe" (
+    echo StillGuard executable was not found at "%~dp0StillGuard.exe".
     pause
     exit /b 1
 )
-start "" "%~dp0OledProtect.exe" --settings
+start "" "%~dp0StillGuard.exe" --settings
