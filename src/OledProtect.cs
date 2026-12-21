@@ -20,8 +20,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("StillGuard")]
 [assembly: AssemblyProduct("StillGuard")]
 [assembly: AssemblyDescription("Lightweight Windows OLED protection tray app with a pure-black dark UI that auto-minimizes idle apps and auto-hides the taskbar.")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace OledProtect
 {
@@ -1551,39 +1551,88 @@ namespace OledProtect
     }
 
     // =========================================================================
-    // OLED Theme Palette & Drawing Helpers
+    // OLED Theme Palette, Typography & Anti-Aliased Vector Icons
     // =========================================================================
-    // Pure #000000 canvas keeps OLED subpixels completely off, paired with
-    // subtle dark slate surfaces modeled after Discord & Spotify Settings UIs.
+    // Fuses Apple Music's desktop layout (floating rounded panes, top-left
+    // pill search, segmented controls, "Now Protecting" capsule, vector icons)
+    // with Discord & Spotify's pure-black OLED aesthetic (#000000 outer gutters,
+    // moody top gradient glows, inset hover pills, and Discord unsaved bar).
     internal static class OledTheme
     {
         public static readonly Color PureBlack = Color.FromArgb(0, 0, 0);
-        public static readonly Color SidebarBg = Color.FromArgb(8, 10, 15);
-        public static readonly Color Surface = Color.FromArgb(14, 18, 25);
-        public static readonly Color SurfaceHover = Color.FromArgb(20, 26, 36);
-        public static readonly Color SurfaceElevated = Color.FromArgb(24, 32, 45);
-        public static readonly Color Hover = Color.FromArgb(34, 45, 62);
-        public static readonly Color Border = Color.FromArgb(34, 43, 58);
-        public static readonly Color BorderSubtle = Color.FromArgb(24, 31, 43);
+        public static readonly Color SidebarBg = Color.FromArgb(13, 15, 20);
+        public static readonly Color StageBg = Color.FromArgb(12, 14, 19);
+        public static readonly Color Surface = Color.FromArgb(20, 24, 33);
+        public static readonly Color SurfaceHover = Color.FromArgb(28, 34, 48);
+        public static readonly Color SurfaceElevated = Color.FromArgb(27, 33, 46);
+        public static readonly Color SegmentTrack = Color.FromArgb(16, 20, 28);
+        public static readonly Color SegmentActive = Color.FromArgb(37, 46, 65);
+        public static readonly Color Hover = Color.FromArgb(38, 47, 66);
+        public static readonly Color Border = Color.FromArgb(34, 41, 56);
+        public static readonly Color BorderSubtle = Color.FromArgb(27, 33, 47);
+        public static readonly Color BorderHighlight = Color.FromArgb(48, 58, 79);
+        public static readonly Color TopSpecular = Color.FromArgb(18, 255, 255, 255);
 
-        public static readonly Color Accent = Color.FromArgb(0, 196, 168);
-        public static readonly Color AccentHover = Color.FromArgb(20, 223, 192);
-        public static readonly Color AccentDark = Color.FromArgb(0, 148, 126);
-        public static readonly Color AccentSoft = Color.FromArgb(9, 42, 38);
+        // Lush Spotify-emerald meets StillGuard OLED-teal primary accent
+        public static readonly Color Accent = Color.FromArgb(29, 216, 156);
+        public static readonly Color AccentHover = Color.FromArgb(52, 232, 174);
+        public static readonly Color AccentDark = Color.FromArgb(16, 168, 120);
+        public static readonly Color AccentSoft = Color.FromArgb(16, 43, 37);
+        public static readonly Color AccentGlow = Color.FromArgb(55, 29, 216, 156);
 
-        public static readonly Color TextPrimary = Color.FromArgb(237, 242, 247);
-        public static readonly Color TextSecondary = Color.FromArgb(148, 163, 184);
+        // Subtle Discord Blurple secondary accent for metadata & info tags
+        public static readonly Color Blurple = Color.FromArgb(114, 137, 218);
+        public static readonly Color BlurpleSoft = Color.FromArgb(25, 29, 54);
+
+        public static readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
+        public static readonly Color TextSecondary = Color.FromArgb(154, 167, 186);
         public static readonly Color TextMuted = Color.FromArgb(100, 116, 139);
 
         public static readonly Color Success = Color.FromArgb(34, 197, 94);
-        public static readonly Color SuccessSoft = Color.FromArgb(14, 42, 26);
+        public static readonly Color SuccessSoft = Color.FromArgb(17, 43, 29);
         public static readonly Color Warning = Color.FromArgb(245, 158, 11);
-        public static readonly Color Danger = Color.FromArgb(239, 68, 68);
-        public static readonly Color DangerSoft = Color.FromArgb(52, 18, 22);
+        public static readonly Color WarningSoft = Color.FromArgb(47, 35, 14);
+        public static readonly Color Danger = Color.FromArgb(244, 63, 94);
+        public static readonly Color DangerSoft = Color.FromArgb(51, 21, 30);
+
+        // Moody Spotify / Apple Music per-page atmospheric top header glows
+        public static readonly Color[] PageHeaderGlows = new Color[]
+        {
+            Color.FromArgb(13, 41, 35),  // Protection & Timer (OLED emerald-teal)
+            Color.FromArgb(21, 25, 52),  // Smart Exemptions (Discord indigo)
+            Color.FromArgb(14, 34, 46),  // App Rules (Deep cyan-slate)
+            Color.FromArgb(34, 21, 48),  // Media & Browsers (Apple Music plum)
+            Color.FromArgb(21, 28, 42),  // System & Logging (Graphite blue)
+            Color.FromArgb(13, 39, 29),  // Live Diagnostics (Live pulse green)
+            Color.FromArgb(22, 27, 48)   // Global Search Results
+        };
+
+        public static readonly string DisplayFontFamily = ResolveFont("Segoe UI Variable Display", "Segoe UI");
+        public static readonly string TextFontFamily = ResolveFont("Segoe UI Variable Text", "Segoe UI");
+
+        private static string ResolveFont(string preferred, string fallback)
+        {
+            try
+            {
+                var families = FontFamily.Families;
+                for (int i = 0; i < families.Length; i++)
+                {
+                    if (string.Equals(families[i].Name, preferred, StringComparison.OrdinalIgnoreCase))
+                        return preferred;
+                }
+            }
+            catch { }
+            return fallback;
+        }
 
         public static GraphicsPath CreateRoundedRectPath(Rectangle rect, int radius)
         {
             var path = new GraphicsPath();
+            if (rect.Width <= 0 || rect.Height <= 0)
+            {
+                path.AddRectangle(new Rectangle(rect.X, rect.Y, Math.Max(1, rect.Width), Math.Max(1, rect.Height)));
+                return path;
+            }
             if (radius <= 0)
             {
                 path.AddRectangle(rect);
@@ -1601,6 +1650,218 @@ namespace OledProtect
             path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
             path.CloseFigure();
             return path;
+        }
+    }
+
+    internal enum OledIconKind
+    {
+        None = 0,
+        Shield,
+        Sparkles,
+        AppsGrid,
+        MediaPlay,
+        Gear,
+        Pulse,
+        Search,
+        Pause,
+        Play,
+        Minimize,
+        Refresh,
+        Reset,
+        Check,
+        ClearX
+    }
+
+    internal static class OledVectors
+    {
+        public static void DrawIcon(Graphics g, OledIconKind kind, Rectangle r, Color color, float strokeWidth)
+        {
+            if (kind == OledIconKind.None || r.Width <= 2 || r.Height <= 2) return;
+            var oldSmooth = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            float x = r.X;
+            float y = r.Y;
+            float w = r.Width;
+            float h = r.Height;
+            float cx = x + w * 0.5f;
+            float cy = y + h * 0.5f;
+
+            using (var pen = new Pen(color, strokeWidth))
+            using (var brush = new SolidBrush(color))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+
+                switch (kind)
+                {
+                    case OledIconKind.Shield:
+                        using (var p = new GraphicsPath())
+                        {
+                            p.AddLines(new PointF[]
+                            {
+                                new PointF(cx, y + h * 0.08f),
+                                new PointF(x + w * 0.88f, y + h * 0.24f),
+                                new PointF(x + w * 0.84f, y + h * 0.58f),
+                                new PointF(cx, y + h * 0.92f),
+                                new PointF(x + w * 0.16f, y + h * 0.58f),
+                                new PointF(x + w * 0.12f, y + h * 0.24f)
+                            });
+                            p.CloseFigure();
+                            g.DrawPath(pen, p);
+                        }
+                        g.DrawLines(pen, new PointF[]
+                        {
+                            new PointF(x + w * 0.34f, y + h * 0.50f),
+                            new PointF(x + w * 0.46f, y + h * 0.62f),
+                            new PointF(x + w * 0.68f, y + h * 0.38f)
+                        });
+                        break;
+
+                    case OledIconKind.Sparkles:
+                        using (var p = new GraphicsPath())
+                        {
+                            p.AddLines(new PointF[]
+                            {
+                                new PointF(cx, y + h * 0.10f),
+                                new PointF(cx + w * 0.12f, cy - h * 0.12f),
+                                new PointF(x + w * 0.90f, cy),
+                                new PointF(cx + w * 0.12f, cy + h * 0.12f),
+                                new PointF(cx, y + h * 0.90f),
+                                new PointF(cx - w * 0.12f, cy + h * 0.12f),
+                                new PointF(x + w * 0.10f, cy),
+                                new PointF(cx - w * 0.12f, cy - h * 0.12f)
+                            });
+                            p.CloseFigure();
+                            g.DrawPath(pen, p);
+                        }
+                        break;
+
+                    case OledIconKind.AppsGrid:
+                        float gap = w * 0.14f;
+                        float cell = (w * 0.76f - gap) * 0.5f;
+                        float ox = x + w * 0.12f;
+                        float oy = y + h * 0.12f;
+                        for (int gy = 0; gy < 2; gy++)
+                        {
+                            for (int gx = 0; gx < 2; gx++)
+                            {
+                                var rc = new Rectangle(
+                                    (int)Math.Round(ox + gx * (cell + gap)),
+                                    (int)Math.Round(oy + gy * (cell + gap)),
+                                    Math.Max(3, (int)Math.Round(cell)),
+                                    Math.Max(3, (int)Math.Round(cell)));
+                                using (var cp = OledTheme.CreateRoundedRectPath(rc, 2))
+                                    g.DrawPath(pen, cp);
+                            }
+                        }
+                        break;
+
+                    case OledIconKind.MediaPlay:
+                        g.DrawEllipse(pen, x + w * 0.08f, y + h * 0.08f, w * 0.84f, h * 0.84f);
+                        g.FillPolygon(brush, new PointF[]
+                        {
+                            new PointF(x + w * 0.42f, y + h * 0.32f),
+                            new PointF(x + w * 0.72f, cy),
+                            new PointF(x + w * 0.42f, y + h * 0.68f)
+                        });
+                        break;
+
+                    case OledIconKind.Gear:
+                        g.DrawEllipse(pen, x + w * 0.31f, y + h * 0.31f, w * 0.38f, h * 0.38f);
+                        float rIn = w * 0.32f;
+                        float rOut = w * 0.44f;
+                        for (int a = 0; a < 8; a++)
+                        {
+                            double rad = a * Math.PI / 4.0;
+                            float cos = (float)Math.Cos(rad);
+                            float sin = (float)Math.Sin(rad);
+                            g.DrawLine(pen, cx + cos * rIn, cy + sin * rIn, cx + cos * rOut, cy + sin * rOut);
+                        }
+                        break;
+
+                    case OledIconKind.Pulse:
+                        g.DrawLines(pen, new PointF[]
+                        {
+                            new PointF(x + w * 0.08f, cy),
+                            new PointF(x + w * 0.28f, cy),
+                            new PointF(x + w * 0.40f, y + h * 0.18f),
+                            new PointF(x + w * 0.56f, y + h * 0.82f),
+                            new PointF(x + w * 0.70f, cy),
+                            new PointF(x + w * 0.92f, cy)
+                        });
+                        break;
+
+                    case OledIconKind.Search:
+                        float d = w * 0.58f;
+                        g.DrawEllipse(pen, x + w * 0.10f, y + h * 0.10f, d, d);
+                        g.DrawLine(pen, x + w * 0.59f, y + h * 0.59f, x + w * 0.88f, y + h * 0.88f);
+                        break;
+
+                    case OledIconKind.Pause:
+                        float bw = Math.Max(2f, w * 0.20f);
+                        g.FillRectangle(brush, x + w * 0.24f, y + h * 0.18f, bw, h * 0.64f);
+                        g.FillRectangle(brush, x + w * 0.56f, y + h * 0.18f, bw, h * 0.64f);
+                        break;
+
+                    case OledIconKind.Play:
+                        g.FillPolygon(brush, new PointF[]
+                        {
+                            new PointF(x + w * 0.26f, y + h * 0.18f),
+                            new PointF(x + w * 0.82f, cy),
+                            new PointF(x + w * 0.26f, y + h * 0.82f)
+                        });
+                        break;
+
+                    case OledIconKind.Minimize:
+                        g.DrawLine(pen, x + w * 0.18f, y + h * 0.74f, x + w * 0.82f, y + h * 0.74f);
+                        g.DrawLine(pen, cx, y + h * 0.22f, cx, y + h * 0.56f);
+                        g.DrawLines(pen, new PointF[]
+                        {
+                            new PointF(x + w * 0.34f, y + h * 0.42f),
+                            new PointF(cx, y + h * 0.58f),
+                            new PointF(x + w * 0.66f, y + h * 0.42f)
+                        });
+                        break;
+
+                    case OledIconKind.Refresh:
+                        g.DrawArc(pen, x + w * 0.14f, y + h * 0.14f, w * 0.72f, h * 0.72f, 35, 295);
+                        g.DrawLines(pen, new PointF[]
+                        {
+                            new PointF(x + w * 0.68f, y + h * 0.16f),
+                            new PointF(x + w * 0.86f, y + h * 0.22f),
+                            new PointF(x + w * 0.78f, y + h * 0.40f)
+                        });
+                        break;
+
+                    case OledIconKind.Reset:
+                        g.DrawArc(pen, x + w * 0.14f, y + h * 0.14f, w * 0.72f, h * 0.72f, -155, 295);
+                        g.DrawLines(pen, new PointF[]
+                        {
+                            new PointF(x + w * 0.14f, y + h * 0.18f),
+                            new PointF(x + w * 0.16f, y + h * 0.40f),
+                            new PointF(x + w * 0.36f, y + h * 0.34f)
+                        });
+                        break;
+
+                    case OledIconKind.Check:
+                        g.DrawLines(pen, new PointF[]
+                        {
+                            new PointF(x + w * 0.18f, y + h * 0.52f),
+                            new PointF(x + w * 0.42f, y + h * 0.76f),
+                            new PointF(x + w * 0.84f, y + h * 0.26f)
+                        });
+                        break;
+
+                    case OledIconKind.ClearX:
+                        g.DrawLine(pen, x + w * 0.24f, y + h * 0.24f, x + w * 0.76f, y + h * 0.76f);
+                        g.DrawLine(pen, x + w * 0.76f, y + h * 0.24f, x + w * 0.24f, y + h * 0.76f);
+                        break;
+                }
+            }
+
+            g.SmoothingMode = oldSmooth;
         }
     }
 
@@ -1642,13 +1903,8 @@ namespace OledProtect
     }
 
     // =========================================================================
-    // Hover Explainer & Dark OLED Floating ToolTip Manager
+    // Dual Hover Help Manager (Instant Explainer Pill + Frosted Dark ToolTip)
     // =========================================================================
-    // Provides dual hover feedback on every setting:
-    //   1) Instantaneous updates to the contextual explainer bar at the bottom
-    //      of the window (zero wait while gliding the mouse across settings).
-    //   2) A custom owner-drawn pure-dark OLED floating tooltip card near the
-    //      cursor when lingering on any setting row, toggle, slider, or tab.
     internal sealed class HoverHelpManager : IDisposable
     {
         private sealed class HelpEntry
@@ -1668,8 +1924,8 @@ namespace OledProtect
         {
             _onHoverChanged = onHoverChanged;
             _scale = scale;
-            _tipTitleFont = new Font("Segoe UI", 9f, FontStyle.Bold);
-            _tipBodyFont = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+            _tipTitleFont = new Font(OledTheme.TextFontFamily, 9.2f, FontStyle.Bold);
+            _tipBodyFont = new Font(OledTheme.TextFontFamily, 8.6f, FontStyle.Regular);
 
             _toolTip = new ToolTip
             {
@@ -1689,9 +1945,13 @@ namespace OledProtect
             var entry = new HelpEntry { Title = title, Body = explanation };
             AttachSingle(root, entry);
             if (recursive)
-            {
                 AttachChildren(root, entry);
-            }
+        }
+
+        public void NotifyInlineHover(string title, string explanation)
+        {
+            if (_onHoverChanged != null)
+                _onHoverChanged(title, explanation);
         }
 
         private void AttachChildren(Control parent, HelpEntry entry)
@@ -1713,11 +1973,6 @@ namespace OledProtect
                 if (_onHoverChanged != null)
                     _onHoverChanged(entry.Title, entry.Body);
             };
-            ctrl.MouseLeave += delegate
-            {
-                // Leave clearing to the card / form or next MouseEnter so gliding
-                // between sibling controls doesn't flash the explainer strip.
-            };
         }
 
         private void OnToolTipPopup(object sender, PopupEventArgs e)
@@ -1726,17 +1981,17 @@ namespace OledProtect
             if (e.AssociatedControl == null || !_entries.TryGetValue(e.AssociatedControl, out entry))
                 return;
 
-            int maxTextW = _scale(320);
+            int maxTextW = _scale(330);
             Size titleSz = TextRenderer.MeasureText(
-                entry.Title, _tipTitleFont, new Size(maxTextW, 4000),
+                entry.Title, _tipTitleFont, new Size(maxTextW - _scale(14), 4000),
                 TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
             Size bodySz = TextRenderer.MeasureText(
                 entry.Body, _tipBodyFont, new Size(maxTextW, 4000),
                 TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
 
-            int contentW = Math.Max(titleSz.Width, bodySz.Width);
-            int w = Math.Max(_scale(180), Math.Min(maxTextW, contentW) + _scale(26));
-            int h = titleSz.Height + bodySz.Height + _scale(24);
+            int contentW = Math.Max(titleSz.Width + _scale(14), bodySz.Width);
+            int w = Math.Max(_scale(200), Math.Min(maxTextW, contentW) + _scale(28));
+            int h = titleSz.Height + bodySz.Height + _scale(26);
             e.ToolTipSize = new Size(w, h);
         }
 
@@ -1750,34 +2005,41 @@ namespace OledProtect
             string body = entry != null ? entry.Body : e.ToolTipText;
 
             Rectangle b = e.Bounds;
-            using (var bg = new SolidBrush(Color.FromArgb(11, 15, 22)))
-            using (var border = new Pen(OledTheme.AccentDark, 1f))
-            using (var accentBar = new SolidBrush(OledTheme.Accent))
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            using (var bg = new SolidBrush(Color.FromArgb(16, 20, 29)))
+            using (var border = new Pen(OledTheme.BorderHighlight, 1f))
+            using (var topBar = new SolidBrush(OledTheme.Accent))
+            using (var dotBrush = new SolidBrush(OledTheme.Accent))
             {
-                e.Graphics.FillRectangle(bg, b);
-                e.Graphics.FillRectangle(accentBar, b.X, b.Y, _scale(3), b.Height);
-                e.Graphics.DrawRectangle(border, b.X, b.Y, b.Width - 1, b.Height - 1);
+                g.FillRectangle(bg, b);
+                g.FillRectangle(topBar, b.X, b.Y, b.Width, _scale(2));
+                g.DrawRectangle(border, b.X, b.Y, b.Width - 1, b.Height - 1);
+
+                int padX = _scale(14);
+                int padY = _scale(10);
+                int textW = Math.Max(40, b.Width - padX * 2);
+
+                int dotSz = _scale(6);
+                g.FillEllipse(dotBrush, b.X + padX, b.Y + padY + _scale(5), dotSz, dotSz);
+
+                Size titleSz = TextRenderer.MeasureText(
+                    title, _tipTitleFont, new Size(textW - _scale(12), 4000),
+                    TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+
+                var titleRect = new Rectangle(b.X + padX + _scale(12), b.Y + padY, textW - _scale(12), titleSz.Height + _scale(2));
+                TextRenderer.DrawText(g, title, _tipTitleFont, titleRect,
+                    OledTheme.TextPrimary, TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+
+                var bodyRect = new Rectangle(
+                    b.X + padX,
+                    titleRect.Bottom + _scale(5),
+                    textW,
+                    Math.Max(16, b.Height - (titleRect.Bottom - b.Y) - _scale(10)));
+                TextRenderer.DrawText(g, body, _tipBodyFont, bodyRect,
+                    OledTheme.TextSecondary, TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
             }
-
-            int padX = _scale(12);
-            int padY = _scale(8);
-            int textW = Math.Max(40, b.Width - padX - _scale(10));
-
-            Size titleSz = TextRenderer.MeasureText(
-                title, _tipTitleFont, new Size(textW, 4000),
-                TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
-
-            var titleRect = new Rectangle(b.X + padX, b.Y + padY, textW, titleSz.Height + _scale(2));
-            TextRenderer.DrawText(e.Graphics, title, _tipTitleFont, titleRect,
-                OledTheme.Accent, TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
-
-            var bodyRect = new Rectangle(
-                b.X + padX,
-                titleRect.Bottom + _scale(4),
-                textW,
-                Math.Max(16, b.Height - (titleRect.Bottom - b.Y) - _scale(10)));
-            TextRenderer.DrawText(e.Graphics, body, _tipBodyFont, bodyRect,
-                OledTheme.TextPrimary, TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
         }
 
         public void Dispose()
@@ -1789,11 +2051,879 @@ namespace OledProtect
     }
 
     // =========================================================================
-    // Custom Modern Controls (Discord / Spotify-style Toggle, Slider, Badges)
+    // Apple Music x Discord x Spotify Custom Anti-Aliased Controls
     // =========================================================================
 
     /// <summary>
-    /// Smooth anti-aliased pill toggle switch styled like Discord &amp; Spotify settings.
+    /// Anti-aliased rounded floating surface panel (Spotify floating panes &amp;
+    /// Apple Music / Discord rounded cards) with optional moody top gradient glow.
+    /// </summary>
+    internal sealed class OledRoundedContainer : Panel
+    {
+        public int CornerRadius { get; set; }
+        public Color OuterBackColor { get; set; }
+        public Color FillColor { get; set; }
+        public Color BorderColor { get; set; }
+        public bool ShowTopSpecular { get; set; }
+        public bool UseHeaderGlow { get; set; }
+        public Color HeaderGlowColor { get; set; }
+        public int HeaderGlowHeight { get; set; }
+
+        public OledRoundedContainer()
+        {
+            DoubleBuffered = true;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.SupportsTransparentBackColor, true);
+            CornerRadius = 12;
+            OuterBackColor = OledTheme.PureBlack;
+            FillColor = OledTheme.Surface;
+            BorderColor = OledTheme.Border;
+            ShowTopSpecular = true;
+            UseHeaderGlow = false;
+            HeaderGlowColor = OledTheme.PageHeaderGlows[0];
+            HeaderGlowHeight = 130;
+            BackColor = OledTheme.Surface;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // Paint entirely inside OnPaint for zero flicker on rounded edges
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.Clear(OuterBackColor);
+
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (rect.Width <= 1 || rect.Height <= 1) return;
+
+            using (var path = OledTheme.CreateRoundedRectPath(rect, CornerRadius))
+            {
+                using (var fill = new SolidBrush(FillColor))
+                    g.FillPath(fill, path);
+
+                if (UseHeaderGlow && HeaderGlowHeight > 4 && Width > 4)
+                {
+                    var state = g.Save();
+                    g.SetClip(path);
+                    int glowH = Math.Min(Height, HeaderGlowHeight);
+                    var glowRect = new Rectangle(0, 0, Width, glowH);
+                    using (var grad = new LinearGradientBrush(glowRect, HeaderGlowColor, FillColor, LinearGradientMode.Vertical))
+                        g.FillRectangle(grad, glowRect);
+                    g.Restore(state);
+                }
+
+                if (ShowTopSpecular && CornerRadius >= 6 && Width > CornerRadius * 2 + 4)
+                {
+                    using (var specPen = new Pen(OledTheme.TopSpecular, 1f))
+                        g.DrawLine(specPen, CornerRadius, 1, Width - CornerRadius - 1, 1);
+                }
+
+                if (BorderColor != Color.Empty)
+                {
+                    using (var border = new Pen(BorderColor, 1f))
+                        g.DrawPath(border, path);
+                }
+            }
+        }
+    }
+
+    internal enum PillButtonStyle
+    {
+        Secondary = 0,
+        Primary,
+        AccentSoft,
+        Danger,
+        Ghost
+    }
+
+    /// <summary>
+    /// Crisp anti-aliased rounded pill button (zero clunky Win32 borders or focus rects).
+    /// </summary>
+    internal sealed class OledPillButton : Control
+    {
+        private bool _hovered;
+        private bool _pressed;
+        private bool _active;
+
+        public PillButtonStyle Style { get; set; }
+        public OledIconKind IconKind { get; set; }
+        public int CornerRadius { get; set; }
+        public Color OuterBackColor { get; set; }
+
+        public bool Active
+        {
+            get { return _active; }
+            set { if (_active != value) { _active = value; Invalidate(); } }
+        }
+
+        public OledPillButton()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable |
+                ControlStyles.SupportsTransparentBackColor, true);
+            Cursor = Cursors.Hand;
+            CornerRadius = 9;
+            Style = PillButtonStyle.Secondary;
+            OuterBackColor = OledTheme.StageBg;
+            BackColor = OledTheme.SurfaceElevated;
+            ForeColor = OledTheme.TextPrimary;
+            Font = new Font(OledTheme.TextFontFamily, 8.8f, FontStyle.Bold);
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            _hovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hovered = false;
+            _pressed = false;
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                _pressed = true;
+                Focus();
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            _pressed = false;
+            Invalidate();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                OnClick(EventArgs.Empty);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            Color bgClear = Parent != null ? Parent.BackColor : OuterBackColor;
+            g.Clear(bgClear);
+
+            Color fill;
+            Color border;
+            Color fg;
+
+            if (Style == PillButtonStyle.Primary)
+            {
+                fill = _pressed ? OledTheme.AccentDark : (_hovered ? OledTheme.AccentHover : OledTheme.Accent);
+                border = fill;
+                fg = OledTheme.PureBlack;
+            }
+            else if (Style == PillButtonStyle.AccentSoft || _active)
+            {
+                fill = _hovered ? Color.FromArgb(20, 56, 48) : OledTheme.AccentSoft;
+                border = _hovered ? OledTheme.Accent : OledTheme.AccentDark;
+                fg = OledTheme.Accent;
+            }
+            else if (Style == PillButtonStyle.Danger)
+            {
+                fill = _hovered ? OledTheme.DangerSoft : OledTheme.SurfaceElevated;
+                border = _hovered ? OledTheme.Danger : OledTheme.Border;
+                fg = _hovered ? Color.FromArgb(254, 202, 202) : OledTheme.TextSecondary;
+            }
+            else if (Style == PillButtonStyle.Ghost)
+            {
+                fill = _hovered ? OledTheme.Hover : bgClear;
+                border = _hovered ? OledTheme.Border : bgClear;
+                fg = _hovered ? OledTheme.TextPrimary : OledTheme.TextSecondary;
+            }
+            else
+            {
+                fill = _pressed ? OledTheme.Surface : (_hovered ? OledTheme.Hover : OledTheme.SurfaceElevated);
+                border = _hovered ? OledTheme.BorderHighlight : OledTheme.Border;
+                fg = OledTheme.TextPrimary;
+            }
+
+            var rc = new Rectangle(1, 1, Width - 3, Height - 3);
+            if (rc.Width <= 2 || rc.Height <= 2) return;
+
+            int radius = CornerRadius < 0 ? rc.Height / 2 : CornerRadius;
+            using (var path = OledTheme.CreateRoundedRectPath(rc, radius))
+            using (var fillBrush = new SolidBrush(fill))
+            using (var borderPen = new Pen(border, 1f))
+            {
+                g.FillPath(fillBrush, path);
+                g.DrawPath(borderPen, path);
+            }
+
+            string caption = (Text ?? "").Replace("&&", "&");
+            bool hasIcon = IconKind != OledIconKind.None;
+            bool hasText = caption.Length > 0;
+
+            if (hasIcon && !hasText)
+            {
+                int iconSz = Math.Min(rc.Width, rc.Height) - 10;
+                iconSz = Math.Max(10, Math.Min(16, iconSz));
+                var ir = new Rectangle((Width - iconSz) / 2, (Height - iconSz) / 2, iconSz, iconSz);
+                OledVectors.DrawIcon(g, IconKind, ir, fg, 1.6f);
+            }
+            else if (hasIcon && hasText)
+            {
+                int iconSz = 13;
+                int gap = 6;
+                Size txtSz = TextRenderer.MeasureText(caption, Font);
+                int totalW = iconSz + gap + txtSz.Width;
+                int startX = Math.Max(8, (Width - totalW) / 2);
+                var ir = new Rectangle(startX, (Height - iconSz) / 2, iconSz, iconSz);
+                OledVectors.DrawIcon(g, IconKind, ir, fg, 1.6f);
+                var tr = new Rectangle(ir.Right + gap - 2, 0, Math.Max(10, Width - ir.Right - gap), Height);
+                TextRenderer.DrawText(g, caption, Font, tr, fg,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+            else if (hasText)
+            {
+                TextRenderer.DrawText(g, caption, Font, rc, fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Apple Music sidebar navigation pill with custom vector icon, Discord-style
+    /// active left accent bar, and optional count badge.
+    /// </summary>
+    internal sealed class OledNavPill : Control
+    {
+        private bool _active;
+        private bool _hovered;
+        private string _badgeText;
+        private readonly Font _fontRegular;
+        private readonly Font _fontBold;
+        private readonly Font _badgeFont;
+        private readonly Func<int, int> _scale;
+
+        public OledIconKind IconKind { get; set; }
+
+        public bool Active
+        {
+            get { return _active; }
+            set { if (_active != value) { _active = value; Invalidate(); } }
+        }
+
+        public string BadgeText
+        {
+            get { return _badgeText; }
+            set { if (_badgeText != value) { _badgeText = value; Invalidate(); } }
+        }
+
+        public OledNavPill(string label, OledIconKind icon, Font regular, Font bold, Font badgeFont, Func<int, int> scale)
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable |
+                ControlStyles.SupportsTransparentBackColor, true);
+            Text = label;
+            IconKind = icon;
+            _fontRegular = regular;
+            _fontBold = bold;
+            _badgeFont = badgeFont;
+            _scale = scale;
+            Cursor = Cursors.Hand;
+            BackColor = OledTheme.SidebarBg;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            _hovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hovered = false;
+            Invalidate();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                OnClick(EventArgs.Empty);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            Color parentBg = Parent != null ? Parent.BackColor : OledTheme.SidebarBg;
+            g.Clear(parentBg);
+
+            var pillRect = new Rectangle(1, 1, Width - 3, Height - 3);
+            if (_active || _hovered)
+            {
+                Color bg = _active ? OledTheme.AccentSoft : Color.FromArgb(24, 29, 41);
+                using (var path = OledTheme.CreateRoundedRectPath(pillRect, _scale(9)))
+                using (var fill = new SolidBrush(bg))
+                    g.FillPath(fill, path);
+
+                if (_active)
+                {
+                    // Subtle Discord active left indicator pill
+                    int barH = Math.Max(_scale(14), pillRect.Height - _scale(14));
+                    var barRect = new Rectangle(pillRect.X + _scale(3), pillRect.Y + (pillRect.Height - barH) / 2, _scale(3), barH);
+                    using (var bp = OledTheme.CreateRoundedRectPath(barRect, _scale(2)))
+                    using (var bb = new SolidBrush(OledTheme.Accent))
+                        g.FillPath(bb, bp);
+                }
+            }
+
+            int iconSz = _scale(15);
+            var iconRect = new Rectangle(_scale(13), (Height - iconSz) / 2, iconSz, iconSz);
+            Color iconColor = _active ? OledTheme.Accent : (_hovered ? OledTheme.TextPrimary : OledTheme.TextMuted);
+            OledVectors.DrawIcon(g, IconKind, iconRect, iconColor, 1.65f);
+
+            int rightLimit = Width - _scale(10);
+            if (!string.IsNullOrEmpty(_badgeText))
+            {
+                Size bsz = TextRenderer.MeasureText(_badgeText, _badgeFont);
+                int bw = Math.Max(_scale(24), bsz.Width + _scale(10));
+                int bh = _scale(19);
+                var bRect = new Rectangle(rightLimit - bw, (Height - bh) / 2, bw, bh);
+                using (var bp = OledTheme.CreateRoundedRectPath(bRect, bh / 2))
+                using (var bb = new SolidBrush(_active ? Color.FromArgb(20, 62, 53) : OledTheme.SurfaceElevated))
+                    g.FillPath(bb, bp);
+                TextRenderer.DrawText(g, _badgeText, _badgeFont, bRect,
+                    _active ? OledTheme.Accent : OledTheme.TextMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                rightLimit = bRect.Left - _scale(6);
+            }
+
+            int textX = iconRect.Right + _scale(10);
+            var textRect = new Rectangle(textX, 0, Math.Max(20, rightLimit - textX), Height);
+            TextRenderer.DrawText(g, Text, _active ? _fontBold : _fontRegular, textRect,
+                _active ? OledTheme.TextPrimary : (_hovered ? OledTheme.TextPrimary : OledTheme.TextSecondary),
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    /// <summary>
+    /// Authentic Apple Music segmented pill control with smooth active segment pill
+    /// and per-segment hover explanation feedback.
+    /// </summary>
+    internal sealed class OledSegmentedControl : Control
+    {
+        private string[] _labels = new string[0];
+        private string[] _tooltips;
+        private int _selectedIndex = 0;
+        private int _hoverIndex = -1;
+        private readonly Func<int, int> _scale;
+        private readonly Font _fontNormal;
+        private readonly Font _fontActive;
+
+        public event EventHandler SelectedIndexChanged;
+        public Action<int, string, string> SegmentHovered;
+
+        public int SelectedIndex
+        {
+            get { return _selectedIndex; }
+            set
+            {
+                int clamped = _labels.Length == 0 ? -1 : Math.Max(-1, Math.Min(_labels.Length - 1, value));
+                if (_selectedIndex == clamped) return;
+                _selectedIndex = clamped;
+                Invalidate();
+                if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+            }
+        }
+
+        public OledSegmentedControl(string[] labels, string[] tooltips, Func<int, int> scale)
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable |
+                ControlStyles.SupportsTransparentBackColor, true);
+            _labels = labels ?? new string[0];
+            _tooltips = tooltips;
+            _scale = scale;
+            _fontNormal = new Font(OledTheme.TextFontFamily, 8.4f, FontStyle.Regular);
+            _fontActive = new Font(OledTheme.TextFontFamily, 8.4f, FontStyle.Bold);
+            Cursor = Cursors.Hand;
+            BackColor = OledTheme.Surface;
+        }
+
+        public void SetLabels(string[] labels)
+        {
+            _labels = labels ?? new string[0];
+            Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _fontNormal.Dispose();
+                _fontActive.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        private int HitTestIndex(int x)
+        {
+            if (_labels.Length == 0 || Width <= 4) return -1;
+            int pad = _scale(3);
+            int innerW = Math.Max(1, Width - pad * 2);
+            int idx = (int)((x - pad) / (double)innerW * _labels.Length);
+            if (idx < 0 || idx >= _labels.Length) return -1;
+            return idx;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int idx = HitTestIndex(e.X);
+            if (idx != _hoverIndex)
+            {
+                _hoverIndex = idx;
+                Invalidate();
+                if (idx >= 0 && SegmentHovered != null)
+                {
+                    string tip = (_tooltips != null && idx < _tooltips.Length) ? _tooltips[idx] : null;
+                    SegmentHovered(idx, _labels[idx], tip);
+                }
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverIndex != -1)
+            {
+                _hoverIndex = -1;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                Focus();
+                int idx = HitTestIndex(e.X);
+                if (idx >= 0) SelectedIndex = idx;
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (_labels.Length == 0) return;
+            if (e.KeyCode == Keys.Left)
+            {
+                SelectedIndex = Math.Max(0, (_selectedIndex <= 0 ? 0 : _selectedIndex - 1));
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Right)
+            {
+                SelectedIndex = Math.Min(_labels.Length - 1, _selectedIndex + 1);
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            Color bgClear = Parent != null ? Parent.BackColor : OledTheme.Surface;
+            g.Clear(bgClear);
+
+            var trackRect = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (trackRect.Width <= 4 || trackRect.Height <= 4) return;
+
+            using (var trackPath = OledTheme.CreateRoundedRectPath(trackRect, _scale(10)))
+            using (var trackBrush = new SolidBrush(OledTheme.SegmentTrack))
+            using (var trackBorder = new Pen(OledTheme.Border, 1f))
+            {
+                g.FillPath(trackBrush, trackPath);
+                g.DrawPath(trackBorder, trackPath);
+            }
+
+            if (_labels.Length == 0) return;
+
+            int pad = _scale(3);
+            float segW = (Width - pad * 2) / (float)_labels.Length;
+            int segH = Height - pad * 2;
+
+            for (int i = 0; i < _labels.Length; i++)
+            {
+                int sx = (int)Math.Round(pad + i * segW);
+                int sw = Math.Max(4, (int)Math.Round(pad + (i + 1) * segW) - sx);
+                var segRect = new Rectangle(sx, pad, sw, segH);
+                bool active = (i == _selectedIndex);
+                bool hover = (i == _hoverIndex && !active);
+
+                if (active)
+                {
+                    using (var sp = OledTheme.CreateRoundedRectPath(segRect, _scale(7)))
+                    using (var fill = new SolidBrush(OledTheme.SegmentActive))
+                    using (var border = new Pen(OledTheme.AccentDark, 1f))
+                    {
+                        g.FillPath(fill, sp);
+                        g.DrawPath(border, sp);
+                    }
+                }
+                else if (hover)
+                {
+                    using (var sp = OledTheme.CreateRoundedRectPath(segRect, _scale(7)))
+                    using (var fill = new SolidBrush(Color.FromArgb(24, 30, 42)))
+                        g.FillPath(fill, sp);
+                }
+
+                Color fg = active ? OledTheme.Accent : (hover ? OledTheme.TextPrimary : OledTheme.TextSecondary);
+                TextRenderer.DrawText(g, _labels[i], active ? _fontActive : _fontNormal, segRect, fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Apple Music rounded pill search input with hand-drawn magnifying glass icon
+    /// and automatic click-to-clear "x" button.
+    /// </summary>
+    internal sealed class OledSearchBox : Panel
+    {
+        private readonly TextBox _textBox;
+        private readonly OledPillButton _clearBtn;
+        private readonly Func<int, int> _scale;
+        private bool _focused;
+
+        public event EventHandler SearchTextChanged;
+        public event EventHandler EnterPressed;
+        public event EventHandler EscapePressed;
+
+        public string SearchText
+        {
+            get { return _textBox.Text; }
+            set { _textBox.Text = value ?? ""; }
+        }
+
+        public TextBox InnerTextBox { get { return _textBox; } }
+        public Color OuterBackColor { get; set; }
+
+        public OledSearchBox(string placeholder, bool showSearchIcon, Color outerBg, Func<int, int> scale)
+        {
+            _scale = scale;
+            OuterBackColor = outerBg;
+            DoubleBuffered = true;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = OledTheme.SurfaceElevated;
+
+            int leftPad = showSearchIcon ? S(30) : S(12);
+            Padding = new Padding(leftPad, S(7), S(28), S(6));
+
+            _textBox = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                BackColor = OledTheme.SurfaceElevated,
+                ForeColor = OledTheme.TextPrimary,
+                BorderStyle = BorderStyle.None,
+                Font = new Font(OledTheme.TextFontFamily, 9.1f)
+            };
+            NativeApi.SetCueBanner(_textBox, placeholder);
+            _textBox.GotFocus += delegate { _focused = true; Invalidate(); };
+            _textBox.LostFocus += delegate { _focused = false; Invalidate(); };
+            _textBox.TextChanged += delegate
+            {
+                _clearBtn.Visible = _textBox.Text.Length > 0;
+                if (SearchTextChanged != null) SearchTextChanged(this, EventArgs.Empty);
+            };
+            _textBox.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    if (EnterPressed != null) EnterPressed(this, EventArgs.Empty);
+                }
+                else if (e.KeyCode == Keys.Escape && _textBox.Text.Length > 0)
+                {
+                    e.SuppressKeyPress = true;
+                    _textBox.Clear();
+                    if (EscapePressed != null) EscapePressed(this, EventArgs.Empty);
+                }
+            };
+
+            _clearBtn = new OledPillButton
+            {
+                Text = "",
+                IconKind = OledIconKind.ClearX,
+                Style = PillButtonStyle.Ghost,
+                CornerRadius = -1,
+                Size = new Size(S(20), S(20)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Visible = false,
+                OuterBackColor = OledTheme.SurfaceElevated,
+                BackColor = OledTheme.SurfaceElevated
+            };
+            _clearBtn.Click += delegate
+            {
+                _textBox.Clear();
+                _textBox.Focus();
+            };
+
+            SizeChanged += delegate
+            {
+                _clearBtn.Location = new Point(Width - S(25), (Height - _clearBtn.Height) / 2);
+            };
+            Click += delegate { _textBox.Focus(); };
+
+            Controls.Add(_textBox);
+            Controls.Add(_clearBtn);
+            Tag = showSearchIcon;
+        }
+
+        private int S(int px) { return _scale(px); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.Clear(OuterBackColor);
+
+            var rc = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (rc.Width <= 2 || rc.Height <= 2) return;
+
+            using (var path = OledTheme.CreateRoundedRectPath(rc, S(10)))
+            using (var fill = new SolidBrush(OledTheme.SurfaceElevated))
+            using (var border = new Pen(_focused ? OledTheme.Accent : OledTheme.Border, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+
+            if (Tag is bool && (bool)Tag)
+            {
+                int sz = S(13);
+                var ir = new Rectangle(S(11), (Height - sz) / 2, sz, sz);
+                OledVectors.DrawIcon(g, OledIconKind.Search, ir,
+                    _focused ? OledTheme.Accent : OledTheme.TextMuted, 1.55f);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Apple Music "Now Playing"-style live protection capsule in the header bar,
+    /// displaying live status, idle progress scrubber, and quick Pause / Minimize controls.
+    /// </summary>
+    internal sealed class NowProtectingCapsule : Panel
+    {
+        private readonly Func<int, int> _scale;
+        private readonly Label _titleLbl;
+        private readonly Label _subLbl;
+        private readonly OledPillButton _pauseBtn;
+        private readonly OledPillButton _minBtn;
+        private Color _dotColor = OledTheme.Success;
+        private double _progressRatio = 0.0;
+
+        public Color GradientTopColor { get; set; }
+        public Color GradientBottomColor { get; set; }
+
+        public OledPillButton PauseButton { get { return _pauseBtn; } }
+        public OledPillButton MinimizeButton { get { return _minBtn; } }
+
+        public NowProtectingCapsule(Func<int, int> scale, Action onPauseToggle, Action onMinimizeNow)
+        {
+            _scale = scale;
+            GradientTopColor = OledTheme.StageBg;
+            GradientBottomColor = OledTheme.StageBg;
+            DoubleBuffered = true;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = OledTheme.Surface;
+            Size = new Size(S(316), S(50));
+
+            _minBtn = new OledPillButton
+            {
+                Text = "",
+                IconKind = OledIconKind.Minimize,
+                Style = PillButtonStyle.Secondary,
+                CornerRadius = S(8),
+                Size = new Size(S(30), S(28)),
+                Location = new Point(Width - S(39), S(10)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                OuterBackColor = OledTheme.Surface
+            };
+            _minBtn.Click += delegate { if (onMinimizeNow != null) onMinimizeNow(); };
+
+            _pauseBtn = new OledPillButton
+            {
+                Text = "",
+                IconKind = OledIconKind.Pause,
+                Style = PillButtonStyle.Secondary,
+                CornerRadius = S(8),
+                Size = new Size(S(30), S(28)),
+                Location = new Point(Width - S(74), S(10)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                OuterBackColor = OledTheme.Surface
+            };
+            _pauseBtn.Click += delegate { if (onPauseToggle != null) onPauseToggle(); };
+
+            _titleLbl = new Label
+            {
+                Text = "Monitoring OLED",
+                Location = new Point(S(24), S(7)),
+                Size = new Size(Width - S(104), S(18)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
+                ForeColor = OledTheme.TextPrimary,
+                Font = new Font(OledTheme.TextFontFamily, 8.8f, FontStyle.Bold),
+                AutoEllipsis = true
+            };
+
+            _subLbl = new Label
+            {
+                Text = "Scanning live activity...",
+                Location = new Point(S(24), S(25)),
+                Size = new Size(Width - S(104), S(16)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
+                ForeColor = OledTheme.TextMuted,
+                Font = new Font(OledTheme.TextFontFamily, 7.9f),
+                AutoEllipsis = true
+            };
+
+            Controls.Add(_titleLbl);
+            Controls.Add(_subLbl);
+            Controls.Add(_pauseBtn);
+            Controls.Add(_minBtn);
+        }
+
+        private int S(int px) { return _scale(px); }
+
+        public void UpdateStatus(string primary, string secondary, Color dotColor, double progressRatio, bool isPaused)
+        {
+            _titleLbl.Text = primary;
+            _subLbl.Text = secondary;
+            _dotColor = dotColor;
+            _progressRatio = Math.Max(0.0, Math.Min(1.0, progressRatio));
+            _pauseBtn.IconKind = isPaused ? OledIconKind.Play : OledIconKind.Pause;
+            _pauseBtn.Active = isPaused;
+            _pauseBtn.Invalidate();
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+
+            if (Width > 1 && Height > 1 && GradientTopColor != GradientBottomColor)
+            {
+                using (var bgGrad = new LinearGradientBrush(
+                    new Rectangle(0, 0, Width, Height),
+                    GradientTopColor, GradientBottomColor, LinearGradientMode.Vertical))
+                {
+                    g.FillRectangle(bgGrad, 0, 0, Width, Height);
+                }
+            }
+            else
+            {
+                Color bgClear = Parent != null ? Parent.BackColor : OledTheme.StageBg;
+                g.Clear(bgClear);
+            }
+
+            var rc = new Rectangle(0, 0, Width - 1, Height - 1);
+            if (rc.Width <= 4 || rc.Height <= 4) return;
+
+            using (var path = OledTheme.CreateRoundedRectPath(rc, S(11)))
+            {
+                using (var fill = new SolidBrush(OledTheme.Surface))
+                    g.FillPath(fill, path);
+
+                // Subtle Apple Music scrubber bar along the bottom edge of the capsule
+                var state = g.Save();
+                g.SetClip(path);
+                int barH = Math.Max(2, S(3));
+                int barY = Height - barH - 1;
+                using (var track = new SolidBrush(OledTheme.BorderSubtle))
+                    g.FillRectangle(track, 1, barY, Width - 2, barH);
+                int fillW = (int)Math.Round((Width - 2) * _progressRatio);
+                if (fillW > 0)
+                {
+                    using (var prog = new SolidBrush(_dotColor))
+                        g.FillRectangle(prog, 1, barY, fillW, barH);
+                }
+                g.Restore(state);
+
+                using (var border = new Pen(OledTheme.BorderHighlight, 1f))
+                    g.DrawPath(border, path);
+            }
+
+            // Glowing live indicator dot
+            int dotSz = S(8);
+            int dotX = S(10);
+            int dotY = S(12);
+            using (var glow = new SolidBrush(Color.FromArgb(60, _dotColor)))
+            using (var dot = new SolidBrush(_dotColor))
+            {
+                g.FillEllipse(glow, dotX - S(2), dotY - S(2), dotSz + S(4), dotSz + S(4));
+                g.FillEllipse(dot, dotX, dotY, dotSz, dotSz);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Smooth anti-aliased pill toggle switch styled like Apple / Discord / Spotify settings.
     /// </summary>
     internal sealed class OledToggleSwitch : Control
     {
@@ -1863,6 +2993,7 @@ namespace OledProtect
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
             Color parentBg = Parent != null ? Parent.BackColor : OledTheme.Surface;
             g.Clear(parentBg);
@@ -1872,7 +3003,7 @@ namespace OledProtect
 
             Color trackColor = _checked
                 ? (_hovered ? OledTheme.AccentHover : OledTheme.Accent)
-                : (_hovered ? Color.FromArgb(52, 65, 86) : Color.FromArgb(38, 48, 66));
+                : (_hovered ? Color.FromArgb(52, 62, 82) : Color.FromArgb(40, 48, 66));
             Color borderColor = _checked
                 ? trackColor
                 : (_hovered ? OledTheme.TextMuted : OledTheme.Border);
@@ -1892,7 +3023,7 @@ namespace OledProtect
                 : (trackRect.X + pad);
             int knobY = trackRect.Y + pad;
 
-            Color knobColor = _checked ? Color.White : Color.FromArgb(203, 213, 225);
+            Color knobColor = _checked ? Color.White : Color.FromArgb(208, 218, 232);
             using (var knobBrush = new SolidBrush(knobColor))
             {
                 g.FillEllipse(knobBrush, knobX, knobY, knobSize, knobSize);
@@ -1901,12 +3032,12 @@ namespace OledProtect
     }
 
     /// <summary>
-    /// Smooth Spotify-style horizontal range slider with click, drag, wheel, and keyboard support.
+    /// Smooth Spotify-style horizontal range slider with glowing thumb halo.
     /// </summary>
     internal sealed class OledSlider : Control
     {
         private int _min = 1;
-        private int _max = 60;
+        private int _max = 120;
         private int _step = 1;
         private int _value = 5;
         private bool _dragging;
@@ -1957,8 +3088,7 @@ namespace OledProtect
             double ratio = (mouseX - pad) / (double)usable;
             if (ratio < 0.0) ratio = 0.0;
             if (ratio > 1.0) ratio = 1.0;
-            int v = _min + (int)Math.Round(ratio * (_max - _min));
-            Value = v;
+            Value = _min + (int)Math.Round(ratio * (_max - _min));
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -1975,8 +3105,7 @@ namespace OledProtect
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (_dragging)
-                UpdateValueFromX(e.X);
+            if (_dragging) UpdateValueFromX(e.X);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -2019,6 +3148,7 @@ namespace OledProtect
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
             Color parentBg = Parent != null ? Parent.BackColor : OledTheme.Surface;
             g.Clear(parentBg);
@@ -2036,24 +3166,20 @@ namespace OledProtect
 
             var bgTrack = new Rectangle(pad, trackY, trackW, trackH);
             using (var bgPath = OledTheme.CreateRoundedRectPath(bgTrack, trackH / 2))
-            using (var bgBrush = new SolidBrush(Color.FromArgb(38, 48, 66)))
-            {
+            using (var bgBrush = new SolidBrush(Color.FromArgb(40, 49, 68)))
                 g.FillPath(bgBrush, bgPath);
-            }
 
             if (ratio > 0.0)
             {
                 var fillTrack = new Rectangle(pad, trackY, Math.Min(trackW, fillW), trackH);
                 using (var fillPath = OledTheme.CreateRoundedRectPath(fillTrack, trackH / 2))
                 using (var fillBrush = new SolidBrush(_hovered || _dragging ? OledTheme.AccentHover : OledTheme.Accent))
-                {
                     g.FillPath(fillBrush, fillPath);
-                }
             }
 
             if (_hovered || _dragging)
             {
-                using (var haloBrush = new SolidBrush(Color.FromArgb(55, 0, 196, 168)))
+                using (var haloBrush = new SolidBrush(OledTheme.AccentGlow))
                 {
                     int haloR = thumbR + 4;
                     g.FillEllipse(haloBrush, thumbCx - haloR, thumbCy - haloR, haloR * 2, haloR * 2);
@@ -2070,12 +3196,14 @@ namespace OledProtect
     }
 
     /// <summary>
-    /// Reusable Discord/Spotify-style setting card row with subtle hover highlight,
-    /// info "?" indicator, and click-anywhere toggle ergonomics.
+    /// Setting row inside an Apple Music / Discord rounded card. Paints an inset
+    /// rounded hover pill so row highlights never break the parent card's corners,
+    /// plus supports a brief search-jump focus ring.
     /// </summary>
     internal sealed class SettingRowCard : Panel
     {
         private bool _hovered;
+        private bool _searchHighlighted;
         private bool _drawBottomDivider = true;
 
         public bool DrawBottomDivider
@@ -2087,7 +3215,31 @@ namespace OledProtect
         public SettingRowCard()
         {
             DoubleBuffered = true;
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.SupportsTransparentBackColor, true);
             BackColor = OledTheme.Surface;
+        }
+
+        public void FlashSearchHighlight()
+        {
+            _searchHighlighted = true;
+            ApplyRowBg(OledTheme.SurfaceHover);
+            var t = new System.Windows.Forms.Timer { Interval = 1300 };
+            t.Tick += delegate
+            {
+                t.Stop();
+                t.Dispose();
+                if (!IsDisposed)
+                {
+                    _searchHighlighted = false;
+                    ApplyRowBg(_hovered ? OledTheme.SurfaceHover : OledTheme.Surface);
+                }
+            };
+            t.Start();
         }
 
         public void WireHoverEvents()
@@ -2111,13 +3263,18 @@ namespace OledProtect
         {
             if (_hovered == hovered) return;
             _hovered = hovered;
-            Color target = _hovered ? OledTheme.SurfaceHover : OledTheme.Surface;
-            BackColor = target;
-            UpdateTransparentChildBg(this, target);
+            ApplyRowBg((_hovered || _searchHighlighted) ? OledTheme.SurfaceHover : OledTheme.Surface);
+        }
+
+        private void ApplyRowBg(Color childBg)
+        {
+            // Keep own BackColor matching active fill so child controls calling Parent.BackColor match seamlessly
+            BackColor = childBg;
+            UpdateChildBackColors(this, childBg);
             Invalidate();
         }
 
-        private static void UpdateTransparentChildBg(Control parent, Color bg)
+        private static void UpdateChildBackColors(Control parent, Color bg)
         {
             foreach (Control child in parent.Controls)
             {
@@ -2126,10 +3283,10 @@ namespace OledProtect
                     if (!(child.Tag is string && ((string)child.Tag) == "preserve_bg"))
                     {
                         child.BackColor = bg;
-                        UpdateTransparentChildBg(child, bg);
+                        UpdateChildBackColors(child, bg);
                     }
                 }
-                else if (child is OledToggleSwitch || child is OledSlider)
+                else if (child is OledToggleSwitch || child is OledSlider || child is OledSegmentedControl || child is OledPillButton)
                 {
                     child.Invalidate();
                 }
@@ -2138,30 +3295,46 @@ namespace OledProtect
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
-            if (_drawBottomDivider)
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(OledTheme.Surface);
+
+            if (_hovered || _searchHighlighted)
+            {
+                var inset = new Rectangle(6, 2, Math.Max(10, Width - 12), Math.Max(10, Height - 4));
+                using (var path = OledTheme.CreateRoundedRectPath(inset, 9))
+                using (var fill = new SolidBrush(OledTheme.SurfaceHover))
+                {
+                    g.FillPath(fill, path);
+                    if (_searchHighlighted)
+                    {
+                        using (var ring = new Pen(OledTheme.Accent, 1.4f))
+                            g.DrawPath(ring, path);
+                    }
+                }
+            }
+
+            if (_drawBottomDivider && !_hovered && !_searchHighlighted)
             {
                 using (var pen = new Pen(OledTheme.BorderSubtle, 1f))
-                {
-                    e.Graphics.DrawLine(pen, 16, Height - 1, Width - 16, Height - 1);
-                }
+                    g.DrawLine(pen, 18, Height - 1, Width - 18, Height - 1);
             }
         }
     }
 
     // =========================================================================
-    // Visual App & Keyword Picker (Replaces Raw JSON List Editing Completely)
+    // Visual App & Keyword Picker (Apple Music Row Polish + Live Running Pills)
     // =========================================================================
     internal sealed class AppRulePicker : Panel
     {
         private readonly bool _includeRunningApps;
         private readonly HashSet<string> _selectedSet;
         private readonly HashSet<string> _knownEntries;
-        private readonly TextBox _filterBox;
-        private readonly Button _activeOnlyBtn;
+        private readonly OledSearchBox _filterBox;
+        private readonly OledPillButton _activeOnlyBtn;
         private readonly Label _countBadge;
         private readonly ListBox _listBox;
-        private readonly TextBox _customBox;
+        private readonly OledSearchBox _customBox;
         private readonly Func<int, int> _scale;
         private readonly Action _onChanged;
         private List<RuleItem> _visibleItems = new List<RuleItem>();
@@ -2207,64 +3380,46 @@ namespace OledProtect
             }
 
             Dock = DockStyle.Fill;
-            BackColor = OledTheme.PureBlack;
+            BackColor = OledTheme.StageBg;
             Padding = new Padding(0);
 
-            // Description banner card
-            var descCard = new Panel
+            // Description rounded banner card
+            var descCard = new OledRoundedContainer
             {
                 Dock = DockStyle.Top,
                 Height = S(46),
-                BackColor = OledTheme.Surface,
+                CornerRadius = S(10),
+                OuterBackColor = OledTheme.StageBg,
+                FillColor = OledTheme.Surface,
+                BorderColor = OledTheme.Border,
+                ShowTopSpecular = true,
                 Padding = new Padding(S(14), S(8), S(14), S(8))
             };
             var descLbl = new Label
             {
                 Text = headerDescription,
                 Dock = DockStyle.Fill,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.8f),
+                Font = new Font(OledTheme.TextFontFamily, 8.7f),
                 TextAlign = ContentAlignment.MiddleLeft
             };
             descCard.Controls.Add(descLbl);
-            descCard.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var p = new Pen(OledTheme.Border, 1f))
-                    e.Graphics.DrawRectangle(p, 0, 0, descCard.Width - 1, descCard.Height - 1);
-            };
 
-            // Search / filter / refresh toolbar
+            // Rounded search + filter + refresh toolbar
             var toolbar = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = S(44),
-                BackColor = OledTheme.PureBlack,
+                Height = S(46),
+                BackColor = OledTheme.StageBg,
                 Padding = new Padding(0, S(8), 0, S(6))
             };
 
-            var searchWrap = new Panel
-            {
-                Dock = DockStyle.Fill,
-                BackColor = OledTheme.SurfaceElevated,
-                Padding = new Padding(S(9), S(5), S(9), S(4))
-            };
-            searchWrap.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var p = new Pen(OledTheme.Border, 1f))
-                    e.Graphics.DrawRectangle(p, 0, 0, searchWrap.Width - 1, searchWrap.Height - 1);
-            };
-
-            _filterBox = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                BackColor = OledTheme.SurfaceElevated,
-                ForeColor = OledTheme.TextPrimary,
-                BorderStyle = BorderStyle.None,
-                Font = new Font("Segoe UI", 9.3f)
-            };
-            NativeApi.SetCueBanner(_filterBox, _includeRunningApps ? "Search apps or running windows..." : "Filter keywords...");
-            _filterBox.TextChanged += delegate { ApplyFilter(); };
-            searchWrap.Controls.Add(_filterBox);
+            _filterBox = new OledSearchBox(
+                _includeRunningApps ? "Search apps or running windows..." : "Filter keywords...",
+                true, OledTheme.StageBg, scale);
+            _filterBox.Dock = DockStyle.Fill;
+            _filterBox.SearchTextChanged += delegate { ApplyFilter(); };
 
             var rightButtons = new FlowLayoutPanel
             {
@@ -2272,28 +3427,45 @@ namespace OledProtect
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 WrapContents = false,
-                BackColor = OledTheme.PureBlack,
+                BackColor = OledTheme.StageBg,
                 Padding = new Padding(S(8), 0, 0, 0)
             };
 
             _countBadge = new Label
             {
                 AutoSize = false,
-                Size = new Size(S(82), S(28)),
+                Size = new Size(S(80), S(32)),
                 TextAlign = ContentAlignment.MiddleCenter,
-                BackColor = OledTheme.AccentSoft,
+                BackColor = OledTheme.StageBg,
                 ForeColor = OledTheme.Accent,
-                Font = new Font("Segoe UI", 8.3f, FontStyle.Bold),
+                Font = new Font(OledTheme.TextFontFamily, 8.3f, FontStyle.Bold),
                 Margin = new Padding(0, 0, S(6), 0)
             };
+            _countBadge.Paint += delegate(object s, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(OledTheme.StageBg);
+                var rc = new Rectangle(0, S(3), _countBadge.Width - 1, _countBadge.Height - S(6));
+                using (var p = OledTheme.CreateRoundedRectPath(rc, rc.Height / 2))
+                using (var b = new SolidBrush(OledTheme.AccentSoft))
+                    e.Graphics.FillPath(b, p);
+                TextRenderer.DrawText(e.Graphics, _countBadge.Text, _countBadge.Font, rc,
+                    OledTheme.Accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            };
 
-            _activeOnlyBtn = CreateToolbarButton("Selected Only", S(104));
+            _activeOnlyBtn = new OledPillButton
+            {
+                Text = "Selected Only",
+                Size = new Size(S(108), S(32)),
+                CornerRadius = S(9),
+                Style = PillButtonStyle.Secondary,
+                OuterBackColor = OledTheme.StageBg,
+                Margin = new Padding(0, 0, S(6), 0)
+            };
             _activeOnlyBtn.Click += delegate
             {
                 _activeOnly = !_activeOnly;
-                _activeOnlyBtn.BackColor = _activeOnly ? OledTheme.AccentSoft : OledTheme.SurfaceElevated;
-                _activeOnlyBtn.ForeColor = _activeOnly ? OledTheme.Accent : OledTheme.TextPrimary;
-                _activeOnlyBtn.FlatAppearance.BorderColor = _activeOnly ? OledTheme.AccentDark : OledTheme.Border;
+                _activeOnlyBtn.Active = _activeOnly;
                 ApplyFilter();
             };
 
@@ -2302,7 +3474,16 @@ namespace OledProtect
 
             if (_includeRunningApps)
             {
-                var refreshBtn = CreateToolbarButton("Refresh Apps", S(102));
+                var refreshBtn = new OledPillButton
+                {
+                    Text = "Refresh",
+                    IconKind = OledIconKind.Refresh,
+                    Size = new Size(S(94), S(32)),
+                    CornerRadius = S(9),
+                    Style = PillButtonStyle.Secondary,
+                    OuterBackColor = OledTheme.StageBg,
+                    Margin = new Padding(0)
+                };
                 refreshBtn.Click += delegate { ReloadEntries(); };
                 help.Register(refreshBtn, "Refresh Running Apps",
                     "Re-scans all currently open windows and active Windows audio sessions so you can check or uncheck any running app with one click.",
@@ -2312,73 +3493,42 @@ namespace OledProtect
 
             help.Register(_filterBox, "Search & Filter",
                 "Type any part of an app name, window title, or keyword to quickly narrow down the list below.",
-                false);
+                true);
             help.Register(_activeOnlyBtn, "Selected Only Filter",
                 "Toggle between showing only your currently enabled items or the full list including detected running apps.",
                 false);
 
-            toolbar.Controls.Add(searchWrap);
+            toolbar.Controls.Add(_filterBox);
             toolbar.Controls.Add(rightButtons);
 
-            // Bottom "Add custom item" bar
+            // Bottom "Add custom item" rounded pill bar
             var addBar = new Panel
             {
                 Dock = DockStyle.Bottom,
                 Height = S(44),
-                BackColor = OledTheme.PureBlack,
+                BackColor = OledTheme.StageBg,
                 Padding = new Padding(0, S(8), 0, 0)
             };
 
-            var customWrap = new Panel
-            {
-                Dock = DockStyle.Fill,
-                BackColor = OledTheme.SurfaceElevated,
-                Padding = new Padding(S(9), S(6), S(9), S(4))
-            };
-            customWrap.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var p = new Pen(OledTheme.Border, 1f))
-                    e.Graphics.DrawRectangle(p, 0, 0, customWrap.Width - 1, customWrap.Height - 1);
-            };
-
-            _customBox = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                BackColor = OledTheme.SurfaceElevated,
-                ForeColor = OledTheme.TextPrimary,
-                BorderStyle = BorderStyle.None,
-                Font = new Font("Segoe UI", 9.3f)
-            };
-            NativeApi.SetCueBanner(_customBox, placeholderAdd);
-            _customBox.KeyDown += delegate(object s, KeyEventArgs e)
-            {
-                if (e.KeyCode == Keys.Enter)
-                {
-                    e.SuppressKeyPress = true;
-                    AddCustomEntry();
-                }
-            };
-            customWrap.Controls.Add(_customBox);
+            _customBox = new OledSearchBox(placeholderAdd, false, OledTheme.StageBg, scale);
+            _customBox.Dock = DockStyle.Fill;
+            _customBox.EnterPressed += delegate { AddCustomEntry(); };
 
             var addBtnWrap = new Panel
             {
                 Dock = DockStyle.Right,
-                Width = S(124),
+                Width = S(132),
                 Padding = new Padding(S(8), 0, 0, 0),
-                BackColor = OledTheme.PureBlack
+                BackColor = OledTheme.StageBg
             };
-            var addBtn = new Button
+            var addBtn = new OledPillButton
             {
-                Text = "+ Add && Enable",
+                Text = "+ Add & Enable",
                 Dock = DockStyle.Fill,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.Accent,
-                ForeColor = OledTheme.PureBlack,
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
-                Cursor = Cursors.Hand
+                CornerRadius = S(10),
+                Style = PillButtonStyle.Primary,
+                OuterBackColor = OledTheme.StageBg
             };
-            addBtn.FlatAppearance.BorderSize = 0;
-            addBtn.FlatAppearance.MouseOverBackColor = OledTheme.AccentHover;
             addBtn.Click += delegate { AddCustomEntry(); };
             addBtnWrap.Controls.Add(addBtn);
 
@@ -2386,32 +3536,36 @@ namespace OledProtect
                 _includeRunningApps
                     ? "Enter a Windows process name (for example 'Spotify' or 'vlc'; '.exe' is removed automatically) and press Enter to add and enable it."
                     : "Enter a window title keyword or phrase (case-insensitive) and press Enter to add and enable it.",
-                false);
+                true);
             help.Register(addBtn, "Add & Enable Entry",
-                "Adds the typed name to this rule list and checks it immediately. Remember to click Save & Apply when finished.",
+                "Adds the typed name to this rule list and checks it immediately. Remember to click Save Changes when finished.",
                 false);
 
-            addBar.Controls.Add(customWrap);
+            addBar.Controls.Add(_customBox);
             addBar.Controls.Add(addBtnWrap);
 
-            // Owner-drawn dark OLED list container
-            var listFrame = new Panel
+            // Rounded card container wrapping owner-drawn list
+            var listFrame = new OledRoundedContainer
             {
                 Dock = DockStyle.Fill,
-                Padding = new Padding(1),
-                BackColor = OledTheme.Border
+                CornerRadius = S(12),
+                OuterBackColor = OledTheme.StageBg,
+                FillColor = OledTheme.Surface,
+                BorderColor = OledTheme.Border,
+                ShowTopSpecular = true,
+                Padding = new Padding(S(6), S(6), S(6), S(6))
             };
 
             _listBox = new ListBox
             {
                 Dock = DockStyle.Fill,
                 DrawMode = DrawMode.OwnerDrawFixed,
-                ItemHeight = S(34),
+                ItemHeight = S(38),
                 IntegralHeight = false,
                 BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextPrimary,
                 BorderStyle = BorderStyle.None,
-                Font = new Font("Segoe UI", 9.2f)
+                Font = new Font(OledTheme.TextFontFamily, 9.2f)
             };
             _listBox.HandleCreated += delegate { NativeApi.ApplyDarkScrollbarTheme(_listBox.Handle); };
             _listBox.DrawItem += OnDrawItem;
@@ -2437,13 +3591,12 @@ namespace OledProtect
             help.Register(_listBox, "Interactive Rule List",
                 _includeRunningApps
                     ? "Click any row to toggle whether this rule applies to that app. Apps with a green 'Running' badge are currently open on your PC. Unchecked items that are not running are removed automatically on Save."
-                    : "Click any row to enable or disable that keyword pattern. Unchecked keywords are removed when you click Save & Apply.",
+                    : "Click any row to enable or disable that keyword pattern. Unchecked keywords are removed when you click Save Changes.",
                 false);
 
             listFrame.Controls.Add(_listBox);
 
-            // Spacer between descCard and toolbar
-            var topSpacer = new Panel { Dock = DockStyle.Top, Height = S(4), BackColor = OledTheme.PureBlack };
+            var topSpacer = new Panel { Dock = DockStyle.Top, Height = S(2), BackColor = OledTheme.StageBg };
 
             Controls.Add(listFrame);
             Controls.Add(addBar);
@@ -2455,24 +3608,6 @@ namespace OledProtect
         }
 
         private int S(int px) { return _scale(px); }
-
-        private Button CreateToolbarButton(string text, int width)
-        {
-            var btn = new Button
-            {
-                Text = text,
-                Size = new Size(width, S(28)),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.SurfaceElevated,
-                ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 8.3f, FontStyle.Bold),
-                Cursor = Cursors.Hand,
-                Margin = new Padding(0, 0, S(6), 0)
-            };
-            btn.FlatAppearance.BorderColor = OledTheme.Border;
-            btn.FlatAppearance.MouseOverBackColor = OledTheme.Hover;
-            return btn;
-        }
 
         private string CleanEntry(string raw)
         {
@@ -2504,11 +3639,11 @@ namespace OledProtect
 
         private void AddCustomEntry()
         {
-            string clean = CleanEntry(_customBox.Text);
+            string clean = CleanEntry(_customBox.SearchText);
             if (string.IsNullOrEmpty(clean)) return;
             _selectedSet.Add(clean);
             _knownEntries.Add(clean);
-            _customBox.Clear();
+            _customBox.SearchText = "";
             ReloadEntries();
             if (_onChanged != null) _onChanged();
         }
@@ -2537,7 +3672,6 @@ namespace OledProtect
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var list = new List<RuleItem>();
 
-            // 1. Checked items first (alphabetical)
             foreach (var sel in _selectedSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
             {
                 if (!seen.Add(sel)) continue;
@@ -2546,7 +3680,6 @@ namespace OledProtect
                 list.Add(new RuleItem { Value = sel, IsRunning = isRun, RunningTitle = runTitle });
             }
 
-            // 2. Unchecked known items (so user can re-check during session before saving)
             foreach (var known in _knownEntries.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
             {
                 if (!seen.Add(known)) continue;
@@ -2555,7 +3688,6 @@ namespace OledProtect
                 list.Add(new RuleItem { Value = known, IsRunning = isRun, RunningTitle = runTitle });
             }
 
-            // 3. Running apps not yet configured
             if (_includeRunningApps)
             {
                 foreach (var kv in runningMap.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
@@ -2571,7 +3703,7 @@ namespace OledProtect
 
         private void ApplyFilter()
         {
-            string q = (_filterBox.Text ?? "").Trim();
+            string q = (_filterBox.SearchText ?? "").Trim();
             _visibleItems = new List<RuleItem>();
             foreach (var item in _allItems)
             {
@@ -2593,6 +3725,7 @@ namespace OledProtect
             _listBox.EndUpdate();
 
             _countBadge.Text = _selectedSet.Count == 1 ? "1 active" : (_selectedSet.Count + " active");
+            _countBadge.Invalidate();
         }
 
         private void OnListMouseMove(object sender, MouseEventArgs e)
@@ -2609,8 +3742,7 @@ namespace OledProtect
         private void OnListMouseClick(object sender, MouseEventArgs e)
         {
             int idx = _listBox.IndexFromPoint(e.Location);
-            if (idx >= 0)
-                ToggleItemAt(idx);
+            if (idx >= 0) ToggleItemAt(idx);
         }
 
         private void ToggleItemAt(int index)
@@ -2623,6 +3755,7 @@ namespace OledProtect
                 _selectedSet.Add(item.Value);
 
             _countBadge.Text = _selectedSet.Count == 1 ? "1 active" : (_selectedSet.Count + " active");
+            _countBadge.Invalidate();
             _listBox.Invalidate(_listBox.GetItemRectangle(index));
             if (_onChanged != null) _onChanged();
         }
@@ -2636,45 +3769,46 @@ namespace OledProtect
 
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
-            Color bg = isHover ? OledTheme.SurfaceHover : OledTheme.Surface;
-            using (var bgBrush = new SolidBrush(bg))
+            using (var bgBrush = new SolidBrush(OledTheme.Surface))
                 g.FillRectangle(bgBrush, e.Bounds);
 
-            using (var divPen = new Pen(OledTheme.BorderSubtle, 1f))
-                g.DrawLine(divPen, e.Bounds.X + S(12), e.Bounds.Bottom - 1, e.Bounds.Right - S(12), e.Bounds.Bottom - 1);
+            if (isHover)
+            {
+                var pill = new Rectangle(e.Bounds.X + S(2), e.Bounds.Y + S(2), e.Bounds.Width - S(4), e.Bounds.Height - S(4));
+                using (var pp = OledTheme.CreateRoundedRectPath(pill, S(8)))
+                using (var pb = new SolidBrush(OledTheme.SurfaceHover))
+                    g.FillPath(pb, pp);
+            }
+            else
+            {
+                using (var divPen = new Pen(OledTheme.BorderSubtle, 1f))
+                    g.DrawLine(divPen, e.Bounds.X + S(12), e.Bounds.Bottom - 1, e.Bounds.Right - S(12), e.Bounds.Bottom - 1);
+            }
 
-            // Custom dark checkbox
-            int boxSize = S(17);
+            // Rounded modern checkbox
+            int boxSize = S(18);
             var boxRect = new Rectangle(
-                e.Bounds.X + S(14),
+                e.Bounds.X + S(12),
                 e.Bounds.Y + (e.Bounds.Height - boxSize) / 2,
                 boxSize,
                 boxSize);
 
-            using (var boxPath = OledTheme.CreateRoundedRectPath(boxRect, S(4)))
+            using (var boxPath = OledTheme.CreateRoundedRectPath(boxRect, S(5)))
             {
                 if (isChecked)
                 {
                     using (var fill = new SolidBrush(OledTheme.Accent))
                         g.FillPath(fill, boxPath);
-                    using (var checkPen = new Pen(OledTheme.PureBlack, Math.Max(2f, S(2))))
-                    {
-                        checkPen.StartCap = LineCap.Round;
-                        checkPen.EndCap = LineCap.Round;
-                        checkPen.LineJoin = LineJoin.Round;
-                        g.DrawLines(checkPen, new Point[]
-                        {
-                            new Point(boxRect.X + S(4), boxRect.Y + S(9)),
-                            new Point(boxRect.X + S(7), boxRect.Y + S(12)),
-                            new Point(boxRect.X + S(13), boxRect.Y + S(5))
-                        });
-                    }
+                    OledVectors.DrawIcon(g, OledIconKind.Check,
+                        new Rectangle(boxRect.X + S(2), boxRect.Y + S(2), boxRect.Width - S(4), boxRect.Height - S(4)),
+                        OledTheme.PureBlack, Math.Max(2f, S(2)));
                 }
                 else
                 {
                     using (var fill = new SolidBrush(OledTheme.SurfaceElevated))
-                    using (var border = new Pen(isHover ? OledTheme.TextSecondary : OledTheme.Border, 1.2f))
+                    using (var border = new Pen(isHover ? OledTheme.TextSecondary : OledTheme.BorderHighlight, 1.2f))
                     {
                         g.FillPath(fill, boxPath);
                         g.DrawPath(border, boxPath);
@@ -2682,17 +3816,17 @@ namespace OledProtect
                 }
             }
 
-            // Right-side "Running" pill + window title (when app is currently open)
+            // Right-side "Running" pill + window title
             int rightLimit = e.Bounds.Right - S(12);
             if (item.IsRunning)
             {
-                using (var badgeFont = new Font("Segoe UI", 7.8f, FontStyle.Bold))
-                using (var titleFont = new Font("Segoe UI", 8.2f, FontStyle.Regular))
+                using (var badgeFont = new Font(OledTheme.TextFontFamily, 7.8f, FontStyle.Bold))
+                using (var titleFont = new Font(OledTheme.TextFontFamily, 8.2f, FontStyle.Regular))
                 {
                     string badgeText = "Running";
                     Size badgeSz = TextRenderer.MeasureText(badgeText, badgeFont);
-                    int pillW = badgeSz.Width + S(14);
-                    int pillH = S(20);
+                    int pillW = badgeSz.Width + S(16);
+                    int pillH = S(21);
                     var pillRect = new Rectangle(rightLimit - pillW, e.Bounds.Y + (e.Bounds.Height - pillH) / 2, pillW, pillH);
 
                     using (var pillPath = OledTheme.CreateRoundedRectPath(pillRect, pillH / 2))
@@ -2701,9 +3835,9 @@ namespace OledProtect
                     {
                         g.FillPath(pillBg, pillPath);
                         int dotSz = S(6);
-                        g.FillEllipse(dotBrush, pillRect.X + S(6), pillRect.Y + (pillH - dotSz) / 2, dotSz, dotSz);
+                        g.FillEllipse(dotBrush, pillRect.X + S(7), pillRect.Y + (pillH - dotSz) / 2, dotSz, dotSz);
                     }
-                    var badgeTextRect = new Rectangle(pillRect.X + S(12), pillRect.Y, pillRect.Width - S(14), pillRect.Height);
+                    var badgeTextRect = new Rectangle(pillRect.X + S(14), pillRect.Y, pillRect.Width - S(16), pillRect.Height);
                     TextRenderer.DrawText(g, badgeText, badgeFont, badgeTextRect,
                         OledTheme.Success, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPadding);
 
@@ -2724,10 +3858,9 @@ namespace OledProtect
                 }
             }
 
-            // Primary process or keyword label
             int textX = boxRect.Right + S(12);
             var labelRect = new Rectangle(textX, e.Bounds.Y, Math.Max(40, rightLimit - textX), e.Bounds.Height);
-            using (var nameFont = new Font("Segoe UI", 9.3f, isChecked ? FontStyle.Bold : FontStyle.Regular))
+            using (var nameFont = new Font(OledTheme.TextFontFamily, 9.3f, isChecked ? FontStyle.Bold : FontStyle.Regular))
             {
                 TextRenderer.DrawText(g, item.Value, nameFont, labelRect,
                     isChecked ? OledTheme.TextPrimary : OledTheme.TextSecondary,
@@ -2742,15 +3875,29 @@ namespace OledProtect
     }
 
     // =========================================================================
-    // Discord / Spotify-Style Pure-Black OLED Settings Window
+    // Apple Music x Discord x Spotify Pure-Black OLED Settings Window
     // =========================================================================
-    // Architecture:
-    //   - Left Navigation Sidebar (3 sections, 6 pages) with pill highlight
-    //   - Right Scrollable Content Host covering 100% of AppConfig visually
-    //   - Live Hover Explainer Bar + Owner-Drawn Dark OLED ToolTips on EVERY setting
-    //   - Dirty-state tracking ("Unsaved changes"), Reset to Defaults, Save & Apply
+    // Visual architecture:
+    //   - Outer pure #000000 OLED canvas with Spotify-style 10px pure-black gutters
+    //   - Left floating rounded Apple Music sidebar (brand + global search pill +
+    //     vector-icon nav pills with Discord active indicator + shield status card)
+    //   - Right floating rounded stage with moody per-page atmospheric top glow,
+    //     Apple Music hero header + live "Now Protecting" capsule with scrubber bar,
+    //     rounded Discord setting cards with inset hover pills, instant hover
+    //     explainer card + dark floating tooltips, and Discord unsaved-changes bar.
     internal sealed class SettingsForm : Form
     {
+        private sealed class SearchEntry
+        {
+            public string Title;
+            public string Subtitle;
+            public string Explanation;
+            public int PageIndex;
+            public string PageName;
+            public SettingRowCard TargetRow;
+            public Panel ScrollHost;
+        }
+
         private readonly MonitorEngine _engine;
         private readonly float _dpiScale;
         private readonly HoverHelpManager _help;
@@ -2759,13 +3906,29 @@ namespace OledProtect
         private bool _isDirty;
         private bool _loadingUi;
 
-        // Sidebar navigation state
-        private readonly List<Button> _navButtons = new List<Button>();
-        private readonly List<Panel> _pages = new List<Panel>();
+        // Cached fonts (disposed cleanly on Form dispose)
         private readonly Font _navFontRegular;
         private readonly Font _navFontBold;
-        private readonly Label _pageHeaderTitle;
-        private readonly Label _pageHeaderSubtitle;
+        private readonly Font _badgeFont;
+        private readonly Font _heroTitleFont;
+        private readonly Font _heroSubFont;
+        private readonly Font _footerFontRegular;
+        private readonly Font _footerFontBold;
+
+        // Floating main surfaces & header elements
+        private readonly OledRoundedContainer _stagePane;
+        private readonly Panel _heroHeader;
+        private readonly NowProtectingCapsule _nowCapsule;
+        private readonly OledSearchBox _globalSearchBox;
+        private readonly List<OledNavPill> _navPills = new List<OledNavPill>();
+        private readonly List<Panel> _pages = new List<Panel>();
+        private readonly List<SearchEntry> _searchIndex = new List<SearchEntry>();
+        private Panel _searchResultsPage;
+        private Panel _searchResultsStack;
+        private bool _inSearchMode;
+
+        private string _heroTitleText = "";
+        private string _heroSubtitleText = "";
         private readonly string[] _pageTitles = new string[]
         {
             "Protection & Timer",
@@ -2778,37 +3941,40 @@ namespace OledProtect
         private readonly string[] _pageSubtitles = new string[]
         {
             "Control idle timeout, Windows taskbar auto-hide, and background sweep timing.",
-            "Choose which active media, games, calls, and recording sessions pause OLED minimization.",
-            "Visually select running or installed apps for each rule — no config file editing required.",
-            "Manage browser music tabs, dedicated video players, and screen-share window patterns.",
-            "Configure system tray visibility, activity logging, and quick maintenance shortcuts.",
-            "Inspect real-time idle time, active exemptions, and visible windows on this PC."
+            "Choose which active videos, games, calls, and recording sessions pause OLED minimization.",
+            "Visually select running or installed apps for every protection rule — no JSON editing.",
+            "Customize music browser tabs, web browsers, dedicated video players, and screen-share banners.",
+            "Manage system tray visibility, activity logging, and quick maintenance shortcuts.",
+            "Inspect real-time idle progress, active exemptions, and visible windows on this PC."
         };
         private int _activePageIndex = -1;
 
-        // Contextual Hover Explainer Strip (bottom bar above footer)
+        // Hover Explainer & Discord-style Unsaved Changes Footer
         private readonly Label _hoverTitleLbl;
         private readonly Label _hoverBodyLbl;
-        private readonly Label _dirtyBadgeLbl;
-        private readonly Label _sidebarStatusLbl;
-        private readonly Panel _sidebarStatusDot;
+        private readonly OledRoundedContainer _footerBar;
+        private readonly Label _footerStatusLbl;
+        private readonly OledPillButton _saveBtn;
+        private readonly OledPillButton _cancelBtn;
+        private readonly Label _sidebarSummaryTitle;
+        private readonly Label _sidebarSummarySub;
 
-        // Page 0: Protection & Timer controls
+        // Page 0: Protection & Timer
         private OledSlider _idleSlider;
         private Label _idleValuePill;
+        private OledSegmentedControl _idlePresetSeg;
+        private readonly int[] _idlePresets = new int[] { 2, 5, 10, 15, 30 };
         private OledToggleSwitch _swTaskbar;
         private OledSlider _pollSlider;
         private Label _pollValuePill;
         private OledSlider _cooldownSlider;
         private Label _cooldownValuePill;
-        private readonly List<Button> _idlePresetBtns = new List<Button>();
-        private readonly int[] _idlePresets = new int[] { 2, 5, 10, 15, 30 };
 
-        // Page 1: Smart Exemptions controls
+        // Page 1: Smart Exemptions
         private OledToggleSwitch _swAudioPlayback;
         private OledToggleSwitch _swRequireVisibleAudio;
         private OledToggleSwitch _swSilentFullscreenVideo;
-        private readonly List<Button> _audioSensBtns = new List<Button>();
+        private OledSegmentedControl _audioSensSeg;
         private readonly double[] _audioSensValues = new double[] { 0.0005, 0.001, 0.005, 0.02 };
         private OledToggleSwitch _swD3DFullscreen;
         private OledToggleSwitch _swXInput;
@@ -2819,31 +3985,39 @@ namespace OledProtect
         private OledToggleSwitch _swPresentationMode;
         private OledToggleSwitch _swDisplayRequired;
 
-        // Page 2: App Rules visual pickers
+        // Page 2: App Rules
         private AppRulePicker _pickerNeverBlock;
         private AppRulePicker _pickerMusicApps;
         private AppRulePicker _pickerRecordingApps;
         private AppRulePicker _pickerNeverMinimize;
         private AppRulePicker _pickerMicUtilities;
         private AppRulePicker _pickerExemptFg;
-        private readonly List<Button> _appSubTabBtns = new List<Button>();
+        private OledSegmentedControl _appSubSeg;
         private readonly List<AppRulePicker> _appSubPickers = new List<AppRulePicker>();
+        private readonly string[] _appSubTitles = new string[]
+        {
+            "Never Block", "Music Apps", "Recording", "Never Minimize", "Mic Utilities", "Focused Exempt"
+        };
 
-        // Page 3: Media & Browsers visual pickers
+        // Page 3: Media & Browsers
         private AppRulePicker _pickerMusicKeywords;
         private AppRulePicker _pickerBrowsers;
         private AppRulePicker _pickerVideoPlayers;
         private AppRulePicker _pickerScreenSharePatterns;
-        private readonly List<Button> _mediaSubTabBtns = new List<Button>();
+        private OledSegmentedControl _mediaSubSeg;
         private readonly List<AppRulePicker> _mediaSubPickers = new List<AppRulePicker>();
+        private readonly string[] _mediaSubTitles = new string[]
+        {
+            "Music Tabs", "Browsers", "Video Players", "Screen Share"
+        };
 
-        // Page 4: System & Logging controls
+        // Page 4: System & Logging
         private OledToggleSwitch _swTrayIcon;
         private OledToggleSwitch _swLogEnabled;
-        private readonly List<Button> _logSizeBtns = new List<Button>();
+        private OledSegmentedControl _logSizeSeg;
         private readonly int[] _logSizeValues = new int[] { 128, 256, 512, 1024, 2048 };
 
-        // Page 5: Live Diagnostics labels + refresh timer
+        // Page 5: Live Diagnostics
         private readonly System.Windows.Forms.Timer _diagTimer;
         private Label _diagStateVal;
         private Label _diagIdleVal;
@@ -2869,13 +4043,14 @@ namespace OledProtect
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
             KeyPreview = true;
-            Text = "StillGuard — OLED Protection Settings";
-            Size = new Size(S(960), S(680));
-            MinimumSize = new Size(S(840), S(600));
+            Text = "StillGuard — OLED Panel Protection";
+            Size = new Size(S(1040), S(720));
+            MinimumSize = new Size(S(900), S(620));
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = OledTheme.PureBlack;
             ForeColor = OledTheme.TextPrimary;
-            Font = new Font("Segoe UI", 9f);
+            Font = new Font(OledTheme.TextFontFamily, 9f);
+            Padding = new Padding(S(10));
             if (appIcon != null) Icon = appIcon;
 
             Action applyDarkChrome = delegate
@@ -2889,95 +4064,136 @@ namespace OledProtect
             HandleCreated += delegate { applyDarkChrome(); };
             Load += delegate { applyDarkChrome(); };
 
-            // Initialize dual hover help manager (instant bar + dark floating tooltip)
             _help = new HoverHelpManager(UpdateHoverExplainer, S);
-            _navFontRegular = new Font("Segoe UI", 9.2f, FontStyle.Regular);
-            _navFontBold = new Font("Segoe UI", 9.2f, FontStyle.Bold);
+            _navFontRegular = new Font(OledTheme.TextFontFamily, 9.2f, FontStyle.Regular);
+            _navFontBold = new Font(OledTheme.TextFontFamily, 9.2f, FontStyle.Bold);
+            _badgeFont = new Font(OledTheme.TextFontFamily, 7.6f, FontStyle.Bold);
+            _heroTitleFont = new Font(OledTheme.DisplayFontFamily, 17f, FontStyle.Bold);
+            _heroSubFont = new Font(OledTheme.TextFontFamily, 8.9f, FontStyle.Regular);
+            _footerFontRegular = new Font(OledTheme.TextFontFamily, 8.6f, FontStyle.Regular);
+            _footerFontBold = new Font(OledTheme.TextFontFamily, 8.7f, FontStyle.Bold);
 
             // -----------------------------------------------------------------
-            // 1. Left Discord/Spotify-style Sidebar
+            // 1. Left Floating Rounded Sidebar (Apple Music x Spotify)
             // -----------------------------------------------------------------
-            var sidebar = new Panel
+            var sidebarPane = new OledRoundedContainer
             {
                 Dock = DockStyle.Left,
-                Width = S(226),
-                BackColor = OledTheme.SidebarBg,
-                Padding = new Padding(S(14), S(18), S(14), S(14))
-            };
-            sidebar.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var p = new Pen(OledTheme.Border, 1f))
-                    e.Graphics.DrawLine(p, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
+                Width = S(244),
+                CornerRadius = S(14),
+                OuterBackColor = OledTheme.PureBlack,
+                FillColor = OledTheme.SidebarBg,
+                BorderColor = OledTheme.Border,
+                ShowTopSpecular = true,
+                Padding = new Padding(S(14), S(16), S(14), S(14))
             };
 
-            // Brand header at top of sidebar
+            // Brand header with custom anti-aliased shield icon
             var brandPanel = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = S(54),
+                Height = S(52),
                 BackColor = OledTheme.SidebarBg
+            };
+            var brandIconBox = new Panel
+            {
+                Location = new Point(S(2), S(6)),
+                Size = new Size(S(34), S(34)),
+                BackColor = OledTheme.SidebarBg
+            };
+            brandIconBox.Paint += delegate(object s, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(OledTheme.SidebarBg);
+                var r = new Rectangle(0, 0, brandIconBox.Width - 1, brandIconBox.Height - 1);
+                using (var p = OledTheme.CreateRoundedRectPath(r, S(10)))
+                using (var bg = new SolidBrush(OledTheme.AccentSoft))
+                using (var border = new Pen(OledTheme.AccentDark, 1f))
+                {
+                    e.Graphics.FillPath(bg, p);
+                    e.Graphics.DrawPath(border, p);
+                }
+                OledVectors.DrawIcon(e.Graphics, OledIconKind.Shield,
+                    new Rectangle(S(7), S(7), brandIconBox.Width - S(14), brandIconBox.Height - S(14)),
+                    OledTheme.Accent, 1.8f);
             };
             var brandTitle = new Label
             {
-                Text = "STILLGUARD",
-                Location = new Point(S(6), S(2)),
+                Text = "StillGuard",
+                Location = new Point(S(44), S(3)),
                 AutoSize = true,
-                ForeColor = OledTheme.Accent,
-                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold)
+                BackColor = OledTheme.SidebarBg,
+                ForeColor = OledTheme.TextPrimary,
+                Font = new Font(OledTheme.DisplayFontFamily, 12.5f, FontStyle.Bold)
             };
             var brandSub = new Label
             {
                 Text = "OLED Panel Protection",
-                Location = new Point(S(7), S(26)),
+                Location = new Point(S(45), S(26)),
                 AutoSize = true,
+                BackColor = OledTheme.SidebarBg,
                 ForeColor = OledTheme.TextMuted,
-                Font = new Font("Segoe UI", 8.2f)
+                Font = new Font(OledTheme.TextFontFamily, 8f)
             };
+            brandPanel.Controls.Add(brandIconBox);
             brandPanel.Controls.Add(brandTitle);
             brandPanel.Controls.Add(brandSub);
 
-            // Live status pill pinned to bottom of sidebar
-            var sidebarFooter = new Panel
+            // Apple Music-style top-left Global Settings Search Pill
+            var searchHost = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = S(44),
+                BackColor = OledTheme.SidebarBg,
+                Padding = new Padding(0, S(6), 0, S(6))
+            };
+            _globalSearchBox = new OledSearchBox("Search settings...", true, OledTheme.SidebarBg, S);
+            _globalSearchBox.Dock = DockStyle.Fill;
+            _globalSearchBox.SearchTextChanged += delegate { OnGlobalSearchChanged(); };
+            _help.Register(_globalSearchBox, "Quick Settings Search",
+                "Type any keyword (such as 'Discord', 'taskbar', 'controller', 'webcam', or 'OBS') to instantly find and jump to any StillGuard setting.",
+                true);
+            searchHost.Controls.Add(_globalSearchBox);
+
+            // Sidebar bottom OLED Shield summary card
+            var sidebarFooterCard = new OledRoundedContainer
             {
                 Dock = DockStyle.Bottom,
-                Height = S(50),
+                Height = S(58),
+                CornerRadius = S(11),
+                OuterBackColor = OledTheme.SidebarBg,
+                FillColor = OledTheme.Surface,
+                BorderColor = OledTheme.BorderSubtle,
+                ShowTopSpecular = true,
+                Padding = new Padding(S(12), S(9), S(12), S(9))
+            };
+            _sidebarSummaryTitle = new Label
+            {
+                Text = "OLED Guard Ready",
+                Location = new Point(S(12), S(9)),
+                Size = new Size(S(190), S(19)),
                 BackColor = OledTheme.Surface,
-                Padding = new Padding(S(10), S(8), S(10), S(8))
+                ForeColor = OledTheme.Accent,
+                Font = new Font(OledTheme.TextFontFamily, 8.6f, FontStyle.Bold),
+                AutoEllipsis = true
             };
-            sidebarFooter.Paint += delegate(object s, PaintEventArgs e)
+            _sidebarSummarySub = new Label
             {
-                using (var p = new Pen(OledTheme.Border, 1f))
-                    e.Graphics.DrawRectangle(p, 0, 0, sidebarFooter.Width - 1, sidebarFooter.Height - 1);
+                Text = "5 min idle • Taskbar auto-hide",
+                Location = new Point(S(12), S(29)),
+                Size = new Size(S(190), S(18)),
+                BackColor = OledTheme.Surface,
+                ForeColor = OledTheme.TextMuted,
+                Font = new Font(OledTheme.TextFontFamily, 8f),
+                AutoEllipsis = true
             };
-            _sidebarStatusDot = new Panel
-            {
-                Location = new Point(S(11), S(19)),
-                Size = new Size(S(9), S(9)),
-                BackColor = OledTheme.Success
-            };
-            _sidebarStatusDot.Paint += delegate(object s, PaintEventArgs e)
-            {
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                e.Graphics.Clear(OledTheme.Surface);
-                using (var b = new SolidBrush(_sidebarStatusDot.BackColor))
-                    e.Graphics.FillEllipse(b, 0, 0, _sidebarStatusDot.Width - 1, _sidebarStatusDot.Height - 1);
-            };
-            _sidebarStatusLbl = new Label
-            {
-                Text = "Checking status...",
-                Location = new Point(S(26), S(8)),
-                Size = new Size(S(162), S(34)),
-                ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.2f),
-                TextAlign = ContentAlignment.MiddleLeft
-            };
-            sidebarFooter.Controls.Add(_sidebarStatusDot);
-            sidebarFooter.Controls.Add(_sidebarStatusLbl);
-            _help.Register(sidebarFooter, "Live Protection Status",
-                "Shows StillGuard's current real-time state on your PC. Click 'Live Diagnostics' in the sidebar for a full breakdown.",
+            sidebarFooterCard.Controls.Add(_sidebarSummaryTitle);
+            sidebarFooterCard.Controls.Add(_sidebarSummarySub);
+            _help.Register(sidebarFooterCard, "Active OLED Protection Profile",
+                "Quick summary of your current StillGuard idle timeout and Windows taskbar auto-hide configuration.",
                 true);
 
-            // Sidebar category buttons container
+            // Sidebar navigation pills
             var navFlow = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -2985,148 +4201,204 @@ namespace OledProtect
                 WrapContents = false,
                 AutoScroll = true,
                 BackColor = OledTheme.SidebarBg,
-                Padding = new Padding(0, S(6), 0, S(6))
+                Padding = new Padding(0, S(4), 0, S(4))
             };
+            navFlow.HandleCreated += delegate { NativeApi.ApplyDarkScrollbarTheme(navFlow.Handle); };
 
             AddNavSectionHeader(navFlow, "GENERAL");
-            AddNavItem(navFlow, 0, "Protection && Timer",
+            AddNavItem(navFlow, 0, "Protection & Timer", OledIconKind.Shield,
                 "Set how quickly StillGuard protects your OLED screen, toggle Windows taskbar auto-hide, and tune background check timing.");
-            AddNavItem(navFlow, 1, "Smart Exemptions",
+            AddNavItem(navFlow, 1, "Smart Exemptions", OledIconKind.Sparkles,
                 "Control which activities (videos with audio, games, controllers, calls, recording) automatically pause OLED minimization.");
 
             AddNavSectionHeader(navFlow, "APPS & RULES");
-            AddNavItem(navFlow, 2, "App Rules",
-                "Visually pick running or installed apps for Never Block, Music Apps, Recording Apps, Never Minimize, Mic Utilities, and Focused Exemptions.");
-            AddNavItem(navFlow, 3, "Media && Browsers",
+            AddNavItem(navFlow, 2, "App Rules", OledIconKind.AppsGrid,
+                "Visually pick running or installed apps for Never Block, Music Apps, Recording, Never Minimize, Mic Utilities, and Focused Exemptions.");
+            AddNavItem(navFlow, 3, "Media & Browsers", OledIconKind.MediaPlay,
                 "Customize music browser tab keywords, recognized web browsers, dedicated video players, and screen-share window patterns.");
 
             AddNavSectionHeader(navFlow, "SYSTEM");
-            AddNavItem(navFlow, 4, "System && Logging",
+            AddNavItem(navFlow, 4, "System & Logging", OledIconKind.Gear,
                 "Manage tray icon visibility, diagnostic log file rotation, and quick utilities like opening the log or restoring defaults.");
-            AddNavItem(navFlow, 5, "Live Diagnostics",
+            AddNavItem(navFlow, 5, "Live Diagnostics", OledIconKind.Pulse,
                 "Inspect live idle countdown, active exemption reasons, foreground window detection, and visible windows right now.");
 
-            sidebar.Controls.Add(navFlow);
-            sidebar.Controls.Add(brandPanel);
-            sidebar.Controls.Add(sidebarFooter);
+            sidebarPane.Controls.Add(navFlow);
+            sidebarPane.Controls.Add(searchHost);
+            sidebarPane.Controls.Add(brandPanel);
+            sidebarPane.Controls.Add(sidebarFooterCard);
 
-            // -----------------------------------------------------------------
-            // 2. Right Main Content Column (Header + Pages + Hover Bar + Footer)
-            // -----------------------------------------------------------------
-            var rightColumn = new Panel
+            // Pure-black Spotify gutter between floating sidebar and main stage
+            var gutter = new Panel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Left,
+                Width = S(10),
                 BackColor = OledTheme.PureBlack
             };
 
-            // Page header bar
-            var headerPanel = new Panel
+            // -----------------------------------------------------------------
+            // 2. Right Floating Rounded Main Stage (Apple Music x Spotify x Discord)
+            // -----------------------------------------------------------------
+            _stagePane = new OledRoundedContainer
             {
-                Dock = DockStyle.Top,
-                Height = S(74),
-                BackColor = OledTheme.PureBlack,
-                Padding = new Padding(S(24), S(14), S(24), S(10))
-            };
-            headerPanel.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var p = new Pen(OledTheme.BorderSubtle, 1f))
-                    e.Graphics.DrawLine(p, S(24), headerPanel.Height - 1, headerPanel.Width - S(24), headerPanel.Height - 1);
-            };
-            _pageHeaderTitle = new Label
-            {
-                Location = new Point(S(24), S(14)),
-                AutoSize = true,
-                ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 14f, FontStyle.Bold)
-            };
-            _pageHeaderSubtitle = new Label
-            {
-                Location = new Point(S(25), S(43)),
-                AutoSize = true,
-                ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.8f)
-            };
-            headerPanel.Controls.Add(_pageHeaderTitle);
-            headerPanel.Controls.Add(_pageHeaderSubtitle);
-
-            // Contextual Hover Explainer Bar (updates instantly as you hover any setting!)
-            var hoverBar = new Panel
-            {
-                Dock = DockStyle.Bottom,
-                Height = S(58),
-                BackColor = Color.FromArgb(10, 14, 21),
-                Padding = new Padding(S(18), S(8), S(18), S(8))
-            };
-            hoverBar.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var topLine = new Pen(OledTheme.Border, 1f))
-                using (var accentBar = new SolidBrush(OledTheme.Accent))
-                {
-                    e.Graphics.DrawLine(topLine, 0, 0, hoverBar.Width, 0);
-                    e.Graphics.FillRectangle(accentBar, 0, 1, S(3), hoverBar.Height - 1);
-                }
-            };
-            _hoverTitleLbl = new Label
-            {
-                Text = "TIP  •  Hover over any setting to see what it does",
-                Dock = DockStyle.Top,
-                Height = S(18),
-                ForeColor = OledTheme.Accent,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold)
-            };
-            _hoverBodyLbl = new Label
-            {
-                Text = "Move your cursor over any toggle, slider, button, or category to read a plain-English explanation of how it protects your OLED display.",
                 Dock = DockStyle.Fill,
-                ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.4f),
-                AutoEllipsis = true
+                CornerRadius = S(14),
+                OuterBackColor = OledTheme.PureBlack,
+                FillColor = OledTheme.StageBg,
+                BorderColor = OledTheme.Border,
+                ShowTopSpecular = true,
+                UseHeaderGlow = true,
+                HeaderGlowColor = OledTheme.PageHeaderGlows[0],
+                HeaderGlowHeight = S(115),
+                Padding = new Padding(S(24), S(16), S(24), S(14))
             };
-            hoverBar.Controls.Add(_hoverBodyLbl);
-            hoverBar.Controls.Add(_hoverTitleLbl);
 
-            // Footer Action Bar (Reset Defaults | Unsaved badge | Cancel | Save & Apply)
-            var footerBar = new Panel
+            // Hero Header: Apple Music airy title painted directly onto atmospheric gradient + "Now Protecting" capsule
+            _heroHeader = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = S(78),
+                BackColor = OledTheme.StageBg
+            };
+
+            _nowCapsule = new NowProtectingCapsule(
+                S,
+                delegate { ToggleManualPauseFromUi(); },
+                delegate { TriggerMinimizeNowFromUi(); });
+            _nowCapsule.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _nowCapsule.Location = new Point(_heroHeader.Width - _nowCapsule.Width, S(10));
+            _help.Register(_nowCapsule, "Live Protection Capsule",
+                "Shows StillGuard's live OLED monitoring status and idle scrubber bar in real time. Use the quick buttons to pause for 1 hour or minimize open windows immediately.",
+                false);
+            _help.Register(_nowCapsule.PauseButton, "Pause / Resume Protection",
+                "Temporarily pauses OLED auto-minimization for 1 hour (or resumes immediately if currently paused).",
+                false);
+            _help.Register(_nowCapsule.MinimizeButton, "Minimize All Windows Now",
+                "Immediately sweeps and minimizes open windows (excluding your Never Minimize list) to test OLED desktop protection.",
+                false);
+
+            _heroHeader.Paint += delegate(object s, PaintEventArgs e)
+            {
+                if (_heroHeader.Width <= 4 || _heroHeader.Height <= 4) return;
+                using (var grad = new LinearGradientBrush(
+                    new Rectangle(0, 0, _heroHeader.Width, _heroHeader.Height),
+                    _stagePane.HeaderGlowColor, OledTheme.StageBg, LinearGradientMode.Vertical))
+                {
+                    e.Graphics.FillRectangle(grad, 0, 0, _heroHeader.Width, _heroHeader.Height);
+                }
+                int textW = Math.Max(S(180), _nowCapsule.Left - S(16));
+                var titleRect = new Rectangle(0, S(6), textW, S(34));
+                var subRect = new Rectangle(S(1), S(42), textW, S(22));
+                TextRenderer.DrawText(e.Graphics, _heroTitleText, _heroTitleFont, titleRect,
+                    OledTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(e.Graphics, _heroSubtitleText, _heroSubFont, subRect,
+                    OledTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                using (var line = new Pen(OledTheme.BorderSubtle, 1f))
+                    e.Graphics.DrawLine(line, 0, _heroHeader.Height - 1, _heroHeader.Width, _heroHeader.Height - 1);
+            };
+            _heroHeader.SizeChanged += delegate
+            {
+                _nowCapsule.Location = new Point(Math.Max(S(240), _heroHeader.Width - _nowCapsule.Width), S(10));
+                _heroHeader.Invalidate();
+            };
+            _heroHeader.Controls.Add(_nowCapsule);
+
+            // Instant Hover Explainer Pill Card (above footer)
+            var hoverSpacer = new Panel { Dock = DockStyle.Bottom, Height = S(8), BackColor = OledTheme.StageBg };
+            var hoverCard = new OledRoundedContainer
             {
                 Dock = DockStyle.Bottom,
                 Height = S(56),
-                BackColor = OledTheme.SidebarBg,
-                Padding = new Padding(S(20), S(11), S(20), S(11))
+                CornerRadius = S(11),
+                OuterBackColor = OledTheme.StageBg,
+                FillColor = Color.FromArgb(16, 20, 29),
+                BorderColor = OledTheme.Border,
+                ShowTopSpecular = false,
+                Padding = new Padding(S(16), S(8), S(16), S(8))
             };
-            footerBar.Paint += delegate(object s, PaintEventArgs e)
+            var hoverAccentDot = new Panel
             {
-                using (var topLine = new Pen(OledTheme.Border, 1f))
-                    e.Graphics.DrawLine(topLine, 0, 0, footerBar.Width, 0);
+                Location = new Point(S(14), S(13)),
+                Size = new Size(S(7), S(7)),
+                BackColor = Color.FromArgb(16, 20, 29)
+            };
+            hoverAccentDot.Paint += delegate(object s, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(Color.FromArgb(16, 20, 29));
+                using (var b = new SolidBrush(OledTheme.Accent))
+                    e.Graphics.FillEllipse(b, 0, 0, hoverAccentDot.Width - 1, hoverAccentDot.Height - 1);
+            };
+            _hoverTitleLbl = new Label
+            {
+                Text = "HOVER ANY SETTING FOR DETAILS",
+                Location = new Point(S(27), S(8)),
+                Size = new Size(S(640), S(17)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = Color.FromArgb(16, 20, 29),
+                ForeColor = OledTheme.Accent,
+                Font = new Font(OledTheme.TextFontFamily, 8.1f, FontStyle.Bold),
+                AutoEllipsis = true
+            };
+            _hoverBodyLbl = new Label
+            {
+                Text = "Move your cursor over any switch, slider, segmented preset, or rule to see a plain-English explanation of what it does.",
+                Location = new Point(S(14), S(27)),
+                Size = new Size(S(660), S(20)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = Color.FromArgb(16, 20, 29),
+                ForeColor = OledTheme.TextSecondary,
+                Font = new Font(OledTheme.TextFontFamily, 8.4f),
+                AutoEllipsis = true
+            };
+            hoverCard.SizeChanged += delegate
+            {
+                _hoverTitleLbl.Width = Math.Max(S(160), hoverCard.Width - S(42));
+                _hoverBodyLbl.Width = Math.Max(S(160), hoverCard.Width - S(28));
+            };
+            hoverCard.Controls.Add(hoverAccentDot);
+            hoverCard.Controls.Add(_hoverTitleLbl);
+            hoverCard.Controls.Add(_hoverBodyLbl);
+
+            // Discord-style Floating Unsaved Changes / Action Footer Pill
+            var footerSpacer = new Panel { Dock = DockStyle.Bottom, Height = S(8), BackColor = OledTheme.StageBg };
+            _footerBar = new OledRoundedContainer
+            {
+                Dock = DockStyle.Bottom,
+                Height = S(54),
+                CornerRadius = S(12),
+                OuterBackColor = OledTheme.StageBg,
+                FillColor = OledTheme.Surface,
+                BorderColor = OledTheme.Border,
+                ShowTopSpecular = true,
+                Padding = new Padding(S(14), S(10), S(14), S(10))
             };
 
-            var resetBtn = new Button
+            var resetBtn = new OledPillButton
             {
                 Text = "Reset Defaults",
+                IconKind = OledIconKind.Reset,
                 Dock = DockStyle.Left,
-                Width = S(124),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.SurfaceElevated,
-                ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
-                Cursor = Cursors.Hand
+                Width = S(132),
+                CornerRadius = S(9),
+                Style = PillButtonStyle.Danger,
+                OuterBackColor = OledTheme.Surface
             };
-            resetBtn.FlatAppearance.BorderColor = OledTheme.Border;
-            resetBtn.FlatAppearance.MouseOverBackColor = OledTheme.DangerSoft;
-            resetBtn.MouseEnter += delegate { resetBtn.ForeColor = OledTheme.TextPrimary; };
-            resetBtn.MouseLeave += delegate { resetBtn.ForeColor = OledTheme.TextSecondary; };
             resetBtn.Click += delegate { OnResetDefaultsClick(); };
             _help.Register(resetBtn, "Reset to Recommended Defaults",
-                "Restores every timer, smart exemption, and app rule to StillGuard's OLED-safe defaults (Discord never blocks, music apps minimize, 5-minute idle timeout). Changes are only saved when you click Save & Apply.",
+                "Loads StillGuard's OLED-safe defaults (5-minute timeout, Discord never blocks, music apps minimize). Changes are only committed when you click Save Changes.",
                 false);
 
-            _dirtyBadgeLbl = new Label
+            _footerStatusLbl = new Label
             {
-                Text = "●  Unsaved changes",
-                AutoSize = true,
-                Visible = false,
-                ForeColor = OledTheme.Warning,
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
-                Location = new Point(S(158), S(18))
+                Text = "All changes saved  •  Hot-reloads live",
+                Location = new Point(S(158), S(17)),
+                Size = new Size(S(260), S(20)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
+                ForeColor = OledTheme.TextMuted,
+                Font = new Font(OledTheme.TextFontFamily, 8.6f, FontStyle.Regular),
+                AutoEllipsis = true
             };
 
             var rightActions = new FlowLayoutPanel
@@ -3135,68 +4407,61 @@ namespace OledProtect
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 WrapContents = false,
-                BackColor = OledTheme.SidebarBg,
+                BackColor = OledTheme.Surface,
                 Padding = new Padding(0)
             };
 
-            var cancelBtn = new Button
+            _cancelBtn = new OledPillButton
             {
-                Text = "Cancel",
-                Size = new Size(S(96), S(34)),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.SurfaceElevated,
-                ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9f, FontStyle.Regular),
-                Cursor = Cursors.Hand,
-                Margin = new Padding(0, 0, S(10), 0)
+                Text = "Close",
+                Size = new Size(S(92), S(34)),
+                CornerRadius = S(9),
+                Style = PillButtonStyle.Secondary,
+                OuterBackColor = OledTheme.Surface,
+                Margin = new Padding(0, 0, S(8), 0)
             };
-            cancelBtn.FlatAppearance.BorderColor = OledTheme.Border;
-            cancelBtn.FlatAppearance.MouseOverBackColor = OledTheme.Hover;
-            cancelBtn.Click += delegate { Close(); };
-            _help.Register(cancelBtn, "Cancel",
-                "Closes Settings without saving any unsaved edits.",
+            _cancelBtn.Click += delegate { Close(); };
+            _help.Register(_cancelBtn, "Close / Cancel (Esc)",
+                "Closes the Settings window without saving any unsaved edits.",
                 false);
 
-            var saveBtn = new Button
+            _saveBtn = new OledPillButton
             {
-                Text = "Save && Apply",
-                Size = new Size(S(126), S(34)),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.Accent,
-                ForeColor = OledTheme.PureBlack,
-                Font = new Font("Segoe UI", 9.2f, FontStyle.Bold),
-                Cursor = Cursors.Hand,
+                Text = "Save Changes",
+                IconKind = OledIconKind.Check,
+                Size = new Size(S(136), S(34)),
+                CornerRadius = S(9),
+                Style = PillButtonStyle.Primary,
+                OuterBackColor = OledTheme.Surface,
                 Margin = new Padding(0)
             };
-            saveBtn.FlatAppearance.BorderSize = 0;
-            saveBtn.FlatAppearance.MouseOverBackColor = OledTheme.AccentHover;
-            saveBtn.Click += delegate { OnSaveClick(); };
-            _help.Register(saveBtn, "Save & Apply (Ctrl+S)",
-                "Saves all changes to config.json, updates Windows taskbar auto-hide immediately, and hot-reloads the running StillGuard tray monitor without restarting.",
+            _saveBtn.Click += delegate { OnSaveClick(); };
+            _help.Register(_saveBtn, "Save & Apply Changes (Ctrl+S)",
+                "Saves all changes to config.json, applies Windows taskbar auto-hide immediately, and hot-reloads the running StillGuard tray monitor without restarting.",
                 false);
 
-            rightActions.Controls.Add(cancelBtn);
-            rightActions.Controls.Add(saveBtn);
+            rightActions.Controls.Add(_cancelBtn);
+            rightActions.Controls.Add(_saveBtn);
 
-            footerBar.Controls.Add(_dirtyBadgeLbl);
-            footerBar.Controls.Add(resetBtn);
-            footerBar.Controls.Add(rightActions);
+            _footerBar.Controls.Add(_footerStatusLbl);
+            _footerBar.Controls.Add(resetBtn);
+            _footerBar.Controls.Add(rightActions);
 
-            // Content page host
+            // Main page host
             var contentHost = new Panel
             {
                 Dock = DockStyle.Fill,
-                BackColor = OledTheme.PureBlack,
-                Padding = new Padding(S(24), S(12), S(24), S(12))
+                BackColor = OledTheme.StageBg,
+                Padding = new Padding(0, S(12), 0, S(2))
             };
 
-            // Build all 6 settings pages
             _pages.Add(BuildProtectionTimerPage());
             _pages.Add(BuildSmartExemptionsPage());
             _pages.Add(BuildAppRulesPage());
             _pages.Add(BuildMediaBrowsersPage());
             _pages.Add(BuildSystemLoggingPage());
             _pages.Add(BuildLiveDiagnosticsPage());
+            _searchResultsPage = BuildSearchResultsPage();
 
             for (int i = 0; i < _pages.Count; i++)
             {
@@ -3204,26 +4469,29 @@ namespace OledProtect
                 _pages[i].Visible = false;
                 contentHost.Controls.Add(_pages[i]);
             }
+            _searchResultsPage.Dock = DockStyle.Fill;
+            _searchResultsPage.Visible = false;
+            contentHost.Controls.Add(_searchResultsPage);
 
-            rightColumn.Controls.Add(contentHost);
-            rightColumn.Controls.Add(headerPanel);
-            rightColumn.Controls.Add(hoverBar);
-            rightColumn.Controls.Add(footerBar);
+            _stagePane.Controls.Add(contentHost);
+            _stagePane.Controls.Add(_heroHeader);
+            _stagePane.Controls.Add(hoverSpacer);
+            _stagePane.Controls.Add(hoverCard);
+            _stagePane.Controls.Add(footerSpacer);
+            _stagePane.Controls.Add(_footerBar);
 
-            Controls.Add(rightColumn);
-            Controls.Add(sidebar);
+            Controls.Add(_stagePane);
+            Controls.Add(gutter);
+            Controls.Add(sidebarPane);
 
-            // Populate UI controls from working config
             SyncControlsFromConfig();
             SelectPage(0);
 
-            // Live diagnostics & sidebar status timer (updates every 2s)
             _diagTimer = new System.Windows.Forms.Timer { Interval = 2000 };
             _diagTimer.Tick += delegate { RefreshLiveStatus(); };
             _diagTimer.Start();
             RefreshLiveStatus();
 
-            // Keyboard shortcuts: Ctrl+S saves, Esc closes
             KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Control && e.KeyCode == Keys.S)
@@ -3234,6 +4502,12 @@ namespace OledProtect
                 }
                 else if (e.KeyCode == Keys.Escape)
                 {
+                    if (_inSearchMode)
+                    {
+                        _globalSearchBox.SearchText = "";
+                        e.Handled = true;
+                        return;
+                    }
                     e.Handled = true;
                     Close();
                 }
@@ -3254,13 +4528,41 @@ namespace OledProtect
                 if (_help != null) _help.Dispose();
                 if (_navFontRegular != null) _navFontRegular.Dispose();
                 if (_navFontBold != null) _navFontBold.Dispose();
+                if (_badgeFont != null) _badgeFont.Dispose();
+                if (_heroTitleFont != null) _heroTitleFont.Dispose();
+                if (_heroSubFont != null) _heroSubFont.Dispose();
+                if (_footerFontRegular != null) _footerFontRegular.Dispose();
+                if (_footerFontBold != null) _footerFontBold.Dispose();
             }
             base.Dispose(disposing);
         }
 
-        private int S(int px)
+        private int S(int px) { return (int)Math.Round(px * _dpiScale); }
+
+        private static Color BlendColor(Color a, Color b, double t)
         {
-            return (int)Math.Round(px * _dpiScale);
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+            int r = (int)Math.Round(a.R + (b.R - a.R) * t);
+            int g = (int)Math.Round(a.G + (b.G - a.G) * t);
+            int bl = (int)Math.Round(a.B + (b.B - a.B) * t);
+            return Color.FromArgb(r, g, bl);
+        }
+
+        private void ApplyHeroHeader(string title, string subtitle, Color glowColor)
+        {
+            _heroTitleText = title;
+            _heroSubtitleText = subtitle;
+            _stagePane.HeaderGlowColor = glowColor;
+
+            double topT = _heroHeader.Height > 0 ? (_nowCapsule.Top / (double)_heroHeader.Height) : 0.13;
+            double botT = _heroHeader.Height > 0 ? (_nowCapsule.Bottom / (double)_heroHeader.Height) : 0.77;
+            _nowCapsule.GradientTopColor = BlendColor(glowColor, OledTheme.StageBg, topT);
+            _nowCapsule.GradientBottomColor = BlendColor(glowColor, OledTheme.StageBg, botT);
+
+            _heroHeader.Invalidate();
+            _nowCapsule.Invalidate();
+            _stagePane.Invalidate();
         }
 
         private void UpdateHoverExplainer(string title, string body)
@@ -3273,15 +4575,92 @@ namespace OledProtect
         private void MarkDirty()
         {
             if (_loadingUi) return;
+            UpdateSidebarSummary();
             if (!_isDirty)
             {
                 _isDirty = true;
-                _dirtyBadgeLbl.Visible = true;
+                _footerBar.BorderColor = OledTheme.Warning;
+                _footerBar.Invalidate();
+                _footerStatusLbl.Text = "Careful — you have unsaved changes!";
+                _footerStatusLbl.ForeColor = OledTheme.Warning;
+                _footerStatusLbl.Font = _footerFontBold;
+                _cancelBtn.Text = "Discard";
+                _cancelBtn.Invalidate();
             }
         }
 
+        private void ClearDirtyUi()
+        {
+            _isDirty = false;
+            _footerBar.BorderColor = OledTheme.Border;
+            _footerBar.Invalidate();
+            _footerStatusLbl.Text = "All changes saved  •  Hot-reloads live";
+            _footerStatusLbl.ForeColor = OledTheme.TextMuted;
+            _footerStatusLbl.Font = _footerFontRegular;
+            _cancelBtn.Text = "Close";
+            _cancelBtn.Invalidate();
+        }
+
+        private void UpdateSidebarSummary()
+        {
+            int mins = Math.Max(1, (int)Math.Round(_working.idleTimeoutSeconds / 60.0));
+            _sidebarSummaryTitle.Text = _engine.IsManualPaused ? "OLED Guard Paused" : "OLED Guard Active";
+            _sidebarSummaryTitle.ForeColor = _engine.IsManualPaused ? OledTheme.Warning : OledTheme.Accent;
+            _sidebarSummarySub.Text = string.Format("{0} min idle  •  Taskbar {1}",
+                mins, _taskbarAutoHide ? "Auto-Hide" : "Always On");
+
+            if (_navPills.Count >= 4)
+            {
+                int appRulesTotal =
+                    (_working.neverBlockProcesses != null ? _working.neverBlockProcesses.Count : 0) +
+                    (_working.ignoreAudioFromProcesses != null ? _working.ignoreAudioFromProcesses.Count : 0) +
+                    (_working.captureRecordingProcesses != null ? _working.captureRecordingProcesses.Count : 0) +
+                    (_working.neverMinimizeProcesses != null ? _working.neverMinimizeProcesses.Count : 0) +
+                    (_working.ignoreMicrophoneFromProcesses != null ? _working.ignoreMicrophoneFromProcesses.Count : 0) +
+                    (_working.exemptForegroundProcesses != null ? _working.exemptForegroundProcesses.Count : 0);
+
+                int mediaTotal =
+                    (_working.ignoreMusicBrowserTitlePatterns != null ? _working.ignoreMusicBrowserTitlePatterns.Count : 0) +
+                    (_working.browserProcesses != null ? _working.browserProcesses.Count : 0) +
+                    (_working.videoPlayerProcesses != null ? _working.videoPlayerProcesses.Count : 0) +
+                    (_working.screenShareWindowTitlePatterns != null ? _working.screenShareWindowTitlePatterns.Count : 0);
+
+                _navPills[2].BadgeText = appRulesTotal.ToString();
+                _navPills[3].BadgeText = mediaTotal.ToString();
+            }
+        }
+
+        private void ToggleManualPauseFromUi()
+        {
+            if (_engine.IsManualPaused)
+            {
+                _engine.IsManualPaused = false;
+                _engine.PausedUntil = DateTime.MinValue;
+                _engine.Log("INFO", "User resumed protection from Settings capsule.");
+            }
+            else
+            {
+                _engine.IsManualPaused = true;
+                _engine.PausedUntil = DateTime.Now.AddHours(1);
+                _engine.Log("INFO", "User paused protection for 1 hour from Settings capsule.");
+            }
+            UpdateSidebarSummary();
+            RefreshLiveStatus();
+        }
+
+        private void TriggerMinimizeNowFromUi()
+        {
+            int count = _engine.MinimizeAllApps();
+            _engine.Log("INFO", string.Format("Manual Minimize All from Settings -> {0} window(s).", count));
+            UpdateHoverExplainer("OLED Desktop Sweep Complete",
+                count > 0
+                    ? string.Format("Minimized {0} open window(s). Pair with a pure-black (#000000) desktop wallpaper for true OLED pixel rest.", count)
+                    : "Your desktop is already clear (no eligible open windows to minimize).");
+            RefreshLiveStatus();
+        }
+
         // ---------------------------------------------------------------------
-        // Sidebar Navigation Builders
+        // Sidebar Navigation & Global Search (Apple Music Style)
         // ---------------------------------------------------------------------
         private void AddNavSectionHeader(FlowLayoutPanel host, string text)
         {
@@ -3289,96 +4668,225 @@ namespace OledProtect
             {
                 Text = text,
                 AutoSize = false,
-                Size = new Size(S(192), S(26)),
+                Size = new Size(S(212), S(24)),
+                BackColor = OledTheme.SidebarBg,
                 ForeColor = OledTheme.TextMuted,
-                Font = new Font("Segoe UI", 7.8f, FontStyle.Bold),
+                Font = new Font(OledTheme.TextFontFamily, 7.6f, FontStyle.Bold),
                 TextAlign = ContentAlignment.BottomLeft,
-                Padding = new Padding(S(8), 0, 0, S(4)),
+                Padding = new Padding(S(10), 0, 0, S(3)),
                 Margin = new Padding(0, S(8), 0, S(2))
             };
             host.Controls.Add(lbl);
         }
 
-        private void AddNavItem(FlowLayoutPanel host, int pageIndex, string label, string tooltipBody)
+        private void AddNavItem(FlowLayoutPanel host, int pageIndex, string label, OledIconKind icon, string tooltipBody)
         {
-            var btn = new Button
+            var pill = new OledNavPill(label, icon, _navFontRegular, _navFontBold, _badgeFont, S)
             {
-                Text = "  " + label,
-                Size = new Size(S(196), S(36)),
-                TextAlign = ContentAlignment.MiddleLeft,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.SidebarBg,
-                ForeColor = OledTheme.TextSecondary,
-                Font = _navFontRegular,
-                Cursor = Cursors.Hand,
-                Margin = new Padding(0, S(2), 0, S(2)),
-                Padding = new Padding(S(6), 0, 0, 0)
+                Size = new Size(S(214), S(38)),
+                Margin = new Padding(0, S(2), 0, S(2))
             };
-            btn.FlatAppearance.BorderSize = 0;
-            btn.FlatAppearance.MouseOverBackColor = OledTheme.Surface;
-            btn.Click += delegate { SelectPage(pageIndex); };
-
-            _help.Register(btn, label.Replace("&&", "&"), tooltipBody, false);
-            _navButtons.Add(btn);
-            host.Controls.Add(btn);
+            pill.Click += delegate
+            {
+                if (_inSearchMode) _globalSearchBox.SearchText = "";
+                SelectPage(pageIndex);
+            };
+            _help.Register(pill, label, tooltipBody, false);
+            _navPills.Add(pill);
+            host.Controls.Add(pill);
         }
 
         private void SelectPage(int index)
         {
-            if (index < 0 || index >= _pages.Count || index == _activePageIndex) return;
+            if (index < 0 || index >= _pages.Count) return;
+            _inSearchMode = false;
+            _searchResultsPage.Visible = false;
             _activePageIndex = index;
 
             for (int i = 0; i < _pages.Count; i++)
             {
                 bool active = (i == index);
                 _pages[i].Visible = active;
-                _navButtons[i].BackColor = active ? OledTheme.AccentSoft : OledTheme.SidebarBg;
-                _navButtons[i].ForeColor = active ? OledTheme.Accent : OledTheme.TextSecondary;
-                _navButtons[i].Font = active ? _navFontBold : _navFontRegular;
-                _navButtons[i].FlatAppearance.MouseOverBackColor = active ? OledTheme.AccentSoft : OledTheme.Surface;
+                _navPills[i].Active = active;
             }
 
-            _pageHeaderTitle.Text = _pageTitles[index];
-            _pageHeaderSubtitle.Text = _pageSubtitles[index];
+            ApplyHeroHeader(_pageTitles[index], _pageSubtitles[index], OledTheme.PageHeaderGlows[index]);
 
-            if (index == 5)
-                RefreshLiveStatus();
+            if (index == 5) RefreshLiveStatus();
+        }
+
+        private Panel BuildSearchResultsPage()
+        {
+            var scroll = CreateScrollablePage(out _searchResultsStack);
+            return scroll;
+        }
+
+        private void OnGlobalSearchChanged()
+        {
+            string q = (_globalSearchBox.SearchText ?? "").Trim();
+            if (q.Length == 0)
+            {
+                if (_inSearchMode)
+                    SelectPage(Math.Max(0, _activePageIndex));
+                return;
+            }
+
+            _inSearchMode = true;
+            for (int i = 0; i < _pages.Count; i++)
+            {
+                _pages[i].Visible = false;
+                _navPills[i].Active = false;
+            }
+
+            ApplyHeroHeader(
+                "Search Settings",
+                string.Format("Showing settings matching \"{0}\" — click any result to jump straight to it.", q),
+                OledTheme.PageHeaderGlows[6]);
+
+            _searchResultsStack.SuspendLayout();
+            _searchResultsStack.Controls.Clear();
+
+            var matches = new List<SearchEntry>();
+            for (int i = 0; i < _searchIndex.Count; i++)
+            {
+                var item = _searchIndex[i];
+                if ((item.Title != null && item.Title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (item.Subtitle != null && item.Subtitle.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (item.Explanation != null && item.Explanation.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (item.PageName != null && item.PageName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    matches.Add(item);
+                }
+            }
+
+            int y = 0;
+            var card = CreateSectionGroup(_searchResultsStack,
+                matches.Count == 1 ? "1 Matching Setting" : (matches.Count + " Matching Settings"), ref y);
+
+            if (matches.Count == 0)
+            {
+                var emptyRow = CreateSizedRow(card, S(68), new Padding(S(16), S(12), S(16), S(12)));
+                var emptyLbl = new Label
+                {
+                    Text = "No matching settings found. Try searching for 'idle', 'taskbar', 'video', 'controller', 'webcam', or 'Discord'.",
+                    Location = new Point(S(18), S(24)),
+                    Size = new Size(emptyRow.Width - S(36), S(24)),
+                    Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    BackColor = OledTheme.Surface,
+                    ForeColor = OledTheme.TextMuted,
+                    Font = new Font(OledTheme.TextFontFamily, 9f)
+                };
+                emptyRow.Controls.Add(emptyLbl);
+                card.Controls.Add(emptyRow);
+            }
+            else
+            {
+                for (int i = 0; i < matches.Count; i++)
+                {
+                    var match = matches[i];
+                    var row = CreateSizedRow(card, S(64), new Padding(S(16), S(10), S(16), S(10)));
+                    row.Cursor = Cursors.Hand;
+
+                    var pageTag = new Label
+                    {
+                        Text = match.PageName,
+                        Size = new Size(S(126), S(24)),
+                        Location = new Point(row.Width - S(142), S(20)),
+                        Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                        TextAlign = ContentAlignment.MiddleCenter,
+                        BackColor = OledTheme.BlurpleSoft,
+                        ForeColor = OledTheme.Blurple,
+                        Font = new Font(OledTheme.TextFontFamily, 8f, FontStyle.Bold),
+                        Tag = "preserve_bg",
+                        Cursor = Cursors.Hand
+                    };
+
+                    var tLbl = new Label
+                    {
+                        Text = match.Title,
+                        Location = new Point(S(18), S(11)),
+                        Size = new Size(row.Width - S(176), S(20)),
+                        Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                        BackColor = OledTheme.Surface,
+                        ForeColor = OledTheme.TextPrimary,
+                        Font = new Font(OledTheme.TextFontFamily, 9.6f, FontStyle.Bold),
+                        AutoEllipsis = true,
+                        Cursor = Cursors.Hand
+                    };
+                    var sLbl = new Label
+                    {
+                        Text = match.Subtitle,
+                        Location = new Point(S(18), S(33)),
+                        Size = new Size(row.Width - S(176), S(19)),
+                        Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                        BackColor = OledTheme.Surface,
+                        ForeColor = OledTheme.TextSecondary,
+                        Font = new Font(OledTheme.TextFontFamily, 8.5f),
+                        AutoEllipsis = true,
+                        Cursor = Cursors.Hand
+                    };
+
+                    EventHandler jump = delegate
+                    {
+                        _globalSearchBox.SearchText = "";
+                        SelectPage(match.PageIndex);
+                        if (match.ScrollHost != null && match.TargetRow != null)
+                        {
+                            match.ScrollHost.ScrollControlIntoView(match.TargetRow);
+                            match.TargetRow.FlashSearchHighlight();
+                        }
+                    };
+                    row.Click += jump;
+                    tLbl.Click += jump;
+                    sLbl.Click += jump;
+                    pageTag.Click += jump;
+
+                    row.Controls.Add(tLbl);
+                    row.Controls.Add(sLbl);
+                    row.Controls.Add(pageTag);
+                    card.Controls.Add(row);
+                    _help.Register(row, match.Title, match.Explanation, true);
+                }
+            }
+
+            FinalizeSectionGroup(card, ref y);
+            _searchResultsStack.ResumeLayout();
+            _searchResultsPage.Visible = true;
+            _stagePane.Invalidate(true);
         }
 
         // ---------------------------------------------------------------------
-        // Shared Scrollable Page & Setting Card Factory Helpers
+        // Shared Scrollable Page & Rounded Card Factory Helpers
         // ---------------------------------------------------------------------
         private Panel CreateScrollablePage(out Panel stackHost)
         {
             var scroll = new Panel
             {
                 AutoScroll = true,
-                BackColor = OledTheme.PureBlack
+                BackColor = OledTheme.StageBg
             };
             scroll.HandleCreated += delegate { NativeApi.ApplyDarkScrollbarTheme(scroll.Handle); };
 
             var inner = new Panel
             {
                 Location = new Point(0, 0),
-                Width = S(640),
+                Width = S(680),
                 Height = S(200),
-                BackColor = OledTheme.PureBlack,
+                BackColor = OledTheme.StageBg,
                 Padding = new Padding(0, 0, S(12), S(16))
             };
             scroll.Controls.Add(inner);
 
-            // Keep stacked cards smoothly matched to available scroll viewport width
             Action resizeInner = delegate
             {
-                int targetW = Math.Max(S(460), scroll.ClientSize.Width - S(4));
+                int targetW = Math.Max(S(480), scroll.ClientSize.Width - S(4));
                 if (inner.Width != targetW)
                 {
                     inner.Width = targetW;
-                    int cardW = Math.Max(S(420), targetW - inner.Padding.Horizontal);
+                    int cardW = Math.Max(S(440), targetW - inner.Padding.Horizontal);
                     foreach (Control c in inner.Controls)
                     {
-                        if (c is Panel)
-                            c.Width = cardW;
+                        if (c is Panel) c.Width = cardW;
                     }
                 }
             };
@@ -3389,42 +4897,42 @@ namespace OledProtect
             return scroll;
         }
 
-        private Panel CreateSectionGroup(Panel stackHost, string sectionTitle, ref int yCursor)
+        private OledRoundedContainer CreateSectionGroup(Panel stackHost, string sectionTitle, ref int yCursor)
         {
-            if (yCursor > 0) yCursor += S(14);
+            if (yCursor > 0) yCursor += S(16);
 
             var secLbl = new Label
             {
                 Text = sectionTitle.ToUpperInvariant(),
-                Location = new Point(S(2), yCursor),
+                Location = new Point(S(4), yCursor),
                 AutoSize = true,
+                BackColor = OledTheme.StageBg,
                 ForeColor = OledTheme.TextMuted,
-                Font = new Font("Segoe UI", 8f, FontStyle.Bold)
+                Font = new Font(OledTheme.TextFontFamily, 7.9f, FontStyle.Bold)
             };
             stackHost.Controls.Add(secLbl);
-            yCursor += S(22);
+            yCursor += S(23);
 
-            var groupCard = new Panel
+            var groupCard = new OledRoundedContainer
             {
                 Location = new Point(0, yCursor),
-                Width = Math.Max(S(460), stackHost.Width - stackHost.Padding.Horizontal),
+                Width = Math.Max(S(480), stackHost.Width - stackHost.Padding.Horizontal),
                 Height = S(40),
-                BackColor = OledTheme.Surface,
-                Padding = new Padding(1)
-            };
-            groupCard.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var p = new Pen(OledTheme.Border, 1f))
-                    e.Graphics.DrawRectangle(p, 0, 0, groupCard.Width - 1, groupCard.Height - 1);
+                CornerRadius = S(13),
+                OuterBackColor = OledTheme.StageBg,
+                FillColor = OledTheme.Surface,
+                BorderColor = OledTheme.Border,
+                ShowTopSpecular = true,
+                Padding = new Padding(1, S(6), 1, S(6))
             };
             stackHost.Controls.Add(groupCard);
             return groupCard;
         }
 
-        private void FinalizeSectionGroup(Panel groupCard, ref int yCursor)
+        private void FinalizeSectionGroup(OledRoundedContainer groupCard, ref int yCursor)
         {
-            int rowY = 1;
-            int innerW = Math.Max(S(420), groupCard.Width - 2);
+            int rowY = S(6);
+            int innerW = Math.Max(S(440), groupCard.Width - 2);
             for (int i = 0; i < groupCard.Controls.Count; i++)
             {
                 var row = groupCard.Controls[i];
@@ -3440,10 +4948,34 @@ namespace OledProtect
                     cardRow.WireHoverEvents();
                 }
             }
-            groupCard.Height = rowY + 1;
+            groupCard.Height = rowY + S(6);
             yCursor += groupCard.Height;
             if (groupCard.Parent != null)
-                groupCard.Parent.Height = yCursor + S(18);
+                groupCard.Parent.Height = yCursor + S(20);
+        }
+
+        private SettingRowCard CreateSizedRow(Panel groupCard, int height, Padding padding)
+        {
+            return new SettingRowCard
+            {
+                Width = Math.Max(S(480), groupCard.Width - 2),
+                Height = height,
+                Padding = padding
+            };
+        }
+
+        private void RegisterSearchable(int pageIndex, Panel scrollHost, SettingRowCard row, string title, string subtitle, string explanation)
+        {
+            _searchIndex.Add(new SearchEntry
+            {
+                Title = title.Replace("&&", "&"),
+                Subtitle = subtitle,
+                Explanation = explanation,
+                PageIndex = pageIndex,
+                PageName = _pageTitles[pageIndex],
+                TargetRow = row,
+                ScrollHost = scrollHost
+            });
         }
 
         private Label CreateInfoBadge()
@@ -3454,8 +4986,8 @@ namespace OledProtect
                 Size = new Size(S(16), S(16)),
                 TextAlign = ContentAlignment.MiddleCenter,
                 BackColor = OledTheme.SurfaceElevated,
-                ForeColor = OledTheme.TextMuted,
-                Font = new Font("Segoe UI", 7.4f, FontStyle.Bold),
+                ForeColor = OledTheme.Blurple,
+                Font = new Font(OledTheme.TextFontFamily, 7.3f, FontStyle.Bold),
                 Tag = "preserve_bg",
                 Cursor = Cursors.Help
             };
@@ -3464,29 +4996,21 @@ namespace OledProtect
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 Color bg = badge.Parent != null ? badge.Parent.BackColor : OledTheme.Surface;
                 e.Graphics.Clear(bg);
-                using (var fill = new SolidBrush(OledTheme.SurfaceElevated))
-                using (var pen = new Pen(OledTheme.Border, 1f))
+                using (var fill = new SolidBrush(OledTheme.BlurpleSoft))
+                using (var pen = new Pen(OledTheme.BorderHighlight, 1f))
                 {
                     e.Graphics.FillEllipse(fill, 0, 0, badge.Width - 1, badge.Height - 1);
                     e.Graphics.DrawEllipse(pen, 0, 0, badge.Width - 1, badge.Height - 1);
                 }
                 TextRenderer.DrawText(e.Graphics, "?", badge.Font, badge.ClientRectangle,
-                    OledTheme.Accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    OledTheme.Blurple, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             };
             return badge;
         }
 
-        private SettingRowCard CreateSizedRow(Panel groupCard, int height, Padding padding)
-        {
-            return new SettingRowCard
-            {
-                Width = Math.Max(S(460), groupCard.Width - 2),
-                Height = height,
-                Padding = padding
-            };
-        }
-
         private SettingRowCard AddToggleRow(
+            int pageIndex,
+            Panel scrollHost,
             Panel groupCard,
             string title,
             string subtitle,
@@ -3494,39 +5018,40 @@ namespace OledProtect
             out OledToggleSwitch toggleSwitch,
             Action<bool> onChanged)
         {
-            var row = CreateSizedRow(groupCard, S(64), new Padding(S(16), S(10), S(16), S(10)));
+            var row = CreateSizedRow(groupCard, S(66), new Padding(S(18), S(10), S(18), S(10)));
 
             var sw = new OledToggleSwitch(S(46), S(24));
             sw.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            sw.Location = new Point(row.Width - S(16) - sw.Width, S(20));
+            sw.Location = new Point(row.Width - S(18) - sw.Width, S(21));
 
             var titleLbl = new Label
             {
                 Text = title,
-                Location = new Point(S(16), S(11)),
+                Location = new Point(S(18), S(12)),
                 AutoSize = true,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9.6f, FontStyle.Bold),
+                Font = new Font(OledTheme.TextFontFamily, 9.6f, FontStyle.Bold),
                 Cursor = Cursors.Hand
             };
 
             var infoBadge = CreateInfoBadge();
-            infoBadge.Location = new Point(titleLbl.Right + S(6), S(13));
-            titleLbl.SizeChanged += delegate { infoBadge.Location = new Point(titleLbl.Right + S(6), S(13)); };
+            infoBadge.Location = new Point(titleLbl.Right + S(6), S(14));
+            titleLbl.SizeChanged += delegate { infoBadge.Location = new Point(titleLbl.Right + S(6), S(14)); };
 
             var subLbl = new Label
             {
                 Text = subtitle,
-                Location = new Point(S(16), S(34)),
-                Size = new Size(row.Width - S(96), S(20)),
+                Location = new Point(S(18), S(35)),
+                Size = new Size(row.Width - S(102), S(20)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.5f),
+                Font = new Font(OledTheme.TextFontFamily, 8.5f),
                 AutoEllipsis = true,
                 Cursor = Cursors.Hand
             };
 
-            // Ergonomic Discord/Spotify behavior: clicking anywhere on the row toggles the switch
             EventHandler toggleClick = delegate { sw.Checked = !sw.Checked; };
             row.Click += toggleClick;
             titleLbl.Click += toggleClick;
@@ -3545,12 +5070,15 @@ namespace OledProtect
             row.Controls.Add(sw);
             groupCard.Controls.Add(row);
 
-            _help.Register(row, title, hoverExplanation, true);
+            _help.Register(row, title.Replace("&&", "&"), hoverExplanation, true);
+            RegisterSearchable(pageIndex, scrollHost, row, title, subtitle, hoverExplanation);
             toggleSwitch = sw;
             return row;
         }
 
         private SettingRowCard AddSliderRow(
+            int pageIndex,
+            Panel scrollHost,
             Panel groupCard,
             string title,
             string subtitle,
@@ -3563,65 +5091,95 @@ namespace OledProtect
             Func<int, string> formatValue,
             Action<int> onChanged)
         {
-            var row = CreateSizedRow(groupCard, S(92), new Padding(S(16), S(10), S(16), S(10)));
+            var row = CreateSizedRow(groupCard, S(96), new Padding(S(18), S(10), S(18), S(10)));
 
             var titleLbl = new Label
             {
                 Text = title,
-                Location = new Point(S(16), S(10)),
+                Location = new Point(S(18), S(11)),
                 AutoSize = true,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9.6f, FontStyle.Bold)
+                Font = new Font(OledTheme.TextFontFamily, 9.6f, FontStyle.Bold)
             };
 
             var infoBadge = CreateInfoBadge();
-            infoBadge.Location = new Point(titleLbl.Right + S(6), S(12));
-            titleLbl.SizeChanged += delegate { infoBadge.Location = new Point(titleLbl.Right + S(6), S(12)); };
+            infoBadge.Location = new Point(titleLbl.Right + S(6), S(13));
+            titleLbl.SizeChanged += delegate { infoBadge.Location = new Point(titleLbl.Right + S(6), S(13)); };
 
             var pill = new Label
             {
                 Text = formatValue(min),
-                Size = new Size(S(88), S(24)),
+                Size = new Size(S(88), S(26)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Location = new Point(row.Width - S(104), S(10)),
+                Location = new Point(row.Width - S(106), S(10)),
                 TextAlign = ContentAlignment.MiddleCenter,
-                BackColor = OledTheme.AccentSoft,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.Accent,
-                Font = new Font("Segoe UI", 8.8f, FontStyle.Bold),
+                Font = new Font(OledTheme.TextFontFamily, 8.8f, FontStyle.Bold),
                 Tag = "preserve_bg"
+            };
+            pill.Paint += delegate(object s, PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                Color bg = pill.Parent != null ? pill.Parent.BackColor : OledTheme.Surface;
+                e.Graphics.Clear(bg);
+                var rc = new Rectangle(0, 0, pill.Width - 1, pill.Height - 1);
+                using (var p = OledTheme.CreateRoundedRectPath(rc, rc.Height / 2))
+                using (var b = new SolidBrush(OledTheme.AccentSoft))
+                using (var pen = new Pen(OledTheme.AccentDark, 1f))
+                {
+                    e.Graphics.FillPath(b, p);
+                    e.Graphics.DrawPath(pen, p);
+                }
+                TextRenderer.DrawText(e.Graphics, pill.Text, pill.Font, rc,
+                    OledTheme.Accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             };
 
             var subLbl = new Label
             {
                 Text = subtitle,
-                Location = new Point(S(16), S(32)),
-                Size = new Size(row.Width - S(128), S(18)),
+                Location = new Point(S(18), S(34)),
+                Size = new Size(row.Width - S(134), S(18)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.5f),
+                Font = new Font(OledTheme.TextFontFamily, 8.5f),
                 AutoEllipsis = true
             };
 
-            var minusBtn = CreateMiniStepButton("-");
-            minusBtn.Location = new Point(S(16), S(56));
-
-            var plusBtn = CreateMiniStepButton("+");
-            plusBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            plusBtn.Location = new Point(row.Width - S(42), S(56));
+            var minusBtn = new OledPillButton
+            {
+                Text = "−",
+                Size = new Size(S(28), S(26)),
+                CornerRadius = S(8),
+                Style = PillButtonStyle.Secondary,
+                Location = new Point(S(18), S(58))
+            };
+            var plusBtn = new OledPillButton
+            {
+                Text = "+",
+                Size = new Size(S(28), S(26)),
+                CornerRadius = S(8),
+                Style = PillButtonStyle.Secondary,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Location = new Point(row.Width - S(46), S(58))
+            };
 
             var sl = new OledSlider
             {
                 Minimum = min,
                 Maximum = max,
                 Step = step,
-                Location = new Point(S(50), S(56)),
-                Size = new Size(row.Width - S(100), S(24)),
+                Location = new Point(S(54), S(58)),
+                Size = new Size(row.Width - S(108), S(26)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
 
             sl.ValueChanged += delegate
             {
                 pill.Text = formatValue(sl.Value);
+                pill.Invalidate();
                 if (_loadingUi) return;
                 if (onChanged != null) onChanged(sl.Value);
                 MarkDirty();
@@ -3640,137 +5198,34 @@ namespace OledProtect
             groupCard.Controls.Add(row);
 
             _help.Register(row, title, hoverExplanation, true);
+            RegisterSearchable(pageIndex, scrollHost, row, title, subtitle, hoverExplanation);
             slider = sl;
             valuePill = pill;
             return row;
         }
 
-        private SettingRowCard AddPresetRow(
+        private SettingRowCard AddSegmentedRow(
+            int pageIndex,
+            Panel scrollHost,
             Panel groupCard,
             string title,
             string subtitle,
             string hoverExplanation,
             string[] labels,
-            string[] buttonTooltips,
-            List<Button> targetBtnList,
+            string[] segmentTooltips,
+            out OledSegmentedControl segControl,
             Action<int> onPick)
         {
-            var row = CreateSizedRow(groupCard, S(92), new Padding(S(16), S(10), S(16), S(10)));
+            var row = CreateSizedRow(groupCard, S(98), new Padding(S(18), S(10), S(18), S(10)));
 
             var titleLbl = new Label
             {
                 Text = title,
-                Location = new Point(S(16), S(10)),
+                Location = new Point(S(18), S(11)),
                 AutoSize = true,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9.6f, FontStyle.Bold)
-            };
-            var infoBadge = CreateInfoBadge();
-            infoBadge.Location = new Point(titleLbl.Right + S(6), S(12));
-            titleLbl.SizeChanged += delegate { infoBadge.Location = new Point(titleLbl.Right + S(6), S(12)); };
-
-            var subLbl = new Label
-            {
-                Text = subtitle,
-                Location = new Point(S(16), S(32)),
-                Size = new Size(row.Width - S(32), S(18)),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.5f),
-                AutoEllipsis = true
-            };
-
-            var btnFlow = new FlowLayoutPanel
-            {
-                Location = new Point(S(16), S(54)),
-                Size = new Size(row.Width - S(32), S(30)),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
-                WrapContents = false,
-                BackColor = OledTheme.Surface
-            };
-
-            for (int i = 0; i < labels.Length; i++)
-            {
-                int idx = i;
-                var b = new Button
-                {
-                    Text = labels[i],
-                    AutoSize = true,
-                    MinimumSize = new Size(S(74), S(26)),
-                    Height = S(26),
-                    FlatStyle = FlatStyle.Flat,
-                    BackColor = OledTheme.SurfaceElevated,
-                    ForeColor = OledTheme.TextPrimary,
-                    Font = new Font("Segoe UI", 8.4f, FontStyle.Bold),
-                    Cursor = Cursors.Hand,
-                    Margin = new Padding(0, 0, S(8), 0),
-                    Padding = new Padding(S(8), 0, S(8), 0)
-                };
-                b.FlatAppearance.BorderColor = OledTheme.Border;
-                b.FlatAppearance.MouseOverBackColor = OledTheme.Hover;
-                b.Click += delegate
-                {
-                    if (_loadingUi) return;
-                    if (onPick != null) onPick(idx);
-                    MarkDirty();
-                };
-                targetBtnList.Add(b);
-                btnFlow.Controls.Add(b);
-            }
-
-            row.Controls.Add(titleLbl);
-            row.Controls.Add(infoBadge);
-            row.Controls.Add(subLbl);
-            row.Controls.Add(btnFlow);
-            groupCard.Controls.Add(row);
-
-            _help.Register(row, title, hoverExplanation, true);
-            if (buttonTooltips != null)
-            {
-                for (int i = 0; i < Math.Min(targetBtnList.Count, buttonTooltips.Length); i++)
-                {
-                    if (!string.IsNullOrEmpty(buttonTooltips[i]))
-                        _help.Register(targetBtnList[i], title + " — " + labels[i], buttonTooltips[i], false);
-                }
-            }
-
-            return row;
-        }
-
-        private SettingRowCard AddActionRow(
-            Panel groupCard,
-            string title,
-            string subtitle,
-            string buttonText,
-            string hoverExplanation,
-            bool primaryStyle,
-            Action onClick)
-        {
-            var row = CreateSizedRow(groupCard, S(64), new Padding(S(16), S(10), S(16), S(10)));
-
-            var btn = new Button
-            {
-                Text = buttonText,
-                Size = new Size(S(142), S(30)),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Location = new Point(row.Width - S(158), S(17)),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = primaryStyle ? OledTheme.AccentSoft : OledTheme.SurfaceElevated,
-                ForeColor = primaryStyle ? OledTheme.Accent : OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 8.6f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            btn.FlatAppearance.BorderColor = primaryStyle ? OledTheme.AccentDark : OledTheme.Border;
-            btn.FlatAppearance.MouseOverBackColor = primaryStyle ? Color.FromArgb(14, 62, 56) : OledTheme.Hover;
-            btn.Click += delegate { if (onClick != null) onClick(); };
-
-            var titleLbl = new Label
-            {
-                Text = title,
-                Location = new Point(S(16), S(11)),
-                AutoSize = true,
-                ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9.6f, FontStyle.Bold)
+                Font = new Font(OledTheme.TextFontFamily, 9.6f, FontStyle.Bold)
             };
             var infoBadge = CreateInfoBadge();
             infoBadge.Location = new Point(titleLbl.Right + S(6), S(13));
@@ -3779,11 +5234,92 @@ namespace OledProtect
             var subLbl = new Label
             {
                 Text = subtitle,
-                Location = new Point(S(16), S(34)),
-                Size = new Size(row.Width - S(190), S(20)),
+                Location = new Point(S(18), S(33)),
+                Size = new Size(row.Width - S(36), S(18)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.5f),
+                Font = new Font(OledTheme.TextFontFamily, 8.5f),
+                AutoEllipsis = true
+            };
+
+            var seg = new OledSegmentedControl(labels, segmentTooltips, S)
+            {
+                Location = new Point(S(18), S(56)),
+                Size = new Size(row.Width - S(36), S(32)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            seg.SelectedIndexChanged += delegate
+            {
+                if (_loadingUi || seg.SelectedIndex < 0) return;
+                if (onPick != null) onPick(seg.SelectedIndex);
+                MarkDirty();
+            };
+            seg.SegmentHovered = delegate(int idx, string segLbl, string segTip)
+            {
+                _help.NotifyInlineHover(title + "  •  " + segLbl, string.IsNullOrEmpty(segTip) ? hoverExplanation : segTip);
+            };
+
+            row.Controls.Add(titleLbl);
+            row.Controls.Add(infoBadge);
+            row.Controls.Add(subLbl);
+            row.Controls.Add(seg);
+            groupCard.Controls.Add(row);
+
+            _help.Register(row, title, hoverExplanation, true);
+            RegisterSearchable(pageIndex, scrollHost, row, title, subtitle, hoverExplanation);
+            segControl = seg;
+            return row;
+        }
+
+        private SettingRowCard AddActionRow(
+            int pageIndex,
+            Panel scrollHost,
+            Panel groupCard,
+            string title,
+            string subtitle,
+            string buttonText,
+            OledIconKind icon,
+            string hoverExplanation,
+            PillButtonStyle btnStyle,
+            Action onClick)
+        {
+            var row = CreateSizedRow(groupCard, S(66), new Padding(S(18), S(10), S(18), S(10)));
+
+            var btn = new OledPillButton
+            {
+                Text = buttonText,
+                IconKind = icon,
+                Style = btnStyle,
+                CornerRadius = S(9),
+                Size = new Size(S(152), S(32)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Location = new Point(row.Width - S(170), S(17))
+            };
+            btn.Click += delegate { if (onClick != null) onClick(); };
+
+            var titleLbl = new Label
+            {
+                Text = title,
+                Location = new Point(S(18), S(12)),
+                AutoSize = true,
+                BackColor = OledTheme.Surface,
+                ForeColor = OledTheme.TextPrimary,
+                Font = new Font(OledTheme.TextFontFamily, 9.6f, FontStyle.Bold)
+            };
+            var infoBadge = CreateInfoBadge();
+            infoBadge.Location = new Point(titleLbl.Right + S(6), S(14));
+            titleLbl.SizeChanged += delegate { infoBadge.Location = new Point(titleLbl.Right + S(6), S(14)); };
+
+            var subLbl = new Label
+            {
+                Text = subtitle,
+                Location = new Point(S(18), S(35)),
+                Size = new Size(row.Width - S(204), S(20)),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
+                ForeColor = OledTheme.TextSecondary,
+                Font = new Font(OledTheme.TextFontFamily, 8.5f),
                 AutoEllipsis = true
             };
 
@@ -3794,35 +5330,8 @@ namespace OledProtect
             groupCard.Controls.Add(row);
 
             _help.Register(row, title, hoverExplanation, true);
+            RegisterSearchable(pageIndex, scrollHost, row, title, subtitle, hoverExplanation);
             return row;
-        }
-
-        private Button CreateMiniStepButton(string text)
-        {
-            var b = new Button
-            {
-                Text = text,
-                Size = new Size(S(26), S(24)),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.SurfaceElevated,
-                ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            b.FlatAppearance.BorderColor = OledTheme.Border;
-            b.FlatAppearance.MouseOverBackColor = OledTheme.Hover;
-            return b;
-        }
-
-        private void HighlightPresetButtons(List<Button> buttons, int activeIndex)
-        {
-            for (int i = 0; i < buttons.Count; i++)
-            {
-                bool active = (i == activeIndex);
-                buttons[i].BackColor = active ? OledTheme.AccentSoft : OledTheme.SurfaceElevated;
-                buttons[i].ForeColor = active ? OledTheme.Accent : OledTheme.TextSecondary;
-                buttons[i].FlatAppearance.BorderColor = active ? OledTheme.Accent : OledTheme.Border;
-            }
         }
 
         // ---------------------------------------------------------------------
@@ -3836,9 +5345,8 @@ namespace OledProtect
 
             var gMain = CreateSectionGroup(stack, "OLED Screen Protection", ref y);
 
-            // Idle Timeout Slider (1..120 min)
             AddSliderRow(
-                gMain,
+                0, scroll, gMain,
                 "Idle Timeout",
                 "Minimize open windows automatically after this period of inactivity.",
                 "How long your PC must have zero mouse, keyboard, controller, or exempt media activity before StillGuard minimizes all open windows to prevent static OLED burn-in. Default: 5 minutes.",
@@ -3851,74 +5359,61 @@ namespace OledProtect
                     UpdateIdlePresetHighlight();
                 });
 
-            // Quick Idle Timeout Presets
-            AddPresetRow(
-                gMain,
+            AddSegmentedRow(
+                0, scroll, gMain,
                 "Quick Idle Presets",
                 "Pick a recommended OLED burn-in protection timeout in one click.",
-                "Shortcuts for the Idle Timeout slider above. Shorter timeouts (2–5 min) offer stronger OLED panel protection; 10–15 min is comfortable when reading long documents.",
+                "Apple-style segmented shortcuts for the Idle Timeout slider above. 2–5 min maximizes OLED longevity; 10–15 min suits long reading sessions.",
                 new string[] { "2 min", "5 min (Default)", "10 min", "15 min", "30 min" },
                 new string[]
                 {
                     "Aggressive OLED protection — clears static windows after 2 minutes of inactivity.",
-                    "Recommended balance — protects your OLED panel after 5 minutes away without interrupting short pauses.",
+                    "Recommended balance — protects your OLED panel after 5 minutes away without interrupting brief pauses.",
                     "Relaxed protection — waits 10 minutes before minimizing open windows.",
                     "Extended reading timeout — waits 15 minutes before minimizing open windows.",
                     "Long timeout — waits 30 minutes of complete inactivity before minimizing."
                 },
-                _idlePresetBtns,
+                out _idlePresetSeg,
                 delegate(int idx)
                 {
                     int mins = _idlePresets[idx];
                     _working.idleTimeoutSeconds = mins * 60;
                     _idleSlider.Value = mins;
-                    UpdateIdlePresetHighlight();
                 });
 
-            // Windows Taskbar Auto-Hide Toggle
             AddToggleRow(
-                gMain,
+                0, scroll, gMain,
                 "Auto-Hide Windows Taskbar",
                 "Automatically hides the Windows taskbar when your pointer leaves the screen edge.",
                 "Eliminates the #1 cause of OLED monitor burn-in: the static Windows taskbar, Start button, pinned icons, and clock. StillGuard toggles this natively without restarting Explorer and backs up your pre-install state for clean undo.",
                 out _swTaskbar,
                 delegate(bool v) { _taskbarAutoHide = v; });
 
-            // Instant Test Action
             AddActionRow(
-                gMain,
+                0, scroll, gMain,
                 "Test OLED Desktop Clear",
                 "Immediately minimize open windows (respecting your Never Minimize list).",
-                "Minimize All Now",
+                "Minimize All Now", OledIconKind.Minimize,
                 "Runs StillGuard's window sweep right now so you can verify how cleanly your desktop clears (excluding any apps you added to Never Minimize).",
-                true,
-                delegate
-                {
-                    int count = _engine.MinimizeAllApps();
-                    _engine.Log("INFO", string.Format("Manual Minimize All from Settings -> {0} window(s).", count));
-                    UpdateHoverExplainer("Test Complete",
-                        count > 0
-                            ? string.Format("Minimized {0} open window(s). Pair with a pure-black (#000000) desktop wallpaper for maximum OLED pixel rest.", count)
-                            : "Your desktop is already clear (no eligible open windows to minimize).");
-                });
+                PillButtonStyle.AccentSoft,
+                delegate { TriggerMinimizeNowFromUi(); });
 
             FinalizeSectionGroup(gMain, ref y);
 
-            // Background Timing Section
             var gTiming = CreateSectionGroup(stack, "Background Sweep Timing", ref y);
 
             AddSliderRow(
-                gTiming,
+                0, scroll, gTiming,
                 "Background Check Interval",
                 "How frequently StillGuard polls idle time, audio playback, and controller input.",
-                "Controls how often StillGuard evaluates idle time, WASAPI audio, controllers, webcam, and mic status. Default is 5 seconds — fast enough to feel instant while using virtually 0% CPU.",
+                "Controls how often StillGuard evaluates idle time, WASAPI audio, controllers, webcam, and mic status. Default is 5 seconds — responsive while using virtually 0% CPU.",
                 1, 30, 1,
                 out _pollSlider, out _pollValuePill,
                 delegate(int s) { return s + " sec"; },
                 delegate(int s) { _working.pollIntervalSeconds = s; });
 
             AddSliderRow(
-                gTiming,
+                0, scroll, gTiming,
                 "Re-Minimize Cooldown",
                 "Minimum wait before minimizing again if a popup appears while you stay away.",
                 "After StillGuard minimizes your windows, it waits at least this many seconds before running another sweep if a background notification or popup restores a window while you remain idle. Default: 60 seconds.",
@@ -3939,7 +5434,10 @@ namespace OledProtect
             {
                 if (_idlePresets[i] == mins) { hit = i; break; }
             }
-            HighlightPresetButtons(_idlePresetBtns, hit);
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            _idlePresetSeg.SelectedIndex = hit;
+            _loadingUi = prev;
         }
 
         // ---------------------------------------------------------------------
@@ -3951,11 +5449,10 @@ namespace OledProtect
             var scroll = CreateScrollablePage(out stack);
             int y = 0;
 
-            // Video & Audio Group
             var gMedia = CreateSectionGroup(stack, "Video & Audible Playback", ref y);
 
             AddToggleRow(
-                gMedia,
+                1, scroll, gMedia,
                 "Keep Open for Videos with Sound",
                 "Pause auto-minimize while a visible video player or browser plays audible audio.",
                 "Uses Windows Core Audio (WASAPI) across all active output devices to detect real audio output. Muted or paused videos still minimize after the idle timeout, and music apps or Discord never block minimization.",
@@ -3963,7 +5460,7 @@ namespace OledProtect
                 delegate(bool v) { _working.checkAudioPlayback = v; });
 
             AddToggleRow(
-                gMedia,
+                1, scroll, gMedia,
                 "Require Visible Window for Audio",
                 "Ignore audio coming from hidden or already-minimized background apps.",
                 "When ON (recommended), an app producing sound only pauses OLED protection if it currently has a visible, non-minimized window on your screen. Background sound effects or minimized apps will not prevent minimization.",
@@ -3971,15 +5468,15 @@ namespace OledProtect
                 delegate(bool v) { _working.requireVisibleWindowForAudio = v; });
 
             AddToggleRow(
-                gMedia,
+                1, scroll, gMedia,
                 "Keep Muted Fullscreen Video Players Open",
                 "Prevent dedicated video players (VLC, mpv, Plex, etc.) from minimizing when fullscreen even if silent.",
                 "When ON, any app in your Dedicated Video Players list stays open while fullscreen even if paused or muted. Leave OFF (default) if you want paused movies to minimize after your idle timeout to avoid burn-in.",
                 out _swSilentFullscreenVideo,
                 delegate(bool v) { _working.exemptFullscreenVideoPlayersWhenSilent = v; });
 
-            AddPresetRow(
-                gMedia,
+            AddSegmentedRow(
+                1, scroll, gMedia,
                 "Audio Detection Sensitivity",
                 "Minimum audio peak level needed to count a visible window as actively playing video.",
                 "Controls the WASAPI peak meter threshold. Default (0.001) catches quiet movie dialogue while ignoring silent audio streams. Raise to Medium or Low if faint background hum keeps your screen from minimizing.",
@@ -3991,20 +5488,15 @@ namespace OledProtect
                     "Moderate threshold — ignores low ambient noise and requires clearly audible playback.",
                     "Strict threshold — only louder audio playback pauses OLED auto-minimization."
                 },
-                _audioSensBtns,
-                delegate(int idx)
-                {
-                    _working.audioPeakThreshold = _audioSensValues[idx];
-                    UpdateAudioSensHighlight();
-                });
+                out _audioSensSeg,
+                delegate(int idx) { _working.audioPeakThreshold = _audioSensValues[idx]; });
 
             FinalizeSectionGroup(gMedia, ref y);
 
-            // Gaming & Controllers Group
             var gGaming = CreateSectionGroup(stack, "Gaming & Controllers", ref y);
 
             AddToggleRow(
-                gGaming,
+                1, scroll, gGaming,
                 "Fullscreen Direct3D Games",
                 "Keep exclusive fullscreen Direct3D games open automatically.",
                 "Queries Windows' SHQueryUserNotificationState API for active exclusive fullscreen Direct3D games so StillGuard never minimizes your game during cutscenes, loading screens, or lobbies.",
@@ -4012,7 +5504,7 @@ namespace OledProtect
                 delegate(bool v) { _working.checkD3DFullscreen = v; });
 
             AddToggleRow(
-                gGaming,
+                1, scroll, gGaming,
                 "Xbox && XInput Controllers",
                 "Detect button presses, triggers, and thumbstick movement on XInput gamepads.",
                 "Monitors up to 4 connected Xbox or Steam Input controllers via XInput. Includes deadzone filtering so minor analog stick drift resting on your desk will never defeat OLED protection.",
@@ -4020,7 +5512,7 @@ namespace OledProtect
                 delegate(bool v) { _working.checkGamepadInput = v; });
 
             AddToggleRow(
-                gGaming,
+                1, scroll, gGaming,
                 "PlayStation, Switch && USB Controllers",
                 "Detect DualSense, DualShock 4, Switch Pro, steering wheels, and flight sticks.",
                 "Uses Windows multimedia joystick APIs (winmm.dll) to detect non-XInput controllers, racing wheels, and HOTAS sticks with analog deadzone filtering so desk drift never blocks protection.",
@@ -4029,11 +5521,10 @@ namespace OledProtect
 
             FinalizeSectionGroup(gGaming, ref y);
 
-            // Calls & Recording Group
             var gCalls = CreateSectionGroup(stack, "Calls, Recording & Screen Sharing", ref y);
 
             AddToggleRow(
-                gCalls,
+                1, scroll, gCalls,
                 "Active Webcam Protection",
                 "Pause auto-minimize while a video call or camera app is actively using your webcam.",
                 "Reads Windows' CapabilityAccessManager ConsentStore to detect live webcam usage (Zoom, Microsoft Teams, Google Meet, etc.). Apps in your Never Block list (such as Discord) are ignored.",
@@ -4041,7 +5532,7 @@ namespace OledProtect
                 delegate(bool v) { _working.checkWebcamActive = v; });
 
             AddToggleRow(
-                gCalls,
+                1, scroll, gCalls,
                 "Active Microphone Protection",
                 "Pause auto-minimize while a call app is actively using your microphone.",
                 "Detects live microphone usage for calls and meetings while ignoring always-on audio utilities (NVIDIA Broadcast, Krisp, Voicemeeter, Sonar, WaveLink) and apps in your Never Block list.",
@@ -4049,7 +5540,7 @@ namespace OledProtect
                 delegate(bool v) { _working.checkMicrophoneActive = v; });
 
             AddToggleRow(
-                gCalls,
+                1, scroll, gCalls,
                 "Screen Recording && Screen Sharing",
                 "Pause auto-minimize while capture studios run or a screen-sharing banner is visible.",
                 "Checks your Recording Apps list (e.g., OBS Studio, Streamlabs, XSplit, Loom) and visible screen-sharing banners (e.g., Chrome/Edge/Zoom sharing indicators) so active recordings and demos stay undisturbed.",
@@ -4058,11 +5549,10 @@ namespace OledProtect
 
             FinalizeSectionGroup(gCalls, ref y);
 
-            // Advanced Windows Signals Group
             var gAdv = CreateSectionGroup(stack, "Advanced Windows Signals (Optional)", ref y);
 
             AddToggleRow(
-                gAdv,
+                1, scroll, gAdv,
                 "Respect Windows Presentation Mode",
                 "Pause auto-minimize while Windows Presentation Mode is active.",
                 "Optional: defers minimization when Windows reports Presentation Mode (QUNS_PRESENTATION_MODE). Off by default so regular desktop use stays protected.",
@@ -4070,7 +5560,7 @@ namespace OledProtect
                 delegate(bool v) { _working.checkPresentationMode = v; });
 
             AddToggleRow(
-                gAdv,
+                1, scroll, gAdv,
                 "Respect 'Keep Display Awake' Requests",
                 "Honor apps that hold Windows' ES_DISPLAY_REQUIRED power flag.",
                 "Optional (OFF by default): pauses auto-minimize whenever any app tells Windows not to turn off the display. Leave OFF unless needed, because some launchers and browsers hold this flag indefinitely even when idle.",
@@ -4090,30 +5580,55 @@ namespace OledProtect
                 double diff = Math.Abs(_working.audioPeakThreshold - _audioSensValues[i]);
                 if (diff < bestDiff) { bestDiff = diff; best = i; }
             }
-            HighlightPresetButtons(_audioSensBtns, best);
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            _audioSensSeg.SelectedIndex = best;
+            _loadingUi = prev;
         }
 
         // ---------------------------------------------------------------------
-        // Page 2: Visual App Rules (6 sub-tabs with live running app detection)
+        // Page 2: App Rules (Apple Music Segmented Switcher + Visual Picker)
         // ---------------------------------------------------------------------
         private Panel BuildAppRulesPage()
         {
-            var container = new Panel { BackColor = OledTheme.PureBlack };
+            var container = new Panel { BackColor = OledTheme.StageBg };
 
-            var subTabStrip = new FlowLayoutPanel
+            string[] subHelps = new string[]
+            {
+                "Apps in Never Block (like Discord) will never prevent OLED protection across audio, mic, webcam, or foreground checks.",
+                "Music players whose audio is ignored for OLED blocking so their static window hides while your music keeps playing.",
+                "Capture and streaming apps (like OBS Studio) that automatically pause auto-minimize while running.",
+                "Apps excluded from minimization — they stay visible while all other windows minimize on idle.",
+                "Always-on audio/mic utilities (like NVIDIA Broadcast, Krisp, Voicemeeter) ignored by active-microphone detection.",
+                "Apps that pause auto-minimize whenever they are the active foreground window on your desktop."
+            };
+
+            var segHost = new Panel
             {
                 Dock = DockStyle.Top,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                WrapContents = true,
-                BackColor = OledTheme.PureBlack,
+                Height = S(42),
+                BackColor = OledTheme.StageBg,
                 Padding = new Padding(0, 0, 0, S(8))
             };
+            _appSubSeg = new OledSegmentedControl(_appSubTitles, subHelps, S)
+            {
+                Dock = DockStyle.Fill,
+                BackColor = OledTheme.StageBg
+            };
+            _appSubSeg.SelectedIndexChanged += delegate { SelectAppSubTab(_appSubSeg.SelectedIndex); };
+            _appSubSeg.SegmentHovered = delegate(int idx, string lbl, string tip)
+            {
+                _help.NotifyInlineHover("App Rule  •  " + lbl, tip);
+            };
+            _help.Register(_appSubSeg, "App Rule Categories",
+                "Switch between StillGuard's 6 app-level rule categories. Hover any segment to see what that rule does.",
+                false);
+            segHost.Controls.Add(_appSubSeg);
 
             var pickerHost = new Panel
             {
                 Dock = DockStyle.Fill,
-                BackColor = OledTheme.PureBlack
+                BackColor = OledTheme.StageBg
             };
 
             _pickerNeverBlock = new AppRulePicker(
@@ -4159,71 +5674,73 @@ namespace OledProtect
             _appSubPickers.Add(_pickerMicUtilities);
             _appSubPickers.Add(_pickerExemptFg);
 
-            string[] subTitles = new string[]
+            for (int i = 0; i < _appSubPickers.Count; i++)
             {
-                "Never Block", "Music Apps", "Recording", "Never Minimize", "Mic Utilities", "Focused Exempt"
-            };
-            string[] subHelps = new string[]
-            {
-                "Apps in Never Block (like Discord) will never prevent OLED protection across audio, mic, webcam, or foreground checks.",
-                "Music players whose audio is ignored for OLED blocking so their static window hides while your music keeps playing.",
-                "Capture and streaming apps (like OBS Studio) that automatically pause auto-minimize while running.",
-                "Apps excluded from minimization — they stay visible while all other windows minimize on idle.",
-                "Always-on audio/mic utilities (like NVIDIA Broadcast, Krisp, Voicemeeter) ignored by active-microphone detection.",
-                "Apps that pause auto-minimize whenever they are the active foreground window on your desktop."
-            };
-
-            for (int i = 0; i < subTitles.Length; i++)
-            {
-                int idx = i;
-                var tabBtn = CreateSubTabButton(subTitles[i]);
-                tabBtn.Tag = subTitles[i];
-                tabBtn.Click += delegate { SelectAppSubTab(idx); };
-                _help.Register(tabBtn, "App Rule: " + subTitles[i], subHelps[i], false);
-                _appSubTabBtns.Add(tabBtn);
-                subTabStrip.Controls.Add(tabBtn);
-
                 _appSubPickers[i].Visible = false;
                 pickerHost.Controls.Add(_appSubPickers[i]);
             }
 
+            // Index App Rule categories into global search
+            _searchIndex.Add(new SearchEntry { Title = "Never Block Apps (Discord)", Subtitle = "Apps that never stop OLED auto-minimize", Explanation = subHelps[0], PageIndex = 2, PageName = _pageTitles[2] });
+            _searchIndex.Add(new SearchEntry { Title = "Music Apps (Spotify, Apple Music)", Subtitle = "Music players that minimize while playing", Explanation = subHelps[1], PageIndex = 2, PageName = _pageTitles[2] });
+            _searchIndex.Add(new SearchEntry { Title = "Recording & Capture Apps (OBS)", Subtitle = "Capture studios that pause auto-minimize", Explanation = subHelps[2], PageIndex = 2, PageName = _pageTitles[2] });
+            _searchIndex.Add(new SearchEntry { Title = "Never Minimize Apps", Subtitle = "Apps kept open when everything else minimizes", Explanation = subHelps[3], PageIndex = 2, PageName = _pageTitles[2] });
+            _searchIndex.Add(new SearchEntry { Title = "Always-On Mic Utilities", Subtitle = "NVIDIA Broadcast, Krisp, Voicemeeter exclusions", Explanation = subHelps[4], PageIndex = 2, PageName = _pageTitles[2] });
+
             container.Controls.Add(pickerHost);
-            container.Controls.Add(subTabStrip);
+            container.Controls.Add(segHost);
             SelectAppSubTab(0);
             return container;
         }
 
         private void SelectAppSubTab(int index)
         {
+            if (index < 0 || index >= _appSubPickers.Count) return;
             for (int i = 0; i < _appSubPickers.Count; i++)
-            {
-                bool active = (i == index);
-                _appSubPickers[i].Visible = active;
-                StyleSubTabButton(_appSubTabBtns[i], active);
-            }
+                _appSubPickers[i].Visible = (i == index);
         }
 
         // ---------------------------------------------------------------------
-        // Page 3: Media & Browsers (4 visual sub-tabs)
+        // Page 3: Media & Browsers (Apple Music Segmented Switcher)
         // ---------------------------------------------------------------------
         private Panel BuildMediaBrowsersPage()
         {
-            var container = new Panel { BackColor = OledTheme.PureBlack };
+            var container = new Panel { BackColor = OledTheme.StageBg };
 
-            var subTabStrip = new FlowLayoutPanel
+            string[] subHelps = new string[]
+            {
+                "Window title words (case-insensitive) that identify browser music tabs or web Discord so they still minimize while playing audio.",
+                "Browser executable names whose window titles StillGuard checks for music tab keywords.",
+                "Standalone media players recognized by the optional 'Keep Muted Fullscreen Video Players Open' setting.",
+                "Window title text phrases that signal an active screen-sharing session so StillGuard keeps your screen visible."
+            };
+
+            var segHost = new Panel
             {
                 Dock = DockStyle.Top,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                WrapContents = true,
-                BackColor = OledTheme.PureBlack,
+                Height = S(42),
+                BackColor = OledTheme.StageBg,
                 Padding = new Padding(0, 0, 0, S(8))
             };
+            _mediaSubSeg = new OledSegmentedControl(_mediaSubTitles, subHelps, S)
+            {
+                Dock = DockStyle.Fill,
+                BackColor = OledTheme.StageBg
+            };
+            _mediaSubSeg.SelectedIndexChanged += delegate { SelectMediaSubTab(_mediaSubSeg.SelectedIndex); };
+            _mediaSubSeg.SegmentHovered = delegate(int idx, string lbl, string tip)
+            {
+                _help.NotifyInlineHover("Media & Browsers  •  " + lbl, tip);
+            };
+            _help.Register(_mediaSubSeg, "Media & Browser Rules",
+                "Customize browser music tab detection, recognized browsers, video players, and screen-share window titles.",
+                false);
+            segHost.Controls.Add(_mediaSubSeg);
 
             var pickerHost = new Panel
             {
                 Dock = DockStyle.Fill,
-                BackColor = OledTheme.PureBlack
+                BackColor = OledTheme.StageBg
             };
 
             _pickerMusicKeywords = new AppRulePicker(
@@ -4255,87 +5772,43 @@ namespace OledProtect
             _mediaSubPickers.Add(_pickerVideoPlayers);
             _mediaSubPickers.Add(_pickerScreenSharePatterns);
 
-            string[] subTitles = new string[]
+            for (int i = 0; i < _mediaSubPickers.Count; i++)
             {
-                "Music Tab Keywords", "Web Browsers", "Video Players", "Screen Share Phrases"
-            };
-            string[] subHelps = new string[]
-            {
-                "Window title words (case-insensitive) that identify browser music tabs or web Discord so they still minimize while playing audio.",
-                "Browser executable names whose window titles StillGuard checks for music tab keywords.",
-                "Standalone media players recognized by the optional 'Keep Muted Fullscreen Video Players Open' setting.",
-                "Window title text phrases that signal an active screen-sharing session so StillGuard keeps your screen visible."
-            };
-
-            for (int i = 0; i < subTitles.Length; i++)
-            {
-                int idx = i;
-                var tabBtn = CreateSubTabButton(subTitles[i]);
-                tabBtn.Tag = subTitles[i];
-                tabBtn.Click += delegate { SelectMediaSubTab(idx); };
-                _help.Register(tabBtn, subTitles[i], subHelps[i], false);
-                _mediaSubTabBtns.Add(tabBtn);
-                subTabStrip.Controls.Add(tabBtn);
-
                 _mediaSubPickers[i].Visible = false;
                 pickerHost.Controls.Add(_mediaSubPickers[i]);
             }
 
+            _searchIndex.Add(new SearchEntry { Title = "Music Tab Keywords", Subtitle = "Browser tab titles ignored for audio blocking", Explanation = subHelps[0], PageIndex = 3, PageName = _pageTitles[3] });
+            _searchIndex.Add(new SearchEntry { Title = "Recognized Web Browsers", Subtitle = "Chrome, Edge, Firefox, Brave, Opera, Arc", Explanation = subHelps[1], PageIndex = 3, PageName = _pageTitles[3] });
+            _searchIndex.Add(new SearchEntry { Title = "Dedicated Video Players", Subtitle = "VLC, mpv, PotPlayer, Plex, Netflix", Explanation = subHelps[2], PageIndex = 3, PageName = _pageTitles[3] });
+            _searchIndex.Add(new SearchEntry { Title = "Screen Share Phrases", Subtitle = "Window title indicators for active screen shares", Explanation = subHelps[3], PageIndex = 3, PageName = _pageTitles[3] });
+
             container.Controls.Add(pickerHost);
-            container.Controls.Add(subTabStrip);
+            container.Controls.Add(segHost);
             SelectMediaSubTab(0);
             return container;
         }
 
         private void SelectMediaSubTab(int index)
         {
+            if (index < 0 || index >= _mediaSubPickers.Count) return;
             for (int i = 0; i < _mediaSubPickers.Count; i++)
-            {
-                bool active = (i == index);
-                _mediaSubPickers[i].Visible = active;
-                StyleSubTabButton(_mediaSubTabBtns[i], active);
-            }
-        }
-
-        private Button CreateSubTabButton(string text)
-        {
-            var btn = new Button
-            {
-                Text = text,
-                AutoSize = true,
-                Height = S(30),
-                FlatStyle = FlatStyle.Flat,
-                BackColor = OledTheme.Surface,
-                ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand,
-                Margin = new Padding(0, 0, S(6), S(6)),
-                Padding = new Padding(S(8), 0, S(8), 0)
-            };
-            btn.FlatAppearance.BorderColor = OledTheme.Border;
-            btn.FlatAppearance.MouseOverBackColor = OledTheme.SurfaceHover;
-            return btn;
-        }
-
-        private static void StyleSubTabButton(Button btn, bool active)
-        {
-            btn.BackColor = active ? OledTheme.AccentSoft : OledTheme.Surface;
-            btn.ForeColor = active ? OledTheme.Accent : OledTheme.TextSecondary;
-            btn.FlatAppearance.BorderColor = active ? OledTheme.Accent : OledTheme.Border;
+                _mediaSubPickers[i].Visible = (i == index);
         }
 
         private void UpdateSubTabCounts()
         {
-            for (int i = 0; i < _appSubTabBtns.Count && i < _appSubPickers.Count; i++)
-            {
-                string baseLabel = _appSubTabBtns[i].Tag as string ?? "";
-                _appSubTabBtns[i].Text = string.Format("{0} ({1})", baseLabel, _appSubPickers[i].SelectedCount);
-            }
-            for (int i = 0; i < _mediaSubTabBtns.Count && i < _mediaSubPickers.Count; i++)
-            {
-                string baseLabel = _mediaSubTabBtns[i].Tag as string ?? "";
-                _mediaSubTabBtns[i].Text = string.Format("{0} ({1})", baseLabel, _mediaSubPickers[i].SelectedCount);
-            }
+            var appLabels = new string[_appSubTitles.Length];
+            for (int i = 0; i < _appSubTitles.Length && i < _appSubPickers.Count; i++)
+                appLabels[i] = string.Format("{0} ({1})", _appSubTitles[i], _appSubPickers[i].SelectedCount);
+            _appSubSeg.SetLabels(appLabels);
+
+            var mediaLabels = new string[_mediaSubTitles.Length];
+            for (int i = 0; i < _mediaSubTitles.Length && i < _mediaSubPickers.Count; i++)
+                mediaLabels[i] = string.Format("{0} ({1})", _mediaSubTitles[i], _mediaSubPickers[i].SelectedCount);
+            _mediaSubSeg.SetLabels(mediaLabels);
+
+            UpdateSidebarSummary();
         }
 
         // ---------------------------------------------------------------------
@@ -4350,7 +5823,7 @@ namespace OledProtect
             var gSys = CreateSectionGroup(stack, "Tray & Activity Logging", ref y);
 
             AddToggleRow(
-                gSys,
+                4, scroll, gSys,
                 "Show System Tray Icon",
                 "Display StillGuard's monitor icon in the Windows notification area.",
                 "Shows a dark-teal monitor icon in your Windows system tray for one-click status, 1-hour pause, taskbar auto-hide toggle, and quick access to Settings. Restart StillGuard after changing this setting.",
@@ -4358,15 +5831,15 @@ namespace OledProtect
                 delegate(bool v) { _working.showTrayIcon = v; });
 
             AddToggleRow(
-                gSys,
+                4, scroll, gSys,
                 "Enable Activity Logging",
                 "Record lightweight minimization and status events to oled_protect.log.",
                 "Writes timestamped entries whenever StillGuard minimizes idle windows, reloads settings, or pauses/resumes. Useful for verifying behavior and troubleshooting.",
                 out _swLogEnabled,
                 delegate(bool v) { _working.logEnabled = v; });
 
-            AddPresetRow(
-                gSys,
+            AddSegmentedRow(
+                4, scroll, gSys,
                 "Maximum Log File Size",
                 "Automatically rotates the log file once it reaches this size limit.",
                 "Keeps disk usage minimal by automatically archiving oled_protect.log to oled_protect.log.old once the size cap is reached. Default: 512 KB.",
@@ -4379,25 +5852,20 @@ namespace OledProtect
                     "Larger log history (1024 KB) before automatic rotation.",
                     "Extended troubleshooting history (2048 KB) before automatic rotation."
                 },
-                _logSizeBtns,
-                delegate(int idx)
-                {
-                    _working.maxLogSizeKB = _logSizeValues[idx];
-                    UpdateLogSizeHighlight();
-                });
+                out _logSizeSeg,
+                delegate(int idx) { _working.maxLogSizeKB = _logSizeValues[idx]; });
 
             FinalizeSectionGroup(gSys, ref y);
 
-            // Maintenance & Shortcuts Group
             var gUtil = CreateSectionGroup(stack, "Quick Shortcuts", ref y);
 
             AddActionRow(
-                gUtil,
+                4, scroll, gUtil,
                 "Open Activity Log",
                 "View recent StillGuard minimization events and status logs in Notepad.",
-                "Open Log File",
+                "Open Log File", OledIconKind.Pulse,
                 "Opens oled_protect.log in Notepad so you can inspect recent auto-minimize timestamps and configuration reloads.",
-                false,
+                PillButtonStyle.Secondary,
                 delegate
                 {
                     try
@@ -4413,12 +5881,12 @@ namespace OledProtect
                 });
 
             AddActionRow(
-                gUtil,
+                4, scroll, gUtil,
                 "Open StillGuard Folder",
                 "Open the portable installation directory containing scripts and settings.",
-                "Open Folder",
+                "Open Folder", OledIconKind.AppsGrid,
                 "Opens StillGuard's folder in Windows File Explorer so you can run Install.bat, Uninstall.bat, or CheckStatus.bat directly.",
-                false,
+                PillButtonStyle.Secondary,
                 delegate
                 {
                     try { Process.Start("explorer.exe", "\"" + _engine.AppDir + "\""); }
@@ -4441,7 +5909,10 @@ namespace OledProtect
                 int diff = Math.Abs(_working.maxLogSizeKB - _logSizeValues[i]);
                 if (diff < bestDiff) { bestDiff = diff; best = i; }
             }
-            HighlightPresetButtons(_logSizeBtns, best);
+            bool prev = _loadingUi;
+            _loadingUi = true;
+            _logSizeSeg.SelectedIndex = best;
+            _loadingUi = prev;
         }
 
         // ---------------------------------------------------------------------
@@ -4459,30 +5930,31 @@ namespace OledProtect
                 "Shows whether StillGuard is actively counting down, paused, or currently exempt due to media, gaming, calls, or recording.",
                 out _diagStateVal);
 
-            // Idle countdown progress row
-            var idleRow = CreateSizedRow(gLive, S(68), new Padding(S(16), S(10), S(16), S(10)));
+            var idleRow = CreateSizedRow(gLive, S(70), new Padding(S(18), S(10), S(18), S(10)));
             var idleTitle = new Label
             {
                 Text = "Idle Timer Progress",
-                Location = new Point(S(16), S(10)),
+                Location = new Point(S(18), S(11)),
                 AutoSize = true,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9.3f, FontStyle.Bold)
+                Font = new Font(OledTheme.TextFontFamily, 9.3f, FontStyle.Bold)
             };
             _diagIdleVal = new Label
             {
                 Text = "0s / 300s",
-                Location = new Point(idleRow.Width - S(196), S(10)),
-                Size = new Size(S(180), S(20)),
+                Location = new Point(idleRow.Width - S(200), S(11)),
+                Size = new Size(S(182), S(20)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Right,
                 TextAlign = ContentAlignment.MiddleRight,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.Accent,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold)
+                Font = new Font(OledTheme.TextFontFamily, 9f, FontStyle.Bold)
             };
             _diagIdleBarTrack = new Panel
             {
-                Location = new Point(S(16), S(40)),
-                Size = new Size(idleRow.Width - S(32), S(10)),
+                Location = new Point(S(18), S(42)),
+                Size = new Size(idleRow.Width - S(36), S(10)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 BackColor = OledTheme.SurfaceElevated,
                 Tag = "preserve_bg"
@@ -4521,19 +5993,19 @@ namespace OledProtect
 
             FinalizeSectionGroup(gLive, ref y);
 
-            // Visible Windows Snapshot Group
             var gWin = CreateSectionGroup(stack, "Detected Visible Application Windows", ref y);
 
             AddDiagMetricRow(gWin, "Open Window Count",
                 "Number of visible, non-minimized top-level application windows that StillGuard tracks for OLED protection.",
                 out _diagWindowsVal);
 
-            var listRow = CreateSizedRow(gWin, S(130), new Padding(S(16), S(10), S(16), S(10)));
+            var listRow = CreateSizedRow(gWin, S(132), new Padding(S(18), S(10), S(18), S(10)));
             _diagWindowsListVal = new Label
             {
-                Location = new Point(S(16), S(10)),
-                Size = new Size(listRow.Width - S(32), S(110)),
+                Location = new Point(S(18), S(10)),
+                Size = new Size(listRow.Width - S(36), S(112)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextSecondary,
                 Font = new Font("Consolas", 8.5f),
                 Text = "Scanning..."
@@ -4544,11 +6016,13 @@ namespace OledProtect
                 "Preview of visible windows currently detected on your monitors. Any app in your Never Minimize list will be skipped when StillGuard sweeps your desktop.",
                 true);
 
-            AddActionRow(gWin, "Refresh Diagnostics Now",
+            AddActionRow(
+                5, scroll, gWin,
+                "Refresh Diagnostics Now",
                 "Re-scan active audio, windows, and exemptions immediately.",
-                "Refresh Now",
+                "Refresh Now", OledIconKind.Refresh,
                 "Forces an immediate refresh of the live diagnostic snapshot above.",
-                false,
+                PillButtonStyle.Secondary,
                 delegate { RefreshLiveStatus(); });
 
             FinalizeSectionGroup(gWin, ref y);
@@ -4557,24 +6031,26 @@ namespace OledProtect
 
         private void AddDiagMetricRow(Panel groupCard, string label, string hoverExplanation, out Label valueLabel)
         {
-            var row = CreateSizedRow(groupCard, S(46), new Padding(S(16), S(8), S(16), S(8)));
+            var row = CreateSizedRow(groupCard, S(48), new Padding(S(18), S(8), S(18), S(8)));
             var nameLbl = new Label
             {
                 Text = label,
-                Location = new Point(S(16), S(13)),
+                Location = new Point(S(18), S(14)),
                 AutoSize = true,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextPrimary,
-                Font = new Font("Segoe UI", 9.1f, FontStyle.Bold)
+                Font = new Font(OledTheme.TextFontFamily, 9.1f, FontStyle.Bold)
             };
             var valLbl = new Label
             {
                 Text = "—",
-                Location = new Point(S(230), S(13)),
-                Size = new Size(row.Width - S(246), S(20)),
+                Location = new Point(S(230), S(14)),
+                Size = new Size(row.Width - S(248), S(20)),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 TextAlign = ContentAlignment.MiddleRight,
+                BackColor = OledTheme.Surface,
                 ForeColor = OledTheme.TextSecondary,
-                Font = new Font("Segoe UI", 9f),
+                Font = new Font(OledTheme.TextFontFamily, 9f),
                 AutoEllipsis = true
             };
             row.Controls.Add(nameLbl);
@@ -4592,25 +6068,32 @@ namespace OledProtect
                 var report = _engine.EvaluateActivity(_working);
                 bool tb = NativeApi.GetTaskbarAutoHide();
                 int timeoutSec = Math.Max(10, _working.idleTimeoutSeconds);
+                double ratio = Math.Min(1.0, Math.Max(0.0, idleSec / (double)timeoutSec));
 
-                // Update sidebar compact live indicator
+                // Update Apple Music top-right "Now Protecting" capsule
+                string primary;
+                Color dot;
                 if (_engine.IsManualPaused)
                 {
-                    _sidebarStatusDot.BackColor = OledTheme.Warning;
-                    _sidebarStatusLbl.Text = "Protection paused";
+                    primary = "Protection Paused";
+                    dot = OledTheme.Warning;
                 }
                 else if (report.IsExemptActive)
                 {
-                    _sidebarStatusDot.BackColor = OledTheme.Warning;
                     string firstReason = report.Reasons.Count > 0 ? report.Reasons[0] : "Activity";
-                    _sidebarStatusLbl.Text = "Exempt: " + firstReason;
+                    primary = "Exempt  •  " + firstReason;
+                    dot = OledTheme.Warning;
                 }
                 else
                 {
-                    _sidebarStatusDot.BackColor = OledTheme.Success;
-                    _sidebarStatusLbl.Text = string.Format("Active • Idle {0:F0}s / {1}s", idleSec, timeoutSec);
+                    primary = string.Format("Monitoring  •  Idle {0:F0}s / {1}s", idleSec, timeoutSec);
+                    dot = OledTheme.Accent;
                 }
-                _sidebarStatusDot.Invalidate();
+                string secondary = string.Format("Taskbar {0}  •  {1} window{2}",
+                    tb ? "Auto-Hide ON" : "Always On",
+                    report.VisibleWindows.Count,
+                    report.VisibleWindows.Count == 1 ? "" : "s");
+                _nowCapsule.UpdateStatus(primary, secondary, dot, ratio, _engine.IsManualPaused);
 
                 if (_activePageIndex != 5) return;
 
@@ -4620,7 +6103,6 @@ namespace OledProtect
                 _diagStateVal.ForeColor = report.IsExemptActive || _engine.IsManualPaused ? OledTheme.Warning : OledTheme.Success;
 
                 _diagIdleVal.Text = string.Format("{0:F0}s / {1}s ({2:F1} min)", idleSec, timeoutSec, timeoutSec / 60.0);
-                double ratio = Math.Min(1.0, Math.Max(0.0, idleSec / (double)timeoutSec));
                 _diagIdleBarFill.Width = (int)Math.Round(_diagIdleBarTrack.Width * ratio);
 
                 _diagExemptVal.Text = report.Reasons.Count > 0
@@ -4678,6 +6160,7 @@ namespace OledProtect
                 int idleMins = Math.Max(1, Math.Min(120, (int)Math.Round(_working.idleTimeoutSeconds / 60.0)));
                 _idleSlider.Value = idleMins;
                 _idleValuePill.Text = idleMins == 1 ? "1 min" : (idleMins + " min");
+                _idleValuePill.Invalidate();
                 UpdateIdlePresetHighlight();
 
                 _swTaskbar.Checked = _taskbarAutoHide;
@@ -4685,10 +6168,12 @@ namespace OledProtect
                 int poll = Math.Max(1, Math.Min(30, _working.pollIntervalSeconds));
                 _pollSlider.Value = poll;
                 _pollValuePill.Text = poll + " sec";
+                _pollValuePill.Invalidate();
 
                 int cd = Math.Max(10, Math.Min(300, _working.recheckMinimizeCooldownSeconds));
                 _cooldownSlider.Value = cd;
                 _cooldownValuePill.Text = cd + " sec";
+                _cooldownValuePill.Invalidate();
 
                 _swAudioPlayback.Checked = _working.checkAudioPlayback;
                 _swRequireVisibleAudio.Checked = _working.requireVisibleWindowForAudio;
@@ -4720,6 +6205,7 @@ namespace OledProtect
                 _swTrayIcon.Checked = _working.showTrayIcon;
                 _swLogEnabled.Checked = _working.logEnabled;
                 UpdateLogSizeHighlight();
+                UpdateSidebarSummary();
             }
             finally
             {
@@ -4730,7 +6216,7 @@ namespace OledProtect
         private void OnResetDefaultsClick()
         {
             var res = MessageBox.Show(
-                "Reset all StillGuard timers, smart exemptions, and app lists to their recommended OLED-safe defaults?\n\nYou can still review changes before clicking Save & Apply.",
+                "Reset all StillGuard timers, smart exemptions, and app lists to their recommended OLED-safe defaults?\n\nYou can still review changes before clicking Save Changes.",
                 "Reset StillGuard Settings",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question);
@@ -4741,7 +6227,7 @@ namespace OledProtect
             SyncControlsFromConfig();
             MarkDirty();
             UpdateHoverExplainer("Defaults Loaded",
-                "Recommended OLED-safe defaults have been loaded into the editor. Click 'Save & Apply' to commit them.");
+                "Recommended OLED-safe defaults have been loaded into the editor. Click 'Save Changes' to commit them.");
         }
 
         private void OnSaveClick()
@@ -4761,8 +6247,7 @@ namespace OledProtect
 
             if (_engine.SaveConfig(_working))
             {
-                _isDirty = false;
-                _dirtyBadgeLbl.Visible = false;
+                ClearDirtyUi();
                 DialogResult = DialogResult.OK;
                 Close();
             }
