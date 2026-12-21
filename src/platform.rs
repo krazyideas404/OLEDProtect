@@ -41,7 +41,7 @@ mod win_impl {
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::process::Command;
-    use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -51,7 +51,7 @@ mod win_impl {
         AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
         IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
     };
-    use windows::Win32::Media::Multimedia::{JOY_RETURNALL, JOYINFOEX, joyGetNumDevs, joyGetPosEx};
+    use windows::Win32::Media::Multimedia::{JOYINFOEX, joyGetNumDevs, joyGetPosEx};
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
@@ -83,7 +83,9 @@ mod win_impl {
         MB_OK, MessageBoxW, PostMessageW, SW_MINIMIZE, ShowWindowAsync, WM_COMMAND,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
     };
-    use windows::core::{Interface, PCWSTR, PWSTR};
+    use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
+
+    const JOY_RETURNALL: u32 = 0x0000_00FF;
 
     const STUCK_RECTS_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3";
