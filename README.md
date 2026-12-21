@@ -9,12 +9,12 @@ Compiles directly from a single readable C# source file (`src/OledProtect.cs`) u
 ## Features
 
 - **Smart Idle Auto-Minimize (Default: 5 minutes)** — Uses native Windows `MinimizeAll` (`Win + M`) plus a Win32 sweep for any stubborn normal app windows, with zero background console window.
-- **Intuitive Pure-Black OLED Settings UI (Discord / Spotify-Style)** — No config file editing required. Double-click the system tray icon (or run `Settings.bat` / `OledProtect.exe --settings`) for a full High-DPI pure `#000000` OLED dark interface with native Windows 11 pure-black title bar and dark scrollbars:
-  - **Sidebar Navigation** across 6 clean pages: **Protection & Timer**, **Smart Exemptions**, **App Rules**, **Media & Browsers**, **System & Logging**, and **Live Diagnostics**.
-  - **Instant Hover Explanations on Every Setting** — Hover over any toggle, slider, button, preset, or category to see a clear plain-English explanation both immediately in the bottom explainer bar and in a dark OLED floating tooltip.
-  - **Modern Visual Controls** — Smooth pill toggle switches, idle timeout slider with 1-click presets (`2m`, `5m`, `10m`, `15m`, `30m`), audio sensitivity presets, and unsaved-changes protection.
-  - **Visual App & Keyword Picker** — Live-detects currently running apps (with `● Running` badges and window titles) so you can check/uncheck apps across **Never Block**, **Music Apps**, **Recording**, **Never Minimize**, **Mic Utilities**, **Focused Exempt**, **Music Tab Keywords**, **Web Browsers**, **Video Players**, and **Screen Share Phrases** with one click.
-  - **Live Diagnostics** — Real-time view of your idle countdown bar, active exemption reasons, taskbar auto-hide state, foreground window, and visible windows right inside Settings.
+- **Apple Music-Inspired Pure-Black OLED Settings UI (Discord & Spotify Aesthetics)** — No config file editing required. Double-click the system tray icon (or run `Settings.bat` / `OledProtect.exe --settings`) for a High-DPI pure `#000000` OLED interface with Windows 11 pure-black title bar and dark scrollbars:
+  - **Floating Rounded Panes & Atmospheric Header Glows** — Pure-black Spotify-style gutters separating a floating rounded sidebar and main stage with subtle per-page gradient glows.
+  - **Apple Music Navigation & Global Search** — Vector-icon sidebar pills across 6 pages (**Protection & Timer**, **Smart Exemptions**, **App Rules**, **Media & Browsers**, **System & Logging**, and **Live Diagnostics**) plus a top-left **Quick Search** pill to jump straight to any setting.
+  - **Live "Now Protecting" Header Capsule** — Real-time status badge with an Apple Music-style idle progress scrubber bar and quick **Pause/Resume** and **Minimize Now** buttons.
+  - **Instant Hover Explanations on Every Setting** — Hover over any switch, slider, segmented preset, button, or category to read a clear plain-English explanation both immediately in the bottom explainer card and in a frosted dark floating tooltip.
+  - **Tactile Modern Controls & Discord Unsaved Bar** — Rounded segmented controls, smooth pill toggle switches, Spotify-style sliders with glow halos, inset rounded hover rows, visual App & Keyword Pickers with live `● Running` pills, and a Discord-style unsaved-changes footer bar.
 - **Hot-Reloading & Portable** — Saves cleanly to `config.json` and applies live within seconds without restarting. Zero hardcoded paths — works out of the box from any folder on Windows 10/11.
 - **No Admin Required** — Installs as a per-user logon Scheduled Task (`OLED_Protection_AutoMinimize`) and backs up your pre-install taskbar setting for clean one-click undo.
 
