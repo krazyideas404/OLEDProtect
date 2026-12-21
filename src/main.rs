@@ -107,10 +107,12 @@ fn main() {
     }
 
     if open_settings {
+        platform::start_real_input_tracker();
         ui::launch_settings_window(app_dir, config_path);
         return;
     }
 
+    platform::start_real_input_tracker();
     let engine = MonitorEngine::new(app_dir, config_path);
     tray::run_daemon(engine, no_tray);
 }
