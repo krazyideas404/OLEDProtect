@@ -4,6 +4,7 @@
   "recheckMinimizeCooldownSeconds": 60,
   "audioPeakThreshold": 0.001,
   "showTrayIcon": true,
+  "uiMaterial": "mica",
   "logEnabled": true,
   "maxLogSizeKB": 512,
   "checkAudioPlayback": true,

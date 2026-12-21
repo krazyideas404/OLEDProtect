@@ -12,6 +12,7 @@
 mod config;
 mod engine;
 mod installer;
+mod ipc;
 mod platform;
 mod tray;
 mod ui;

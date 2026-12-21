@@ -30,10 +30,10 @@ pub struct BackupState {
 }
 
 pub fn install_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("Programs").join("StillGuard");
-        }
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("Programs").join("StillGuard");
     }
     crate::config::resolve_app_dir()
 }
@@ -211,26 +211,31 @@ mod win_installer {
     }
 
     fn set_reg_sz(hkey: HKEY, name: &str, value: &str) {
+        let n = to_wide(name);
+        let v = to_wide(value);
+        // SAFETY: `hkey` is an open HKCU key owned by the caller; `v` is null-terminated UTF-16
+        // whose byte length is `v.len() * 2` and remains live across RegSetValueExW.
         unsafe {
-            let n = to_wide(name);
-            let v = to_wide(value);
             let bytes = std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 2);
             let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), Some(0), REG_SZ, Some(bytes));
         }
     }
 
     fn set_reg_dword(hkey: HKEY, name: &str, value: u32) {
+        let n = to_wide(name);
+        let bytes = value.to_le_bytes();
+        // SAFETY: `hkey` is an open HKCU key owned by the caller; `n` and `bytes` remain live across RegSetValueExW.
         unsafe {
-            let n = to_wide(name);
-            let bytes = value.to_le_bytes();
             let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), Some(0), REG_DWORD, Some(&bytes));
         }
     }
 
     fn register_windows_installed_app(target_exe: &Path, target_dir: &Path) -> Result<(), String> {
+        let sk = to_wide(UNINSTALL_REG_SUBKEY);
+        let mut hkey = HKEY::default();
+        // SAFETY: Creates/opens only the isolated per-user HKCU Uninstall subkey using a valid
+        // null-terminated UTF-16 path and closes `hkey` before returning.
         unsafe {
-            let sk = to_wide(UNINSTALL_REG_SUBKEY);
-            let mut hkey = HKEY::default();
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(sk.as_ptr()),
@@ -244,40 +249,80 @@ mod win_installer {
             )
             .ok()
             .map_err(|e| format!("Failed to create per-user Uninstall entry: {e}"))?;
+        }
 
-            let exe_str = target_exe.to_string_lossy();
-            let dir_str = target_dir.to_string_lossy();
-            let uninstall_cmd = format!("\"{exe_str}\" --uninstall");
-            let quiet_uninstall_cmd = format!("\"{exe_str}\" --uninstall --quiet");
-            let size_kb = fs::metadata(target_exe)
-                .map(|m| ((m.len() + 1023) / 1024) as u32)
-                .unwrap_or(8192);
+        let exe_str = target_exe.to_string_lossy();
+        let dir_str = target_dir.to_string_lossy();
+        let uninstall_cmd = format!("\"{exe_str}\" --uninstall");
+        let quiet_uninstall_cmd = format!("\"{exe_str}\" --uninstall --quiet");
+        let size_kb = fs::metadata(target_exe)
+            .map(|m| m.len().div_ceil(1024) as u32)
+            .unwrap_or(8192);
 
-            set_reg_sz(hkey, "DisplayName", "StillGuard");
-            set_reg_sz(hkey, "DisplayVersion", APP_VERSION);
-            set_reg_sz(hkey, "Publisher", "Satheesh Kumar Sekar");
-            set_reg_sz(hkey, "DisplayIcon", &format!("{exe_str},0"));
-            set_reg_sz(hkey, "InstallLocation", &dir_str);
-            set_reg_sz(hkey, "UninstallString", &uninstall_cmd);
-            set_reg_sz(hkey, "QuietUninstallString", &quiet_uninstall_cmd);
-            set_reg_sz(
-                hkey,
-                "URLInfoAbout",
-                "https://github.com/krazyideas404/StillGuard",
-            );
-            set_reg_dword(hkey, "NoModify", 1);
-            set_reg_dword(hkey, "NoRepair", 1);
-            set_reg_dword(hkey, "EstimatedSize", size_kb);
+        set_reg_sz(hkey, "DisplayName", "StillGuard");
+        set_reg_sz(hkey, "DisplayVersion", APP_VERSION);
+        set_reg_sz(hkey, "Publisher", "Satheesh Kumar Sekar");
+        set_reg_sz(hkey, "DisplayIcon", &format!("{exe_str},0"));
+        set_reg_sz(hkey, "InstallLocation", &dir_str);
+        set_reg_sz(hkey, "UninstallString", &uninstall_cmd);
+        set_reg_sz(hkey, "QuietUninstallString", &quiet_uninstall_cmd);
+        set_reg_sz(
+            hkey,
+            "URLInfoAbout",
+            "https://github.com/krazyideas404/StillGuard",
+        );
+        set_reg_dword(hkey, "NoModify", 1);
+        set_reg_dword(hkey, "NoRepair", 1);
+        set_reg_dword(hkey, "EstimatedSize", size_kb);
 
+        // SAFETY: `hkey` was opened by RegCreateKeyExW above and is closed once here.
+        unsafe {
             let _ = RegCloseKey(hkey);
         }
         Ok(())
     }
 
     fn remove_windows_installed_app_entry() {
+        let sk = to_wide(UNINSTALL_REG_SUBKEY);
+        // SAFETY: Deletes only our isolated per-user HKCU Uninstall subkey using a null-terminated UTF-16 path.
         unsafe {
-            let sk = to_wide(UNINSTALL_REG_SUBKEY);
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()));
+        }
+    }
+
+    fn schedule_deferred_dir_cleanup(target_dir: &Path) {
+        let script_path =
+            std::env::temp_dir().join(format!("stillguard_cleanup_{}.ps1", std::process::id()));
+        let target_escaped = ps_escape(&target_dir.to_string_lossy());
+        let script_escaped = ps_escape(&script_path.to_string_lossy());
+        let script_body = format!(
+            concat!(
+                "$target = '{}'\r\n",
+                "$self = '{}'\r\n",
+                "for ($i = 0; $i -lt 15; $i++) {{\r\n",
+                "    Start-Sleep -Milliseconds 300\r\n",
+                "    if (-not (Test-Path -LiteralPath $target)) {{ break }}\r\n",
+                "    try {{\r\n",
+                "        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop\r\n",
+                "        if (-not (Test-Path -LiteralPath $target)) {{ break }}\r\n",
+                "    }} catch {{}}\r\n",
+                "}}\r\n",
+                "Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n",
+            ),
+            target_escaped, script_escaped
+        );
+        if fs::write(&script_path, script_body).is_ok() {
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script_path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
         }
     }
 
@@ -419,30 +464,23 @@ mod win_installer {
         }
 
         // 4. Remove Start Menu shortcut folder
-        if let Some(menu_dir) = start_menu_dir() {
-            if menu_dir.exists() {
-                let _ = fs::remove_dir_all(&menu_dir);
-            }
+        if let Some(menu_dir) = start_menu_dir()
+            && menu_dir.exists()
+        {
+            let _ = fs::remove_dir_all(&menu_dir);
         }
 
         // 5. Remove ONLY our isolated per-user Uninstall registry key
         remove_windows_installed_app_entry();
 
-        // 6. Clean up %LOCALAPPDATA%\Programs\StillGuard (detached self-delete if running from inside it)
+        // 6. Clean up %LOCALAPPDATA%\Programs\StillGuard (detached PowerShell retry script if running from inside it)
         if target_dir.exists() {
             let running_inside = current_exe
                 .as_ref()
                 .map(|e| e.starts_with(&target_dir))
                 .unwrap_or(false);
             if running_inside {
-                let dir_str = target_dir.to_string_lossy().replace('"', "");
-                let _ = Command::new("cmd.exe")
-                    .args([
-                        "/C",
-                        &format!("ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{dir_str}\""),
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn();
+                schedule_deferred_dir_cleanup(&target_dir);
             } else {
                 let _ = fs::remove_dir_all(&target_dir);
             }

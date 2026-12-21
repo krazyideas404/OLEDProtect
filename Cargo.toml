@@ -1,9 +1,9 @@
 [package]
 name = "stillguard"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2024"
 authors = ["Satheesh Kumar Sekar"]
-description = "Lightweight native Windows OLED protection tray app with a GPU-accelerated pure-black GPUI dark interface that auto-minimizes idle apps and auto-hides the taskbar."
+description = "Native Windows 11 OLED protection app in Rust + GPUI with Pure OLED Black x Smoked Mica-Glass design, zero-VRAM tray daemon, and clean per-user installer."
 license = "LicenseRef-MITNC-1.0"
 repository = "https://github.com/krazyideas404/StillGuard"
 

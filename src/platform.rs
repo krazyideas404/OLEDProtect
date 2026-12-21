@@ -131,7 +131,8 @@ mod win_impl {
     use std::sync::{Once, OnceLock, mpsc};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
-        CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+        POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
@@ -151,7 +152,7 @@ mod win_impl {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_VALUE_TYPE, RegCloseKey,
@@ -159,7 +160,7 @@ mod win_impl {
     };
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::System::Threading::{
-        AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+        AttachThreadInput, CreateMutexW, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -176,15 +177,33 @@ mod win_impl {
         CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, FLASHW_STOP, FLASHWINFO,
         FindWindowW, FlashWindowEx, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, IsWindowVisible,
-        MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostMessageW, RegisterClassW,
-        SW_FORCEMINIMIZE, SW_MINIMIZE, SW_SHOWMINNOACTIVE, SetForegroundWindow, ShowWindowAsync,
-        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_INPUT, WNDCLASSW,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX,
+        GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, IsHungAppWindow, IsIconic,
+        IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostMessageW,
+        RegisterClassW, SPI_GETCLIENTAREAANIMATION, SW_FORCEMINIMIZE, SW_MINIMIZE, SW_RESTORE,
+        SW_SHOWMINNOACTIVE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow,
+        ShowWindowAsync, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_COMMAND, WM_INPUT, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_MINIMIZEBOX,
     };
-    use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
+    use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PWSTR};
 
     const JOY_RETURNALL: u32 = 0x0000_00FF;
+
+    /// RAII guard for a named Win32 mutex; closes the mutex handle on drop.
+    pub struct InstanceGuard {
+        handle: HANDLE,
+    }
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.0.is_null() {
+                // SAFETY: `self.handle` is a valid Win32 mutex HANDLE exclusively owned by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
 
     static START_RAW_TRACKER: Once = Once::new();
     static TRACKER_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -192,6 +211,7 @@ mod win_impl {
     static LAST_REAL_INPUT_MS: AtomicU64 = AtomicU64::new(0);
     static FILTERED_PHANTOM_COUNT: AtomicU64 = AtomicU64::new(0);
     static LAST_CURSOR_PACKED: AtomicU64 = AtomicU64::new(0);
+    static LAST_CURSOR_MOVE_MS: AtomicU64 = AtomicU64::new(0);
     static HAS_CURSOR_SNAPSHOT: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
@@ -205,8 +225,10 @@ mod win_impl {
 
     fn sync_cursor_snapshot() {
         let mut pt = POINT::default();
+        // SAFETY: `pt` is a valid stack-allocated POINT passed to GetCursorPos.
         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
             LAST_CURSOR_PACKED.store(pack_cursor(pt), Ordering::Release);
+            LAST_CURSOR_MOVE_MS.store(elapsed_since_epoch_ms(), Ordering::Release);
             HAS_CURSOR_SNAPSHOT.store(true, Ordering::Release);
         }
     }
@@ -226,20 +248,35 @@ mod win_impl {
 
     fn poll_cursor_delta_and_mark() {
         let mut pt = POINT::default();
+        // SAFETY: `pt` is a valid stack-allocated POINT passed to GetCursorPos.
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
+        let now_ms = elapsed_since_epoch_ms();
         let packed = pack_cursor(pt);
         if !HAS_CURSOR_SNAPSHOT.swap(true, Ordering::AcqRel) {
             LAST_CURSOR_PACKED.store(packed, Ordering::Release);
+            LAST_CURSOR_MOVE_MS.store(now_ms, Ordering::Release);
             return;
         }
         let prev_packed = LAST_CURSOR_PACKED.load(Ordering::Acquire);
+        if packed == prev_packed {
+            LAST_CURSOR_MOVE_MS.store(now_ms, Ordering::Release);
+            return;
+        }
         let (px, py) = unpack_cursor(prev_packed);
         let dist = (pt.x - px).abs() + (pt.y - py).abs();
         if dist >= RawInputFilter::REL_THRESHOLD_PX {
             LAST_CURSOR_PACKED.store(packed, Ordering::Release);
+            LAST_CURSOR_MOVE_MS.store(now_ms, Ordering::Release);
             mark_real_input_now();
+        } else {
+            let anchor_ms = LAST_CURSOR_MOVE_MS.load(Ordering::Acquire);
+            if now_ms.saturating_sub(anchor_ms) > RawInputFilter::ACCUM_WINDOW_MS {
+                // Decay stale sub-threshold anchor so slow 1px/10s sensor drift cannot accumulate across minutes.
+                LAST_CURSOR_PACKED.store(packed, Ordering::Release);
+                LAST_CURSOR_MOVE_MS.store(now_ms, Ordering::Release);
+            }
         }
     }
 
@@ -252,6 +289,7 @@ mod win_impl {
         if msg == WM_INPUT {
             let mut raw = RAWINPUT::default();
             let mut size = size_of::<RAWINPUT>() as u32;
+            // SAFETY: `raw` is a properly aligned stack buffer sized by `size` for GetRawInputData.
             let res = unsafe {
                 GetRawInputData(
                     HRAWINPUT(lparam.0 as *mut core::ffi::c_void),
@@ -264,7 +302,9 @@ mod win_impl {
             if res != u32::MAX && res >= size_of::<RAWINPUTHEADER>() as u32 {
                 let now_ms = elapsed_since_epoch_ms();
                 if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                    // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE` guarantees the `mouse` union field is active.
                     let mouse = unsafe { raw.data.mouse };
+                    // SAFETY: `usButtonFlags` is the standard mouse button-flags view in the RAWMOUSE union.
                     let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
                     let is_abs = (mouse.usFlags.0 & 1) != 0;
                     let accepted = RAW_FILTER.with(|cell| {
@@ -282,6 +322,7 @@ mod win_impl {
                         FILTERED_PHANTOM_COUNT.fetch_add(1, Ordering::Relaxed);
                     }
                 } else if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+                    // SAFETY: `raw.header.dwType == RIM_TYPEKEYBOARD` guarantees the `keyboard` union field is active.
                     let kb = unsafe { raw.data.keyboard };
                     let is_key_up = (kb.Flags & 1) != 0;
                     let is_injected = raw.header.hDevice.0.is_null();
@@ -292,8 +333,9 @@ mod win_impl {
                     }
                 }
             }
-            return LRESULT(0);
+            // Fall through to DefWindowProcW so Windows performs mandatory WM_INPUT cleanup.
         }
+        // SAFETY: Standard Win32 default window procedure forwarding for unhandled messages and WM_INPUT cleanup.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -309,7 +351,10 @@ mod win_impl {
             let (tx, rx) = mpsc::sync_channel::<bool>(1);
             let _ = std::thread::Builder::new()
                 .name("stillguard-raw-input".to_string())
-                .spawn(move || unsafe {
+                .spawn(move || {
+                    // SAFETY: Registers a message-only Win32 Raw Input window class and runs a
+                    // dedicated Win32 message loop on this thread with valid stack/UTF-16 pointers.
+                    unsafe {
                     let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
                     let class_name = to_wide("StillGuardRawInputSinkWnd");
                     let wc = WNDCLASSW {
@@ -368,6 +413,7 @@ mod win_impl {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
+                    }
                 });
 
             let _ = rx.recv_timeout(Duration::from_millis(250));
@@ -413,15 +459,114 @@ mod win_impl {
     }
 
     pub fn attach_parent_console() {
+        // SAFETY: AttachConsole with ATTACH_PARENT_PROCESS is safe to call even without a parent console.
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
+    }
+
+    pub fn try_focus_existing_settings_window() -> bool {
+        let title = to_wide("StillGuard");
+        // SAFETY: `title` is a valid null-terminated UTF-16 window title; the returned HWND is null-checked.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                return SetForegroundWindow(hwnd).as_bool();
+            }
+        }
+        false
+    }
+
+    pub fn acquire_settings_instance_guard() -> Option<InstanceGuard> {
+        let name = to_wide(r"Local\StillGuard_SettingsWindow");
+        // SAFETY: `name` is a valid null-terminated UTF-16 mutex name; the returned HANDLE is closed or owned by InstanceGuard.
+        let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }.ok()?;
+        // SAFETY: GetLastError reads the calling thread's error state immediately after CreateMutexW.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: `handle` is a valid mutex HANDLE returned by CreateMutexW and is closed before returning None.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            let _ = try_focus_existing_settings_window();
+            return None;
+        }
+        Some(InstanceGuard { handle })
+    }
+
+    pub fn is_win11_mica_supported() -> bool {
+        #[repr(C)]
+        struct RtlOsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+        let module_name = to_wide("ntdll.dll");
+        // SAFETY: `ntdll.dll` is always loaded in every Win32 process; `RtlGetVersion` has the
+        // documented `NTSTATUS (WINAPI *)(PRTL_OSVERSIONINFOW)` ABI and writes only into `info`.
+        unsafe {
+            let Ok(hmod) = GetModuleHandleW(PCWSTR(module_name.as_ptr())) else {
+                return true;
+            };
+            let Some(proc) = GetProcAddress(hmod, PCSTR(b"RtlGetVersion\0".as_ptr())) else {
+                return true;
+            };
+            let rtl_get_version: RtlGetVersionFn =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersionFn>(proc);
+            let mut info = RtlOsVersionInfoW {
+                dw_os_version_info_size: size_of::<RtlOsVersionInfoW>() as u32,
+                dw_major_version: 0,
+                dw_minor_version: 0,
+                dw_build_number: 0,
+                dw_platform_id: 0,
+                sz_csd_version: [0u16; 128],
+            };
+            if rtl_get_version(&mut info) == 0 {
+                return info.dw_major_version > 10
+                    || (info.dw_major_version == 10 && info.dw_build_number >= 22_621);
+            }
+        }
+        true
+    }
+
+    pub fn is_transparency_enabled() -> bool {
+        read_reg_u32(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "EnableTransparency",
+        )
+        .map(|v| v != 0)
+        .unwrap_or(true)
+    }
+
+    pub fn is_reduced_motion_enabled() -> bool {
+        let mut animations_enabled = BOOL(1);
+        // SAFETY: `animations_enabled` is a valid stack `BOOL` out-parameter for SPI_GETCLIENTAREAANIMATION.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&mut animations_enabled as *mut BOOL).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+            )
+            .is_ok()
+        };
+        ok && !animations_enabled.as_bool()
     }
 
     /// Raw Windows OS idle time reported by `GetLastInputInfo`.
     /// Note: Some USB HID hubs, controllers, or keep-awake tools reset this every ~50ms
     /// even when the user isn't touching mouse or keyboard.
     pub fn get_os_last_input_seconds() -> f64 {
+        // SAFETY: `lii` is initialized with `cbSize = size_of::<LASTINPUTINFO>()` before calling GetLastInputInfo.
         unsafe {
             let mut lii = LASTINPUTINFO {
                 cbSize: size_of::<LASTINPUTINFO>() as u32,
@@ -480,6 +625,7 @@ mod win_impl {
             let mut active = false;
             for i in 0..4u32 {
                 let mut state = XINPUT_STATE::default();
+                // SAFETY: `state` is a valid zero-initialized XINPUT_STATE out-parameter for user index `i < 4`.
                 let res = unsafe { XInputGetState(i, &mut state) };
                 let idx = i as usize;
                 if res == 0 {
@@ -517,6 +663,7 @@ mod win_impl {
         fn has_direct_input_activity(&mut self) -> bool {
             const AXIS_DELTA: i64 = 2048;
             let mut active = false;
+            // SAFETY: joyGetNumDevs takes no parameters and returns the number of supported joystick slots.
             let max_devs = unsafe { joyGetNumDevs() }.min(16);
             let struct_size = size_of::<JOYINFOEX>() as u32;
             for i in 0..max_devs {
@@ -525,6 +672,7 @@ mod win_impl {
                     dwFlags: JOY_RETURNALL,
                     ..Default::default()
                 };
+                // SAFETY: `cur` has `dwSize = size_of::<JOYINFOEX>()` and is a valid out-parameter.
                 let res = unsafe { joyGetPosEx(i, &mut cur) };
                 let idx = i as usize;
                 if res == 0 {
@@ -555,11 +703,13 @@ mod win_impl {
     }
 
     pub fn get_user_notification_state() -> i32 {
+        // SAFETY: SHQueryUserNotificationState writes into its own return value with no pointer preconditions.
         unsafe { SHQueryUserNotificationState().map(|s| s.0).unwrap_or(0) }
     }
 
     pub fn get_system_execution_state() -> u32 {
         let mut state: u32 = 0;
+        // SAFETY: `state` is a valid 4-byte stack buffer sized by `size_of::<u32>()` for SystemExecutionState.
         let status = unsafe {
             CallNtPowerInformation(
                 SystemExecutionState,
@@ -573,60 +723,95 @@ mod win_impl {
     }
 
     pub fn get_taskbar_auto_hide() -> bool {
-        if let Some(bytes) = read_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings") {
-            if bytes.len() > 8 {
-                return (bytes[8] & 0x01) != 0;
-            }
+        if let Some(bytes) = read_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings")
+            && bytes.len() > 8
+        {
+            return (bytes[8] & 0x01) != 0;
         }
+        // SAFETY: `class` is null-terminated UTF-16 and `abd` is initialized with `cbSize`.
         unsafe {
             let class = to_wide("Shell_TrayWnd");
-            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
-                if !hwnd.0.is_null() {
-                    let mut abd = APPBARDATA {
-                        cbSize: size_of::<APPBARDATA>() as u32,
-                        hWnd: hwnd,
-                        ..Default::default()
-                    };
-                    let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
-                    return (state & (ABS_AUTOHIDE as usize)) != 0;
-                }
+            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null())
+                && !hwnd.0.is_null()
+            {
+                let mut abd = APPBARDATA {
+                    cbSize: size_of::<APPBARDATA>() as u32,
+                    hWnd: hwnd,
+                    ..Default::default()
+                };
+                let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+                return (state & (ABS_AUTOHIDE as usize)) != 0;
             }
         }
         false
     }
 
     pub fn set_taskbar_auto_hide(enable: bool) {
+        // SAFETY: `class` is null-terminated UTF-16 and `abd` is initialized with `cbSize`.
         unsafe {
             let class = to_wide("Shell_TrayWnd");
-            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
-                if !hwnd.0.is_null() {
-                    let mut abd = APPBARDATA {
-                        cbSize: size_of::<APPBARDATA>() as u32,
-                        hWnd: hwnd,
-                        lParam: LPARAM(if enable { ABS_AUTOHIDE as isize } else { 0 }),
-                        ..Default::default()
-                    };
-                    let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                }
+            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null())
+                && !hwnd.0.is_null()
+            {
+                let mut abd = APPBARDATA {
+                    cbSize: size_of::<APPBARDATA>() as u32,
+                    hWnd: hwnd,
+                    lParam: LPARAM(if enable { ABS_AUTOHIDE as isize } else { 0 }),
+                    ..Default::default()
+                };
+                let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
             }
         }
 
-        if let Some(mut data) = read_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings") {
-            if data.len() > 8 {
-                let desired = if enable {
-                    data[8] | 0x01
-                } else {
-                    data[8] & 0xFE
-                };
-                if data[8] != desired {
-                    data[8] = desired;
-                    let _ = write_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings", &data);
-                }
+        if let Some(mut data) = read_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings")
+            && data.len() > 8
+        {
+            let desired = if enable {
+                data[8] | 0x01
+            } else {
+                data[8] & 0xFE
+            };
+            if data[8] != desired {
+                data[8] = desired;
+                let _ = write_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings", &data);
+            }
+        }
+    }
+
+    fn read_reg_u32(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+        let sk = to_wide(subkey);
+        let vn = to_wide(value_name);
+        // SAFETY: `sk` and `vn` are null-terminated UTF-16 strings; `val` is a 4-byte stack buffer
+        // sized by `len`, and `hkey` is always closed before returning.
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(sk.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+                return None;
+            }
+            let mut val: u32 = 0;
+            let mut len = size_of::<u32>() as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let ok = RegQueryValueExW(
+                hkey,
+                PCWSTR(vn.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some((&mut val as *mut u32).cast()),
+                Some(&mut len),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok && len == size_of::<u32>() as u32 {
+                Some(val)
+            } else {
+                None
             }
         }
     }
 
     fn read_reg_binary(root: HKEY, subkey: &str, value_name: &str) -> Option<Vec<u8>> {
+        // SAFETY: `sk` and `vn` are null-terminated UTF-16 strings; `buf` is allocated to the queried
+        // byte length before the second RegQueryValueExW call, and `hkey` is always closed.
         unsafe {
             let sk = to_wide(subkey);
             let vn = to_wide(value_name);
@@ -668,6 +853,8 @@ mod win_impl {
     }
 
     fn write_reg_binary(root: HKEY, subkey: &str, value_name: &str, data: &[u8]) -> bool {
+        // SAFETY: `sk` and `vn` are null-terminated UTF-16 strings; `data` slice is valid for the
+        // duration of RegSetValueExW, and `hkey` is always closed before returning.
         unsafe {
             let sk = to_wide(subkey);
             let vn = to_wide(value_name);
@@ -684,6 +871,7 @@ mod win_impl {
     }
 
     fn read_reg_u64(hkey: HKEY, value_name: &str) -> Option<u64> {
+        // SAFETY: `hkey` is an open registry key borrowed from the caller; `val` is an 8-byte stack buffer.
         unsafe {
             let vn = to_wide(value_name);
             let mut val: u64 = 0;
@@ -704,6 +892,7 @@ mod win_impl {
 
     fn enum_subkeys(hkey: HKEY) -> Vec<String> {
         let mut out = Vec::new();
+        // SAFETY: `hkey` is a valid open registry key; `name_buf` is a 512-u16 stack buffer sized by `name_len`.
         unsafe {
             let mut idx = 0u32;
             loop {
@@ -733,6 +922,8 @@ mod win_impl {
         if pid == 0 {
             return "System".to_string();
         }
+        // SAFETY: Opens process with limited query rights, writes into stack `buf` bounded by `len`,
+        // and closes `handle` unconditionally.
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 let mut buf = [0u16; 1024];
@@ -758,6 +949,8 @@ mod win_impl {
 
     pub fn get_running_process_names() -> HashSet<String> {
         let mut set = HashSet::new();
+        // SAFETY: `PROCESSENTRY32W` is a plain-old-data C struct valid when zeroed with `dwSize` set,
+        // and the ToolHelp snapshot handle is closed before returning.
         unsafe {
             if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
                 let mut entry: PROCESSENTRY32W = zeroed();
@@ -782,53 +975,54 @@ mod win_impl {
 
     pub fn get_active_audio_sessions() -> Vec<ActiveAudioSessionInfo> {
         let mut results = Vec::new();
+        // SAFETY: Initializes COM on the calling thread, balances CoUninitialize when CoInitializeEx
+        // succeeded, and drops all COM interfaces before CoUninitialize runs.
         unsafe {
             let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let should_uninit = com_hr.is_ok();
 
             if let Ok(enumerator) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                && let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             {
-                if let Ok(devices) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
-                    let count = devices.GetCount().unwrap_or(0);
-                    for d in 0..count {
-                        let Ok(device) = devices.Item(d) else {
+                let count = devices.GetCount().unwrap_or(0);
+                for d in 0..count {
+                    let Ok(device) = devices.Item(d) else {
+                        continue;
+                    };
+                    let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+                    else {
+                        continue;
+                    };
+                    let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+                        continue;
+                    };
+                    let scount = session_enum.GetCount().unwrap_or(0);
+                    for s in 0..scount {
+                        let Ok(ctrl) = session_enum.GetSession(s) else {
                             continue;
                         };
-                        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-                        else {
+                        if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
                             continue;
-                        };
-                        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
-                            continue;
-                        };
-                        let scount = session_enum.GetCount().unwrap_or(0);
-                        for s in 0..scount {
-                            let Ok(ctrl) = session_enum.GetSession(s) else {
-                                continue;
-                            };
-                            if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
-                                continue;
-                            }
-                            let mut pid = 0u32;
-                            let mut is_sys = false;
-                            if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
-                                pid = ctrl2.GetProcessId().unwrap_or(0);
-                                is_sys = ctrl2.IsSystemSoundsSession().0 == 0;
-                            }
-                            let peak = ctrl
-                                .cast::<IAudioMeterInformation>()
-                                .ok()
-                                .and_then(|m| m.GetPeakValue().ok())
-                                .unwrap_or(0.0);
-
-                            results.push(ActiveAudioSessionInfo {
-                                process_id: pid,
-                                process_name: get_process_name_safe(pid),
-                                peak_level: peak,
-                                is_system_sounds: is_sys,
-                            });
                         }
+                        let mut pid = 0u32;
+                        let mut is_sys = false;
+                        if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                            pid = ctrl2.GetProcessId().unwrap_or(0);
+                            is_sys = ctrl2.IsSystemSoundsSession().0 == 0;
+                        }
+                        let peak = ctrl
+                            .cast::<IAudioMeterInformation>()
+                            .ok()
+                            .and_then(|m| m.GetPeakValue().ok())
+                            .unwrap_or(0.0);
+
+                        results.push(ActiveAudioSessionInfo {
+                            process_id: pid,
+                            process_name: get_process_name_safe(pid),
+                            peak_level: peak,
+                            is_system_sounds: is_sys,
+                        });
                     }
                 }
             }
@@ -849,6 +1043,8 @@ mod win_impl {
         let subkey_path = format!(
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{capability}"
         );
+        // SAFETY: Opens HKCU ConsentStore keys read-only using null-terminated UTF-16 subkeys and
+        // closes every opened HKEY handle before returning.
         unsafe {
             let sk = to_wide(&subkey_path);
             let mut base_key = HKEY::default();
@@ -896,10 +1092,10 @@ mod win_impl {
                                 if running_cache.is_none() {
                                     *running_cache = Some(get_running_process_names());
                                 }
-                                if let Some(ref set) = *running_cache {
-                                    if set.contains(&exe.to_lowercase()) {
-                                        active.push(exe);
-                                    }
+                                if let Some(ref set) = *running_cache
+                                    && set.contains(&exe.to_lowercase())
+                                {
+                                    active.push(exe);
                                 }
                             }
                         }
@@ -954,6 +1150,7 @@ mod win_impl {
 
     fn is_window_cloaked(hwnd: HWND) -> bool {
         let mut cloaked: i32 = 0;
+        // SAFETY: `cloaked` is a valid 4-byte stack buffer matching `size_of::<i32>()` for DWMWA_CLOAKED.
         unsafe {
             DwmGetWindowAttribute(
                 hwnd,
@@ -968,6 +1165,7 @@ mod win_impl {
 
     fn get_window_class(hwnd: HWND) -> String {
         let mut buf = [0u16; 256];
+        // SAFETY: `buf` is a mutable UTF-16 slice valid for the duration of GetClassNameW.
         let n = unsafe { GetClassNameW(hwnd, &mut buf) };
         if n > 0 {
             String::from_utf16_lossy(&buf[..n as usize])
@@ -978,6 +1176,7 @@ mod win_impl {
 
     fn get_window_title(hwnd: HWND) -> String {
         let mut buf = [0u16; 512];
+        // SAFETY: `buf` is a mutable UTF-16 slice valid for the duration of GetWindowTextW.
         let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
         if n > 0 {
             String::from_utf16_lossy(&buf[..n as usize])
@@ -987,6 +1186,8 @@ mod win_impl {
     }
 
     pub fn get_foreground_window_info() -> Option<ForegroundInfo> {
+        // SAFETY: Standard Win32 window inspection calls; returned HWND and HMONITOR are null-checked
+        // and stack structs (`rect`, `mi`) have valid sizes.
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.0.is_null() {
@@ -1036,7 +1237,10 @@ mod win_impl {
     pub fn get_visible_app_windows() -> Vec<WindowItemInfo> {
         let mut list: Vec<WindowItemInfo> = Vec::new();
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` carries a valid `&mut Vec<WindowItemInfo>` pointer alive for the
+            // synchronous duration of `EnumWindows` on the same thread.
             let list = unsafe { &mut *(lparam.0 as *mut Vec<WindowItemInfo>) };
+            // SAFETY: Standard Win32 window style/visibility/rect inspection on `hwnd`.
             unsafe {
                 if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                     return BOOL(1);
@@ -1085,6 +1289,7 @@ mod win_impl {
             }
             BOOL(1)
         }
+        // SAFETY: `list` outlives the synchronous EnumWindows call and is exclusively accessed by `enum_cb`.
         unsafe {
             let _ = EnumWindows(Some(enum_cb), LPARAM(&mut list as *mut _ as isize));
         }
@@ -1100,7 +1305,9 @@ mod win_impl {
             matched: Option<String>,
         }
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to the caller's stack `SearchState` alive for the synchronous EnumWindows call.
             let state = unsafe { &mut *(lparam.0 as *mut SearchState<'_>) };
+            // SAFETY: Standard Win32 visibility/title queries on `hwnd`.
             unsafe {
                 if !IsWindowVisible(hwnd).as_bool()
                     || IsIconic(hwnd).as_bool()
@@ -1120,6 +1327,7 @@ mod win_impl {
             patterns,
             matched: None,
         };
+        // SAFETY: `state` outlives the synchronous EnumWindows call and is exclusively mutated by `cb`.
         unsafe {
             let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut _ as isize));
         }
@@ -1134,6 +1342,7 @@ mod win_impl {
             uCount: 0,
             dwTimeout: 0,
         };
+        // SAFETY: `fi` is a valid stack FLASHWINFO initialized with `cbSize`.
         unsafe {
             let _ = FlashWindowEx(&fi);
         }
@@ -1142,6 +1351,7 @@ mod win_impl {
     pub fn minimize_window(handle: isize) -> bool {
         let hwnd = HWND(handle as *mut _);
         stop_window_flash(hwnd);
+        // SAFETY: ShowWindowAsync safely ignores invalid/stale HWNDs without blocking the caller.
         unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool() }
     }
 
@@ -1150,6 +1360,7 @@ mod win_impl {
     pub fn force_minimize_window(handle: isize) -> bool {
         let hwnd = HWND(handle as *mut _);
         stop_window_flash(hwnd);
+        // SAFETY: ShowWindowAsync safely posts minimize transitions without blocking on target apps.
         unsafe {
             let a = ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE).as_bool();
             let b = ShowWindowAsync(hwnd, SW_FORCEMINIMIZE).as_bool();
@@ -1163,6 +1374,7 @@ mod win_impl {
     /// cleanly slides the taskbar down (and closes any open Start/notification flyouts).
     pub fn clear_taskbar_flashes_and_dismiss(dismiss_taskbar: bool) {
         unsafe extern "system" fn stop_flash_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+            // SAFETY: Inspects window visibility/class and clears taskbar flash state on `hwnd`.
             unsafe {
                 // Note: Minimized (IsIconic) taskbar windows still report IsWindowVisible == true.
                 if !IsWindowVisible(hwnd).as_bool() {
@@ -1177,47 +1389,50 @@ mod win_impl {
             BOOL(1)
         }
 
+        // SAFETY: Enumerates top-level windows to clear flashes, guards AttachThreadInput with
+        // `!IsHungAppWindow(fg)` to prevent hangs, detaches before returning, and re-asserts auto-hide.
         unsafe {
             let _ = EnumWindows(Some(stop_flash_cb), LPARAM(0));
 
             if dismiss_taskbar {
                 // Move focus cleanly to the desktop (dismisses Start Menu / taskbar focus
                 // without generating any synthetic mouse or keyboard input). Briefly attach
-                // to the current foreground thread so Windows allows SetForegroundWindow
+                // to the current foreground thread (if not hung) so Windows allows SetForegroundWindow
                 // from the background tray process.
                 let progman = to_wide("Progman");
-                if let Ok(desk) = FindWindowW(PCWSTR(progman.as_ptr()), PCWSTR::null()) {
-                    if !desk.0.is_null() {
-                        let fg = GetForegroundWindow();
-                        let cur_tid = GetCurrentThreadId();
-                        let fg_tid = if !fg.0.is_null() {
-                            GetWindowThreadProcessId(fg, None)
-                        } else {
-                            0
-                        };
-                        let attached = fg_tid != 0
-                            && fg_tid != cur_tid
-                            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-                        let _ = SetForegroundWindow(desk);
-                        if attached {
-                            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-                        }
+                if let Ok(desk) = FindWindowW(PCWSTR(progman.as_ptr()), PCWSTR::null())
+                    && !desk.0.is_null()
+                {
+                    let fg = GetForegroundWindow();
+                    let cur_tid = GetCurrentThreadId();
+                    let fg_tid = if !fg.0.is_null() {
+                        GetWindowThreadProcessId(fg, None)
+                    } else {
+                        0
+                    };
+                    let attached = fg_tid != 0
+                        && fg_tid != cur_tid
+                        && !IsHungAppWindow(fg).as_bool()
+                        && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                    let _ = SetForegroundWindow(desk);
+                    if attached {
+                        let _ = AttachThreadInput(cur_tid, fg_tid, false);
                     }
                 }
 
                 // Re-assert ABS_AUTOHIDE on Shell_TrayWnd so Explorer slides the taskbar down
                 // once flashing alerts are cleared.
                 let tray = to_wide("Shell_TrayWnd");
-                if let Ok(tray_hwnd) = FindWindowW(PCWSTR(tray.as_ptr()), PCWSTR::null()) {
-                    if !tray_hwnd.0.is_null() {
-                        let mut abd = APPBARDATA {
-                            cbSize: size_of::<APPBARDATA>() as u32,
-                            hWnd: tray_hwnd,
-                            lParam: LPARAM(ABS_AUTOHIDE as isize),
-                            ..Default::default()
-                        };
-                        let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                    }
+                if let Ok(tray_hwnd) = FindWindowW(PCWSTR(tray.as_ptr()), PCWSTR::null())
+                    && !tray_hwnd.0.is_null()
+                {
+                    let mut abd = APPBARDATA {
+                        cbSize: size_of::<APPBARDATA>() as u32,
+                        hWnd: tray_hwnd,
+                        lParam: LPARAM(ABS_AUTOHIDE as isize),
+                        ..Default::default()
+                    };
+                    let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
                 }
             }
         }
@@ -1225,12 +1440,13 @@ mod win_impl {
 
     pub fn try_shell_minimize_all() -> bool {
         // Explorer Shell_TrayWnd WM_COMMAND 419 = native MinimizeAll (Win+M)
+        // SAFETY: `class` is null-terminated UTF-16 and PostMessageW passes scalar command ID 419 only.
         unsafe {
             let class = to_wide("Shell_TrayWnd");
-            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
-                if !hwnd.0.is_null() {
-                    return PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(419), LPARAM(0)).is_ok();
-                }
+            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null())
+                && !hwnd.0.is_null()
+            {
+                return PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(419), LPARAM(0)).is_ok();
             }
         }
         false
@@ -1245,6 +1461,7 @@ mod win_impl {
     }
 
     pub fn show_message_box(title: &str, message: &str, is_error: bool) {
+        // SAFETY: `t` and `m` are valid null-terminated UTF-16 strings alive for MessageBoxW.
         unsafe {
             let t = to_wide(title);
             let m = to_wide(message);
@@ -1258,6 +1475,8 @@ mod win_impl {
 mod win_impl {
     use super::*;
 
+    pub struct InstanceGuard;
+
     pub struct ControllerTracker;
     impl ControllerTracker {
         pub fn new() -> Self {
@@ -1269,6 +1488,21 @@ mod win_impl {
     }
 
     pub fn attach_parent_console() {}
+    pub fn try_focus_existing_settings_window() -> bool {
+        false
+    }
+    pub fn acquire_settings_instance_guard() -> Option<InstanceGuard> {
+        Some(InstanceGuard)
+    }
+    pub fn is_win11_mica_supported() -> bool {
+        false
+    }
+    pub fn is_transparency_enabled() -> bool {
+        true
+    }
+    pub fn is_reduced_motion_enabled() -> bool {
+        false
+    }
     pub fn start_real_input_tracker() {}
     pub fn is_raw_input_tracker_active() -> bool {
         false

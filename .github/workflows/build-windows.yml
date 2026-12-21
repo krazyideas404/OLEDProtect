@@ -81,6 +81,45 @@ jobs:
           }
           if ($code -ne 0) { exit $code }
 
+      - name: Run Clippy (-D warnings)
+        shell: pwsh
+        run: |
+          $overflow = [System.Collections.Generic.List[string]]::new()
+          $emitted = 0
+          & cargo clippy --all-targets --message-format=json -- -D warnings 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            if ($line.StartsWith("{")) {
+              try {
+                $obj = $line | ConvertFrom-Json -ErrorAction Stop
+                if ($obj.reason -eq "compiler-message" -and $null -ne $obj.message) {
+                  if ($obj.message.rendered) { Write-Host $obj.message.rendered }
+                  if ($obj.message.level -eq "error" -or $obj.message.level -eq "warning") {
+                    $span = $obj.message.spans | Where-Object { $_.is_primary } | Select-Object -First 1
+                    $msg = ($obj.message.message -replace "`r?`n", " ")
+                    $loc = if ($span -and $span.file_name) { "$($span.file_name):$($span.line_start)" } else { "clippy" }
+                    if ($emitted -lt 9) {
+                      if ($span -and $span.file_name) {
+                        Write-Host ("::error file={0},line={1},col={2}::{3}" -f $span.file_name, $span.line_start, $span.column_start, $msg)
+                      } else {
+                        Write-Host ("::error::{0}" -f $msg)
+                      }
+                      $emitted++
+                    } else {
+                      $overflow.Add("$loc => $msg")
+                    }
+                  }
+                  return
+                }
+              } catch { }
+            }
+            Write-Host $line
+          }
+          $code = $LASTEXITCODE
+          if ($overflow.Count -gt 0) {
+            Write-Host ("::error::More clippy diagnostics ({0}): {1}" -f $overflow.Count, (($overflow | Select-Object -First 25) -join " || "))
+          }
+          if ($code -ne 0) { exit $code }
+
       - name: Build StillGuard.exe (release)
         shell: pwsh
         run: |
