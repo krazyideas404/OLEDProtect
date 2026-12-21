@@ -67,12 +67,24 @@ pub fn read_runtime_state(app_dir: &Path) -> Option<RuntimeState> {
     serde_json::from_str(&raw).ok()
 }
 
-/// Returns `true` if the daemon reported state recently (within 15 seconds).
-pub fn is_daemon_state_fresh(state: &RuntimeState) -> bool {
+/// Returns `true` if the daemon reported state recently relative to the configured poll interval
+/// (`max(15s, poll_interval * 2 + 5s)`), preventing false disconnect flickers when polling > 15s.
+pub fn is_daemon_state_fresh_for(state: &RuntimeState, poll_interval_secs: u64) -> bool {
     if state.daemon_pid == 0 || state.updated_unix_ms == 0 {
         return false;
     }
-    now_unix_ms().saturating_sub(state.updated_unix_ms) <= 15_000
+    let window_ms = poll_interval_secs
+        .saturating_mul(2)
+        .saturating_add(5)
+        .max(15)
+        .saturating_mul(1_000);
+    now_unix_ms().saturating_sub(state.updated_unix_ms) <= window_ms
+}
+
+/// Returns `true` if the daemon reported state within the default 15-second window.
+#[allow(dead_code)]
+pub fn is_daemon_state_fresh(state: &RuntimeState) -> bool {
+    is_daemon_state_fresh_for(state, 5)
 }
 
 #[cfg(target_os = "windows")]
@@ -138,8 +150,36 @@ mod tests {
         assert_eq!(st, parsed);
         assert!(is_daemon_state_fresh(&parsed));
 
+        // 45s old is stale for default 5s poll (15s window), but fresh for 30s poll (65s window).
+        let mut mid = parsed.clone();
+        mid.updated_unix_ms = now.saturating_sub(45_000);
+        assert!(!is_daemon_state_fresh(&mid));
+        assert!(is_daemon_state_fresh_for(&mid, 30));
+
         let mut stale = parsed;
-        stale.updated_unix_ms = now.saturating_sub(60_000);
-        assert!(!is_daemon_state_fresh(&stale));
+        stale.updated_unix_ms = now.saturating_sub(90_000);
+        assert!(!is_daemon_state_fresh_for(&stale, 30));
+    }
+
+    #[test]
+    fn write_and_read_runtime_state_on_disk_is_atomic() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "stillguard_ipc_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create test temp dir");
+        let st = RuntimeState {
+            daemon_pid: 777,
+            is_manual_paused: false,
+            status_text: "Protecting".to_string(),
+            updated_unix_ms: now_unix_ms(),
+            ..RuntimeState::default()
+        };
+        write_runtime_state(&tmp_dir, &st);
+        assert!(!tmp_dir.join("runtime_state.json.tmp").exists());
+        let loaded = read_runtime_state(&tmp_dir).expect("read runtime_state.json");
+        assert_eq!(loaded, st);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

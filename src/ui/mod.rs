@@ -22,6 +22,7 @@ pub fn launch_settings_window(app_dir: PathBuf, config_path: PathBuf) {
     let Some(_guard) = platform::acquire_settings_instance_guard() else {
         return;
     };
+    platform::start_real_input_tracker();
 
     let initial_cfg = AppConfig::load_from_file(&config_path).unwrap_or_default();
     let win11_mica = platform::is_win11_mica_supported();

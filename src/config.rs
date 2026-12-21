@@ -456,4 +456,43 @@ mod tests {
         assert!((high.audio_peak_threshold - 0.25).abs() < 1e-9);
         assert_eq!(high.max_log_size_kb, 16_384);
     }
+
+    #[test]
+    fn deserialize_ui_material_lenient_handles_null_case_and_unknown() {
+        let cases = [
+            (r#"{"uiMaterial": null}"#, UiMaterial::Mica),
+            (r#"{"uiMaterial": "GLASS"}"#, UiMaterial::Glass),
+            (r#"{"uiMaterial": "  oled  "}"#, UiMaterial::Oled),
+            (r#"{"uiMaterial": "mica"}"#, UiMaterial::Mica),
+            (r#"{"uiMaterial": "unexpected_value"}"#, UiMaterial::Mica),
+        ];
+        for (raw, expected) in cases {
+            let parsed: AppConfig = serde_json::from_str(raw).expect("lenient deserialize");
+            assert_eq!(parsed.ui_material, expected, "input: {raw}");
+        }
+    }
+
+    #[test]
+    fn save_to_file_atomic_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "stillguard_cfg_test_{}_{}",
+            std::process::id(),
+            crate::ipc::now_unix_ms()
+        ));
+        let path = dir.join("config.json");
+        let cfg = AppConfig {
+            idle_timeout_seconds: 1, // out of bounds -> should normalize to 10 on save
+            ui_material: UiMaterial::Oled,
+            audio_peak_threshold: f64::NAN, // should normalize to 0.001 on save
+            ..AppConfig::default()
+        };
+        cfg.save_to_file(&path).expect("atomic save_to_file");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let loaded = AppConfig::load_from_file(&path).expect("load_from_file");
+        assert_eq!(loaded.idle_timeout_seconds, 10);
+        assert_eq!(loaded.ui_material, UiMaterial::Oled);
+        assert!((loaded.audio_peak_threshold - 0.001).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

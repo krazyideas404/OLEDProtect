@@ -472,16 +472,42 @@ mod win_impl {
     }
 
     pub fn try_focus_existing_settings_window() -> bool {
-        let title = to_wide("StillGuard");
-        // SAFETY: `title` is a valid null-terminated UTF-16 window title; the returned HWND is null-checked.
-        unsafe {
-            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
-                && !hwnd.0.is_null()
-            {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+        let mut found = HWND::default();
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to stack `found: HWND` alive for the synchronous `EnumWindows` call.
+            let found_slot = unsafe { &mut *(lparam.0 as *mut HWND) };
+            // SAFETY: Standard Win32 visibility and PID inspection on `hwnd`.
+            unsafe {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
                 }
-                return SetForegroundWindow(hwnd).as_bool();
+                if get_window_title(hwnd) != "StillGuard" {
+                    return BOOL(1);
+                }
+                let cls = get_window_class(hwnd);
+                if cls.eq_ignore_ascii_case("CabinetWClass")
+                    || cls.eq_ignore_ascii_case("ExploreWClass")
+                {
+                    return BOOL(1);
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let proc_name = get_process_name_safe(pid);
+                if proc_name.eq_ignore_ascii_case("stillguard") {
+                    *found_slot = hwnd;
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+        // SAFETY: `found` lives on the stack for the entire synchronous `EnumWindows` invocation.
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), LPARAM((&mut found as *mut HWND) as isize));
+            if !found.0.is_null() {
+                if IsIconic(found).as_bool() {
+                    let _ = ShowWindow(found, SW_RESTORE);
+                }
+                return SetForegroundWindow(found).as_bool();
             }
         }
         false
@@ -892,7 +918,11 @@ mod win_impl {
                 Some(&mut len),
             )
             .is_ok();
-            if ok { Some(val) } else { None }
+            if ok && len == size_of::<u64>() as u32 {
+                Some(val)
+            } else {
+                None
+            }
         }
     }
 

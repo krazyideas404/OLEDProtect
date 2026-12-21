@@ -60,6 +60,31 @@ pub fn is_installed() -> bool {
     installed_exe_path().exists()
 }
 
+/// Returns `true` if the currently executing binary lives inside `%LOCALAPPDATA%\Programs\StillGuard`
+/// using canonicalized case-insensitive prefix matching for Windows path safety.
+pub fn is_running_from_install_dir() -> bool {
+    let target_dir = install_dir();
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let target_norm = target_dir
+        .canonicalize()
+        .unwrap_or(target_dir)
+        .to_string_lossy()
+        .to_lowercase();
+    let exe_norm = current_exe
+        .canonicalize()
+        .unwrap_or(current_exe)
+        .to_string_lossy()
+        .to_lowercase();
+    let prefix = if target_norm.ends_with('\\') || target_norm.ends_with('/') {
+        target_norm
+    } else {
+        format!("{target_norm}\\")
+    };
+    exe_norm.starts_with(&prefix)
+}
+
 #[cfg(target_os = "windows")]
 mod win_installer {
     use super::*;
@@ -290,26 +315,28 @@ mod win_installer {
         }
     }
 
-    fn schedule_deferred_dir_cleanup(target_dir: &Path) {
+    fn schedule_deferred_dir_cleanup(target_dir: &Path, parent_pid: u32) {
         let script_path =
-            std::env::temp_dir().join(format!("stillguard_cleanup_{}.ps1", std::process::id()));
+            std::env::temp_dir().join(format!("stillguard_cleanup_{parent_pid}.ps1"));
         let target_escaped = ps_escape(&target_dir.to_string_lossy());
         let script_escaped = ps_escape(&script_path.to_string_lossy());
         let script_body = format!(
             concat!(
+                "$parentPid = {}\r\n",
                 "$target = '{}'\r\n",
                 "$self = '{}'\r\n",
-                "for ($i = 0; $i -lt 15; $i++) {{\r\n",
-                "    Start-Sleep -Milliseconds 300\r\n",
+                "try {{ Wait-Process -Id $parentPid -Timeout 30 -ErrorAction SilentlyContinue }} catch {{}}\r\n",
+                "for ($i = 0; $i -lt 20; $i++) {{\r\n",
                 "    if (-not (Test-Path -LiteralPath $target)) {{ break }}\r\n",
                 "    try {{\r\n",
                 "        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop\r\n",
                 "        if (-not (Test-Path -LiteralPath $target)) {{ break }}\r\n",
                 "    }} catch {{}}\r\n",
+                "    Start-Sleep -Milliseconds 300\r\n",
                 "}}\r\n",
                 "Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n",
             ),
-            target_escaped, script_escaped
+            parent_pid, target_escaped, script_escaped
         );
         if fs::write(&script_path, script_body).is_ok() {
             let _ = Command::new("powershell.exe")
@@ -473,17 +500,12 @@ mod win_installer {
         // 5. Remove ONLY our isolated per-user Uninstall registry key
         remove_windows_installed_app_entry();
 
-        // 6. Clean up %LOCALAPPDATA%\Programs\StillGuard (detached PowerShell retry script if running from inside it)
-        if target_dir.exists() {
-            let running_inside = current_exe
-                .as_ref()
-                .map(|e| e.starts_with(&target_dir))
-                .unwrap_or(false);
-            if running_inside {
-                schedule_deferred_dir_cleanup(&target_dir);
-            } else {
-                let _ = fs::remove_dir_all(&target_dir);
-            }
+        // 6. Clean up %LOCALAPPDATA%\Programs\StillGuard immediately if running externally;
+        //    if running from inside the install dir, defer until AFTER any modal dialog so
+        //    Wait-Process cleanly deletes the folder once this process exits.
+        let running_inside = is_running_from_install_dir();
+        if target_dir.exists() && !running_inside {
+            let _ = fs::remove_dir_all(&target_dir);
         }
 
         let summary = format!(
@@ -496,6 +518,9 @@ mod win_installer {
         if !quiet {
             println!("{summary}");
             platform::show_message_box("StillGuard Uninstalled", &summary, false);
+        }
+        if running_inside && target_dir.exists() {
+            schedule_deferred_dir_cleanup(&target_dir, std::process::id());
         }
         Ok(summary)
     }

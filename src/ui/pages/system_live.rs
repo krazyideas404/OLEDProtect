@@ -479,7 +479,7 @@ pub fn render_system_live_page(
                     p.border_hairline
                 })
                 .shadow(if is_active {
-                    p.accent_glow_shadow()
+                    p.active_card_shadows()
                 } else {
                     p.card_shadows()
                 })

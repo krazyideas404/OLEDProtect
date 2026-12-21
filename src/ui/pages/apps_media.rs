@@ -348,6 +348,7 @@ pub fn render_apps_media_page(
                 }))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.active_input = ActiveInput::RuleFilter;
+                    this.input_cursor = this.rule_filter.len();
                     this.input_selected_all = false;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
@@ -373,12 +374,20 @@ pub fn render_apps_media_page(
                             "Filter keywords..."
                         })
                 } else {
+                    let selected =
+                        filter_focused && shell.input_selected_all && !shell.rule_filter.is_empty();
                     div()
                         .text_xs()
                         .text_color(p.text_primary)
+                        .when(selected, |d| {
+                            d.px(px(4.0)).rounded(px(4.0)).bg(p.accent_soft)
+                        })
                         .truncate()
                         .child(if filter_focused {
-                            format!("{}|", shell.rule_filter)
+                            crate::ui::shell::format_with_caret(
+                                &shell.rule_filter,
+                                shell.input_cursor,
+                            )
                         } else {
                             shell.rule_filter.clone()
                         })
@@ -541,6 +550,7 @@ pub fn render_apps_media_page(
                 }))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.active_input = ActiveInput::RuleAdd;
+                    this.input_cursor = this.rule_add_input.len();
                     this.input_selected_all = false;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
@@ -552,12 +562,20 @@ pub fn render_apps_media_page(
                         .truncate()
                         .child(add_placeholder_for(active_cat))
                 } else {
+                    let selected =
+                        add_focused && shell.input_selected_all && !shell.rule_add_input.is_empty();
                     div()
                         .text_xs()
                         .text_color(p.text_primary)
+                        .when(selected, |d| {
+                            d.px(px(4.0)).rounded(px(4.0)).bg(p.accent_soft)
+                        })
                         .truncate()
                         .child(if add_focused {
-                            format!("{}|", shell.rule_add_input)
+                            crate::ui::shell::format_with_caret(
+                                &shell.rule_add_input,
+                                shell.input_cursor,
+                            )
                         } else {
                             shell.rule_add_input.clone()
                         })

@@ -10,7 +10,9 @@ use crate::ipc::{
 };
 use crate::platform;
 use crate::ui::components::modal::render_confirm_modal;
-use crate::ui::components::slider::{SliderTrackBounds, render_glass_slider};
+use crate::ui::components::slider::{
+    SliderTrackBounds, new_slider_track_bounds, render_glass_slider,
+};
 use crate::ui::components::titlebar::render_titlebar;
 use crate::ui::components::toggle::render_toggle_switch;
 use crate::ui::components::tooltip::{build_tooltip, build_tooltip_owned, info_badge};
@@ -23,14 +25,12 @@ use crate::ui::state::{
 use crate::ui::theme::ThemePalette;
 use crate::ui::tokens;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, Global, Hsla,
-    KeyDownEvent, Pixels, SharedString, WeakEntity, Window, div, linear_color_stop,
-    linear_gradient, prelude::*, px, relative,
+    AnyElement, App, ClipboardItem, Context, FocusHandle, FontWeight, Global, Hsla, KeyDownEvent,
+    SharedString, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*, px,
+    relative,
 };
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Duration;
 
 const MAX_UNDO_STEPS: usize = 20;
@@ -59,6 +59,7 @@ pub struct StillGuardShell {
     pub active_rule_cat: RuleCategory,
 
     pub active_input: ActiveInput,
+    pub input_cursor: usize,
     pub input_selected_all: bool,
     pub global_search: String,
     pub rule_filter: String,
@@ -191,6 +192,7 @@ impl StillGuardShell {
             rail_expanded: false,
             active_rule_cat: RuleCategory::NeverBlock,
             active_input: ActiveInput::None,
+            input_cursor: 0,
             input_selected_all: false,
             global_search: String::new(),
             rule_filter: String::new(),
@@ -200,9 +202,9 @@ impl StillGuardShell {
             expand_timing: false,
             expand_adv_signals: false,
             expand_logging: false,
-            idle_slider_bounds: Rc::new(Cell::new(Bounds::<Pixels>::default())),
-            poll_slider_bounds: Rc::new(Cell::new(Bounds::<Pixels>::default())),
-            cooldown_slider_bounds: Rc::new(Cell::new(Bounds::<Pixels>::default())),
+            idle_slider_bounds: new_slider_track_bounds(),
+            poll_slider_bounds: new_slider_track_bounds(),
+            cooldown_slider_bounds: new_slider_track_bounds(),
             slider_drag_snapshot: None,
             telemetry: initial_telemetry,
             local_paused: false,
@@ -614,24 +616,33 @@ impl StillGuardShell {
             let res = cx
                 .background_executor()
                 .spawn(async {
+                    let running_inside = installer::is_running_from_install_dir();
                     let out = installer::uninstall(false, false, true);
                     let tb = platform::get_taskbar_auto_hide();
-                    (out, tb)
+                    (out, tb, running_inside)
                 })
                 .await;
+            let (out, tb, running_inside) = res;
+            let should_quit = out.is_ok() && running_inside;
             let _ = this.update(cx, |view, cx| {
                 view.install_busy = false;
-                let (out, tb) = res;
                 match out {
                     Ok(_) => {
                         view.telemetry.is_installed = false;
                         view.startup_enabled = false;
                         view.taskbar_auto_hide = tb;
                         view.telemetry.taskbar_auto_hide = tb;
-                        view.show_status_toast(
-                            "StillGuard uninstalled cleanly and taskbar auto-hide restored.",
-                            cx,
-                        );
+                        if running_inside {
+                            view.show_status_toast(
+                                "StillGuard uninstalled. Closing Settings to complete cleanup...",
+                                cx,
+                            );
+                        } else {
+                            view.show_status_toast(
+                                "StillGuard uninstalled cleanly and taskbar auto-hide restored.",
+                                cx,
+                            );
+                        }
                     }
                     Err(err) => {
                         view.show_status_toast(format!("Uninstall failed: {err}"), cx);
@@ -639,6 +650,14 @@ impl StillGuardShell {
                 }
                 cx.notify();
             });
+            if should_quit {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1_200))
+                    .await;
+                let _ = this.update(cx, |_view, cx| {
+                    cx.quit();
+                });
+            }
         })
         .detach();
     }
@@ -810,6 +829,7 @@ impl StillGuardShell {
             return;
         }
         self.rule_add_input.clear();
+        self.input_cursor = 0;
         self.input_selected_all = false;
 
         let already = cat
@@ -867,6 +887,7 @@ impl StillGuardShell {
         if ctrl && (ks.key.eq_ignore_ascii_case("k") || ks.key.eq_ignore_ascii_case("f")) {
             self.active_modal = None;
             self.active_input = ActiveInput::GlobalSearch;
+            self.input_cursor = self.global_search.len();
             self.input_selected_all = !self.global_search.is_empty();
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -886,6 +907,7 @@ impl StillGuardShell {
                 self.active_tab = tab;
                 self.global_search.clear();
                 self.active_input = ActiveInput::None;
+                self.input_cursor = 0;
                 self.input_selected_all = false;
                 cx.notify();
                 return;
@@ -911,12 +933,14 @@ impl StillGuardShell {
             if !self.global_search.is_empty() {
                 self.global_search.clear();
                 self.active_input = ActiveInput::None;
+                self.input_cursor = 0;
                 self.input_selected_all = false;
                 cx.notify();
                 return;
             }
             if self.active_input != ActiveInput::None {
                 self.active_input = ActiveInput::None;
+                self.input_cursor = 0;
                 self.input_selected_all = false;
                 cx.notify();
                 return;
@@ -934,11 +958,17 @@ impl StillGuardShell {
             if ks.key.eq_ignore_ascii_case("v") {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                    if self.input_selected_all {
-                        self.active_input_buf_mut().clear();
-                        self.input_selected_all = false;
+                    let clear_all = std::mem::take(&mut self.input_selected_all);
+                    let mut cursor = self.input_cursor;
+                    let buf = self.active_input_buf_mut();
+                    if clear_all {
+                        buf.clear();
+                        cursor = 0;
                     }
-                    self.active_input_buf_mut().push_str(&clean);
+                    cursor = clamp_char_boundary(buf, cursor);
+                    buf.insert_str(cursor, &clean);
+                    cursor += clean.len();
+                    self.input_cursor = cursor;
                     cx.notify();
                 }
                 return;
@@ -952,6 +982,7 @@ impl StillGuardShell {
             }
             if ks.key.eq_ignore_ascii_case("x") {
                 let text = std::mem::take(self.active_input_buf_mut());
+                self.input_cursor = 0;
                 self.input_selected_all = false;
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -960,21 +991,64 @@ impl StillGuardShell {
                 return;
             }
             if ks.key.eq_ignore_ascii_case("a") {
-                self.input_selected_all = !self.active_input_buf().is_empty();
+                let len = self.active_input_buf().len();
+                self.input_selected_all = len > 0;
+                self.input_cursor = len;
                 cx.notify();
                 return;
             }
             if ks.key.eq_ignore_ascii_case("backspace") {
                 let clear_all = std::mem::take(&mut self.input_selected_all);
+                let mut cursor = self.input_cursor;
                 let buf = self.active_input_buf_mut();
                 if clear_all {
                     buf.clear();
+                    cursor = 0;
                 } else {
-                    delete_last_word(buf);
+                    delete_word_before_cursor(buf, &mut cursor);
                 }
+                self.input_cursor = cursor;
                 cx.notify();
                 return;
             }
+            return;
+        }
+
+        // Cursor navigation keys: Left, Right, Home, End
+        if ks.key.eq_ignore_ascii_case("left") {
+            let was_all = std::mem::take(&mut self.input_selected_all);
+            let cur = self.input_cursor;
+            let next_pos = if was_all {
+                0
+            } else {
+                prev_char_boundary(self.active_input_buf(), cur)
+            };
+            self.input_cursor = next_pos;
+            cx.notify();
+            return;
+        }
+        if ks.key.eq_ignore_ascii_case("right") {
+            let was_all = std::mem::take(&mut self.input_selected_all);
+            let cur = self.input_cursor;
+            let next_pos = if was_all {
+                self.active_input_buf().len()
+            } else {
+                next_char_boundary(self.active_input_buf(), cur)
+            };
+            self.input_cursor = next_pos;
+            cx.notify();
+            return;
+        }
+        if ks.key.eq_ignore_ascii_case("home") {
+            self.input_selected_all = false;
+            self.input_cursor = 0;
+            cx.notify();
+            return;
+        }
+        if ks.key.eq_ignore_ascii_case("end") {
+            self.input_selected_all = false;
+            self.input_cursor = self.active_input_buf().len();
+            cx.notify();
             return;
         }
 
@@ -985,14 +1059,41 @@ impl StillGuardShell {
             return;
         }
 
-        if ks.key.eq_ignore_ascii_case("backspace") || ks.key.eq_ignore_ascii_case("delete") {
+        if ks.key.eq_ignore_ascii_case("backspace") {
             let clear_all = std::mem::take(&mut self.input_selected_all);
+            let mut cursor = self.input_cursor;
             let buf = self.active_input_buf_mut();
             if clear_all {
                 buf.clear();
+                cursor = 0;
             } else {
-                buf.pop();
+                cursor = clamp_char_boundary(buf, cursor);
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.drain(prev..cursor);
+                    cursor = prev;
+                }
             }
+            self.input_cursor = cursor;
+            cx.notify();
+            return;
+        }
+
+        if ks.key.eq_ignore_ascii_case("delete") {
+            let clear_all = std::mem::take(&mut self.input_selected_all);
+            let mut cursor = self.input_cursor;
+            let buf = self.active_input_buf_mut();
+            if clear_all {
+                buf.clear();
+                cursor = 0;
+            } else {
+                cursor = clamp_char_boundary(buf, cursor);
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.drain(cursor..next);
+                }
+            }
+            self.input_cursor = cursor;
             cx.notify();
             return;
         }
@@ -1000,19 +1101,31 @@ impl StillGuardShell {
         if !alt && !ks.modifiers.platform {
             if let Some(ref ch) = ks.key_char {
                 if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                    if self.input_selected_all {
-                        self.active_input_buf_mut().clear();
-                        self.input_selected_all = false;
+                    let clear_all = std::mem::take(&mut self.input_selected_all);
+                    let mut cursor = self.input_cursor;
+                    let buf = self.active_input_buf_mut();
+                    if clear_all {
+                        buf.clear();
+                        cursor = 0;
                     }
-                    self.active_input_buf_mut().push_str(ch);
+                    cursor = clamp_char_boundary(buf, cursor);
+                    buf.insert_str(cursor, ch);
+                    cursor += ch.len();
+                    self.input_cursor = cursor;
                     cx.notify();
                 }
             } else if ks.key.eq_ignore_ascii_case("space") {
-                if self.input_selected_all {
-                    self.active_input_buf_mut().clear();
-                    self.input_selected_all = false;
+                let clear_all = std::mem::take(&mut self.input_selected_all);
+                let mut cursor = self.input_cursor;
+                let buf = self.active_input_buf_mut();
+                if clear_all {
+                    buf.clear();
+                    cursor = 0;
                 }
-                self.active_input_buf_mut().push(' ');
+                cursor = clamp_char_boundary(buf, cursor);
+                buf.insert(cursor, ' ');
+                cursor += 1;
+                self.input_cursor = cursor;
                 cx.notify();
             }
         }
@@ -2234,6 +2347,8 @@ impl Render for StillGuardShell {
             self.rail_expanded,
             &self.global_search,
             self.active_input == ActiveInput::GlobalSearch,
+            self.input_cursor,
+            self.input_selected_all,
             |_win, cx| {
                 Self::with_shell(cx, |this, cx| {
                     this.rail_expanded = !this.rail_expanded;
@@ -2243,6 +2358,7 @@ impl Render for StillGuardShell {
             |win, cx| {
                 Self::with_shell(cx, |this, cx| {
                     this.active_input = ActiveInput::GlobalSearch;
+                    this.input_cursor = this.global_search.len();
                     this.input_selected_all = false;
                     this.focus_handle.focus(win, cx);
                     cx.notify();
@@ -2252,6 +2368,7 @@ impl Render for StillGuardShell {
                 Self::with_shell(cx, |this, cx| {
                     this.global_search.clear();
                     this.active_input = ActiveInput::None;
+                    this.input_cursor = 0;
                     this.input_selected_all = false;
                     cx.notify();
                 });
@@ -2277,6 +2394,7 @@ impl Render for StillGuardShell {
                         this.perform_reset_defaults(win, cx);
                     });
                 },
+                Self::on_component_hover,
             ),
             ModalKind::Uninstall => render_confirm_modal(
                 "Cleanly Uninstall StillGuard?",
@@ -2295,6 +2413,7 @@ impl Render for StillGuardShell {
                         this.run_uninstall_off_thread(cx);
                     });
                 },
+                Self::on_component_hover,
             ),
         });
 
@@ -2365,7 +2484,7 @@ fn collect_telemetry_snapshot(app_dir: PathBuf, cfg: AppConfig) -> TelemetrySnap
     let daemon_state = ipc::read_runtime_state(&app_dir);
     let daemon_connected = daemon_state
         .as_ref()
-        .map(ipc::is_daemon_state_fresh)
+        .map(|s| ipc::is_daemon_state_fresh_for(s, cfg.poll_interval_seconds as u64))
         .unwrap_or(false);
     let running_apps = scan_running_apps_from_report(&report);
 
@@ -2418,11 +2537,85 @@ pub fn format_mm_ss(total_secs: u32) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
-fn delete_last_word(buf: &mut String) {
-    while buf.ends_with(|c: char| c.is_whitespace()) {
-        buf.pop();
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
     }
-    while buf.ends_with(|c: char| !c.is_whitespace()) {
-        buf.pop();
+    pos
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let pos = clamp_char_boundary(s, idx);
+    s[..pos].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let pos = clamp_char_boundary(s, idx);
+    if pos >= s.len() {
+        return s.len();
+    }
+    s[pos..]
+        .chars()
+        .next()
+        .map(|c| pos + c.len_utf8())
+        .unwrap_or(s.len())
+}
+
+fn delete_word_before_cursor(buf: &mut String, cursor: &mut usize) {
+    let end = clamp_char_boundary(buf, *cursor);
+    if end == 0 {
+        *cursor = 0;
+        return;
+    }
+    let mut start = end;
+    while start > 0 {
+        let prev = prev_char_boundary(buf, start);
+        if buf[prev..start].chars().all(|c| c.is_whitespace()) {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    while start > 0 {
+        let prev = prev_char_boundary(buf, start);
+        if buf[prev..start].chars().all(|c| !c.is_whitespace()) {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    buf.drain(start..end);
+    *cursor = start;
+}
+
+pub fn format_with_caret(text: &str, cursor: usize) -> String {
+    let pos = clamp_char_boundary(text, cursor);
+    let mut out = String::with_capacity(text.len() + 1);
+    out.push_str(&text[..pos]);
+    out.push('|');
+    out.push_str(&text[pos..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_helpers_handle_ascii_and_utf8() {
+        let s = "ab⚡cd";
+        assert_eq!(format_with_caret(s, 0), "|ab⚡cd");
+        assert_eq!(format_with_caret(s, 2), "ab|⚡cd");
+        let after_bolt = next_char_boundary(s, 2);
+        assert_eq!(format_with_caret(s, after_bolt), "ab⚡|cd");
+        assert_eq!(prev_char_boundary(s, after_bolt), 2);
+        assert_eq!(format_with_caret(s, 999), "ab⚡cd|");
+
+        let mut buf = "hello world test".to_string();
+        let mut cursor = 11; // right after "world"
+        delete_word_before_cursor(&mut buf, &mut cursor);
+        assert_eq!(buf, "hello  test");
+        assert_eq!(cursor, 6);
     }
 }

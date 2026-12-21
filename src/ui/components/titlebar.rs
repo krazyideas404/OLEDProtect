@@ -16,6 +16,8 @@ pub fn render_titlebar(
     rail_expanded: bool,
     search_value: &str,
     search_active: bool,
+    search_cursor: usize,
+    search_selected_all: bool,
     on_toggle_rail: impl Fn(&mut Window, &mut App) + 'static,
     on_focus_search: impl Fn(&mut Window, &mut App) + 'static,
     on_clear_search: impl Fn(&mut Window, &mut App) + 'static,
@@ -24,6 +26,7 @@ pub fn render_titlebar(
     let p = *palette;
     let is_max = window.is_maximized();
     let has_query = !search_value.is_empty();
+    let show_selection = search_active && search_selected_all && has_query;
 
     let rail_title = if rail_expanded {
         "Collapse Navigation Rail"
@@ -54,7 +57,7 @@ pub fn render_titlebar(
     let display_query = if search_value.is_empty() && !search_active {
         "Search settings... (Ctrl+K)".to_string()
     } else if search_active {
-        format!("{search_value}|")
+        crate::ui::shell::format_with_caret(search_value, search_cursor)
     } else {
         search_value.to_string()
     };
@@ -231,6 +234,9 @@ pub fn render_titlebar(
                                     p.text_tertiary
                                 } else {
                                     p.text_primary
+                                })
+                                .when(show_selection, |d| {
+                                    d.px(px(4.0)).rounded(px(4.0)).bg(p.accent_soft)
                                 })
                                 .truncate()
                                 .child(display_query),

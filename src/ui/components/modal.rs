@@ -10,6 +10,7 @@ use gpui::{
 };
 
 /// Renders a centered smoked-obsidian glass confirmation modal over an occluding scrim.
+#[allow(clippy::too_many_arguments)]
 pub fn render_confirm_modal(
     title: &'static str,
     body: &'static str,
@@ -17,8 +18,11 @@ pub fn render_confirm_modal(
     palette: &ThemePalette,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    on_hover: impl Fn(&'static str, &'static str, &mut Window, &mut App) + Copy + 'static,
 ) -> AnyElement {
     let p = *palette;
+    let cancel_title = "Cancel";
+    let cancel_body = "Dismiss this confirmation dialog without making any changes.";
 
     div()
         .id("confirm-modal-scrim")
@@ -114,11 +118,12 @@ pub fn render_confirm_modal(
                                         .text_color(p.text_primary)
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(p.bg_control_hover))
-                                        .tooltip(build_tooltip(
-                                            "Cancel",
-                                            "Dismiss this confirmation dialog without making any changes.",
-                                            p,
-                                        ))
+                                        .tooltip(build_tooltip(cancel_title, cancel_body, p))
+                                        .on_hover(move |hovered, window, cx| {
+                                            if *hovered {
+                                                on_hover(cancel_title, cancel_body, window, cx);
+                                            }
+                                        })
                                         .on_click(move |_, window, cx| on_cancel(window, cx))
                                         .child("Cancel"),
                                 )
@@ -140,6 +145,11 @@ pub fn render_confirm_modal(
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(p.danger_hover))
                                         .tooltip(build_tooltip(confirm_label, body, p))
+                                        .on_hover(move |hovered, window, cx| {
+                                            if *hovered {
+                                                on_hover(confirm_label, body, window, cx);
+                                            }
+                                        })
                                         .on_click(move |_, window, cx| on_confirm(window, cx))
                                         .child(confirm_label),
                                 ),

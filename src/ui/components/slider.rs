@@ -9,8 +9,19 @@ use gpui::{
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// Shared layout bounds captured during prepaint so mouse positions map cleanly to `[0.0, 1.0]`.
-pub type SliderTrackBounds = Rc<Cell<Bounds<Pixels>>>;
+/// Shared layout bounds & active drag flag persisted on the shell across re-renders so
+/// pointer scrubbing stays accurate and commits cleanly once on release (inside or outside track).
+#[derive(Default)]
+pub struct SliderTrackState {
+    pub bounds: Cell<Bounds<Pixels>>,
+    pub dragging: Cell<bool>,
+}
+
+pub type SliderTrackBounds = Rc<SliderTrackState>;
+
+pub fn new_slider_track_bounds() -> SliderTrackBounds {
+    Rc::new(SliderTrackState::default())
+}
 
 fn compute_ratio(x: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
     if bounds.size.width > px(1.0) {
@@ -23,26 +34,29 @@ fn compute_ratio(x: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
 
 /// Renders an interactive WinUI 3 / Liquid-Glass slider supporting click-to-seek and drag scrubbing.
 ///
-/// The `on_ratio` callback receives `(ratio, commit, window, cx)` where `commit` is `true` on
-/// mouse-down and mouse-up, and `false` during live pointer drag scrubbing.
+/// The `on_ratio` callback receives `(ratio, commit, window, cx)` where `commit` is `false` on
+/// mouse-down / live pointer scrubbing (preview only) and `true` exactly once on release
+/// (`on_mouse_up` or `on_mouse_up_out`), ensuring a single disk write and clean single-step Undo.
 pub fn render_glass_slider(
     id: &'static str,
     ratio: f32,
-    bounds_cell: SliderTrackBounds,
+    track_state: SliderTrackBounds,
     palette: &ThemePalette,
     on_ratio: impl Fn(f32, bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let clamped = ratio.clamp(0.0, 1.0);
     let on_ratio = Rc::new(on_ratio);
 
-    let bounds_prepaint = bounds_cell.clone();
-    let bounds_down = bounds_cell.clone();
-    let bounds_move = bounds_cell.clone();
-    let bounds_up = bounds_cell;
+    let state_prepaint = track_state.clone();
+    let state_down = track_state.clone();
+    let state_move = track_state.clone();
+    let state_up = track_state.clone();
+    let state_up_out = track_state;
 
     let cb_down = on_ratio.clone();
     let cb_move = on_ratio.clone();
-    let cb_up = on_ratio;
+    let cb_up = on_ratio.clone();
+    let cb_up_out = on_ratio;
 
     div()
         .id(id)
@@ -54,17 +68,18 @@ pub fn render_glass_slider(
         .on_mouse_down(
             MouseButton::Left,
             move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-                if let Some(t) = compute_ratio(ev.position.x, bounds_down.get()) {
-                    cb_down(t, true, window, cx);
+                state_down.dragging.set(true);
+                if let Some(t) = compute_ratio(ev.position.x, state_down.bounds.get()) {
+                    cb_down(t, false, window, cx);
                 }
             },
         )
         .on_mouse_move(
             move |ev: &MouseMoveEvent, window: &mut Window, cx: &mut App| {
-                if ev.pressed_button != Some(MouseButton::Left) {
+                if !state_move.dragging.get() || ev.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                if let Some(t) = compute_ratio(ev.position.x, bounds_move.get()) {
+                if let Some(t) = compute_ratio(ev.position.x, state_move.bounds.get()) {
                     cb_move(t, false, window, cx);
                 }
             },
@@ -72,8 +87,20 @@ pub fn render_glass_slider(
         .on_mouse_up(
             MouseButton::Left,
             move |ev: &MouseUpEvent, window: &mut Window, cx: &mut App| {
-                if let Some(t) = compute_ratio(ev.position.x, bounds_up.get()) {
+                if state_up.dragging.replace(false)
+                    && let Some(t) = compute_ratio(ev.position.x, state_up.bounds.get())
+                {
                     cb_up(t, true, window, cx);
+                }
+            },
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            move |ev: &MouseUpEvent, window: &mut Window, cx: &mut App| {
+                if state_up_out.dragging.replace(false)
+                    && let Some(t) = compute_ratio(ev.position.x, state_up_out.bounds.get())
+                {
+                    cb_up_out(t, true, window, cx);
                 }
             },
         )
@@ -81,7 +108,7 @@ pub fn render_glass_slider(
         .child(
             canvas(
                 move |bounds, _window, _cx| {
-                    bounds_prepaint.set(bounds);
+                    state_prepaint.bounds.set(bounds);
                 },
                 |_bounds, _state, _window, _cx| {},
             )

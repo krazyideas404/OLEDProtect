@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Exhaustive global search catalog and results renderer covering all 4 StillGuard v3.0 tabs,
-// all 28 config.json settings, and system/OLED controls.
+// all 29 config.json settings, and system/OLED controls.
 
 use crate::ui::components::glass_card::glass_section;
 use crate::ui::components::tooltip::{build_tooltip, info_badge};

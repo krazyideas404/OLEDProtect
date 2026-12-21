@@ -323,4 +323,23 @@ impl ThemePalette {
             inset: false,
         }]
     }
+
+    pub fn active_card_shadows(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: Hsla::from(self.accent_glow),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(14.0),
+                spread_radius: px(-1.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: Hsla::from(self.border_specular_top),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ]
+    }
 }
