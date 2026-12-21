@@ -923,40 +923,44 @@ namespace OledProtect
         public static List<WindowItemInfo> GetVisibleAppWindows()
         {
             var list = new List<WindowItemInfo>();
-            EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+            try
             {
-                if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
-                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
-
-                int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
-                if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (exStyle & WS_EX_NOACTIVATE) != 0) return true;
-                if (IsWindowCloaked(hWnd)) return true;
-
-                string cls = GetWindowClassSafe(hWnd);
-                if (ShellClasses.Contains(cls)) return true;
-
-                string title = GetWindowTitleSafe(hWnd);
-                if (string.IsNullOrWhiteSpace(title)) return true;
-
-                RECT rect;
-                if (!GetWindowRect(hWnd, out rect) || (rect.Right - rect.Left) <= 1 || (rect.Bottom - rect.Top) <= 1)
-                    return true;
-
-                uint pid;
-                GetWindowThreadProcessId(hWnd, out pid);
-                int style = GetWindowLong(hWnd, GWL_STYLE);
-
-                list.Add(new WindowItemInfo
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
                 {
-                    Handle = hWnd,
-                    ProcessId = pid,
-                    ProcessName = GetProcessNameSafe(pid),
-                    ClassName = cls,
-                    Title = title,
-                    HasMinimizeBox = (style & WS_MINIMIZEBOX) != 0
-                });
-                return true;
-            }, IntPtr.Zero);
+                    if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+                    if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+
+                    int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                    if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (exStyle & WS_EX_NOACTIVATE) != 0) return true;
+                    if (IsWindowCloaked(hWnd)) return true;
+
+                    string cls = GetWindowClassSafe(hWnd);
+                    if (ShellClasses.Contains(cls)) return true;
+
+                    string title = GetWindowTitleSafe(hWnd);
+                    if (string.IsNullOrWhiteSpace(title)) return true;
+
+                    RECT rect;
+                    if (!GetWindowRect(hWnd, out rect) || (rect.Right - rect.Left) <= 1 || (rect.Bottom - rect.Top) <= 1)
+                        return true;
+
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    int style = GetWindowLong(hWnd, GWL_STYLE);
+
+                    list.Add(new WindowItemInfo
+                    {
+                        Handle = hWnd,
+                        ProcessId = pid,
+                        ProcessName = GetProcessNameSafe(pid),
+                        ClassName = cls,
+                        Title = title,
+                        HasMinimizeBox = (style & WS_MINIMIZEBOX) != 0
+                    });
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
             return list;
         }
 
@@ -1724,10 +1728,10 @@ namespace OledProtect
 
             int maxTextW = _scale(320);
             Size titleSz = TextRenderer.MeasureText(
-                entry.Title, _tipTitleFont, new Size(maxTextW, 0),
+                entry.Title, _tipTitleFont, new Size(maxTextW, 4000),
                 TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
             Size bodySz = TextRenderer.MeasureText(
-                entry.Body, _tipBodyFont, new Size(maxTextW, 0),
+                entry.Body, _tipBodyFont, new Size(maxTextW, 4000),
                 TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
 
             int contentW = Math.Max(titleSz.Width, bodySz.Width);
@@ -1760,7 +1764,7 @@ namespace OledProtect
             int textW = Math.Max(40, b.Width - padX - _scale(10));
 
             Size titleSz = TextRenderer.MeasureText(
-                title, _tipTitleFont, new Size(textW, 0),
+                title, _tipTitleFont, new Size(textW, 4000),
                 TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
 
             var titleRect = new Rectangle(b.X + padX, b.Y + padY, textW, titleSz.Height + _scale(2));
@@ -1817,10 +1821,11 @@ namespace OledProtect
                 ControlStyles.UserPaint |
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw |
-                ControlStyles.Selectable, true);
+                ControlStyles.Selectable |
+                ControlStyles.SupportsTransparentBackColor, true);
             Size = new Size(width, height);
             Cursor = Cursors.Hand;
-            BackColor = Color.Transparent;
+            BackColor = OledTheme.Surface;
         }
 
         protected override void OnClick(EventArgs e)
@@ -1939,8 +1944,10 @@ namespace OledProtect
                 ControlStyles.UserPaint |
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw |
-                ControlStyles.Selectable, true);
+                ControlStyles.Selectable |
+                ControlStyles.SupportsTransparentBackColor, true);
             Cursor = Cursors.Hand;
+            BackColor = OledTheme.Surface;
         }
 
         private void UpdateValueFromX(int mouseX)
@@ -2263,6 +2270,7 @@ namespace OledProtect
             {
                 Dock = DockStyle.Right,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 WrapContents = false,
                 BackColor = OledTheme.PureBlack,
                 Padding = new Padding(S(8), 0, 0, 0)
@@ -2855,7 +2863,7 @@ namespace OledProtect
             _working = _engine.Config.Clone();
             _taskbarAutoHide = NativeApi.GetTaskbarAutoHide();
 
-            using (Graphics g = CreateGraphics())
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
                 _dpiScale = Math.Max(1.0f, g.DpiX / 96f);
 
             AutoScaleMode = AutoScaleMode.None;
@@ -2870,11 +2878,16 @@ namespace OledProtect
             Font = new Font("Segoe UI", 9f);
             if (appIcon != null) Icon = appIcon;
 
-            HandleCreated += delegate
+            Action applyDarkChrome = delegate
             {
-                NativeApi.ApplyDarkTitleBar(Handle);
-                NativeApi.ApplyDarkScrollbarTheme(Handle);
+                if (IsHandleCreated)
+                {
+                    NativeApi.ApplyDarkTitleBar(Handle);
+                    NativeApi.ApplyDarkScrollbarTheme(Handle);
+                }
             };
+            HandleCreated += delegate { applyDarkChrome(); };
+            Load += delegate { applyDarkChrome(); };
 
             // Initialize dual hover help manager (instant bar + dark floating tooltip)
             _help = new HoverHelpManager(UpdateHoverExplainer, S);
@@ -3120,6 +3133,7 @@ namespace OledProtect
             {
                 Dock = DockStyle.Right,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 WrapContents = false,
                 BackColor = OledTheme.SidebarBg,
                 Padding = new Padding(0)
@@ -3346,9 +3360,8 @@ namespace OledProtect
             var inner = new Panel
             {
                 Location = new Point(0, 0),
-                Width = S(660),
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Width = S(640),
+                Height = S(200),
                 BackColor = OledTheme.PureBlack,
                 Padding = new Padding(0, 0, S(12), S(16))
             };
@@ -3357,12 +3370,16 @@ namespace OledProtect
             // Keep stacked cards smoothly matched to available scroll viewport width
             Action resizeInner = delegate
             {
-                int scrollbarW = scroll.VerticalScroll.Visible ? SystemInformation.VerticalScrollBarWidth : 0;
-                int targetW = Math.Max(S(460), scroll.ClientSize.Width - scrollbarW - S(4));
-                inner.Width = targetW;
-                foreach (Control c in inner.Controls)
+                int targetW = Math.Max(S(460), scroll.ClientSize.Width - S(4));
+                if (inner.Width != targetW)
                 {
-                    c.Width = targetW - inner.Padding.Horizontal;
+                    inner.Width = targetW;
+                    int cardW = Math.Max(S(420), targetW - inner.Padding.Horizontal);
+                    foreach (Control c in inner.Controls)
+                    {
+                        if (c is Panel)
+                            c.Width = cardW;
+                    }
                 }
             };
             scroll.SizeChanged += delegate { resizeInner(); };
@@ -3390,9 +3407,8 @@ namespace OledProtect
             var groupCard = new Panel
             {
                 Location = new Point(0, yCursor),
-                Width = stackHost.Width - stackHost.Padding.Horizontal,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Width = Math.Max(S(460), stackHost.Width - stackHost.Padding.Horizontal),
+                Height = S(40),
                 BackColor = OledTheme.Surface,
                 Padding = new Padding(1)
             };
@@ -3426,6 +3442,8 @@ namespace OledProtect
             }
             groupCard.Height = rowY + 1;
             yCursor += groupCard.Height;
+            if (groupCard.Parent != null)
+                groupCard.Parent.Height = yCursor + S(18);
         }
 
         private Label CreateInfoBadge()
