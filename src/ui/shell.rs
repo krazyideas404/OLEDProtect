@@ -965,10 +965,10 @@ impl StillGuardShell {
                 return;
             }
             if ks.key.eq_ignore_ascii_case("backspace") {
+                let clear_all = std::mem::take(&mut self.input_selected_all);
                 let buf = self.active_input_buf_mut();
-                if self.input_selected_all {
+                if clear_all {
                     buf.clear();
-                    self.input_selected_all = false;
                 } else {
                     delete_last_word(buf);
                 }
@@ -986,10 +986,10 @@ impl StillGuardShell {
         }
 
         if ks.key.eq_ignore_ascii_case("backspace") || ks.key.eq_ignore_ascii_case("delete") {
+            let clear_all = std::mem::take(&mut self.input_selected_all);
             let buf = self.active_input_buf_mut();
-            if self.input_selected_all {
+            if clear_all {
                 buf.clear();
-                self.input_selected_all = false;
             } else {
                 buf.pop();
             }
