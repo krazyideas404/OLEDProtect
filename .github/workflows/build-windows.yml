@@ -40,6 +40,7 @@ jobs:
       - name: Verify 0 MB GPU VRAM core isolation (zero gpui in oledprotect-core)
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           TREE_OUT="$(cargo tree -p oledprotect-core 2>&1)"
           CODE=$?
@@ -58,6 +59,7 @@ jobs:
       - name: Run workspace unit tests
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           LOG_FILE="${RUNNER_TEMP}/cargo-test.jsonl"
           cargo test --workspace --message-format=json >"$LOG_FILE" 2>&1
@@ -99,6 +101,7 @@ jobs:
       - name: Run workspace Clippy (-D warnings)
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           LOG_FILE="${RUNNER_TEMP}/cargo-clippy.jsonl"
           cargo clippy --workspace --all-targets --message-format=json -- -D warnings >"$LOG_FILE" 2>&1
@@ -140,6 +143,7 @@ jobs:
       - name: Build release binaries (ordered payload -> Setup)
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           echo "=== Step 1: Build OLEDProtect.exe & OLEDProtect-Portable.exe ==="
           LOG1="${RUNNER_TEMP}/build-step1.log"
