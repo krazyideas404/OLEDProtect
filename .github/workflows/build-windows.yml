@@ -40,10 +40,16 @@ jobs:
       - name: Verify 0 MB GPU VRAM core isolation (zero gpui in oledprotect-core)
         shell: bash
         run: |
-          set -euo pipefail
-          TREE="$(cargo tree -p oledprotect-core)"
-          echo "$TREE"
-          if echo "$TREE" | grep -Eq '\b(gpui|gpui_platform)\b'; then
+          set -uo pipefail
+          TREE_OUT="$(cargo tree -p oledprotect-core 2>&1)"
+          CODE=$?
+          echo "$TREE_OUT"
+          if [ "$CODE" -ne 0 ]; then
+            ERR_SUMMARY="$(echo "$TREE_OUT" | tail -n 12 | tr '\r\n' '  ')"
+            echo "::error::cargo tree -p oledprotect-core failed (exit $CODE): $ERR_SUMMARY"
+            exit "$CODE"
+          fi
+          if echo "$TREE_OUT" | grep -Eq '\b(gpui|gpui_platform)\b'; then
             echo "::error::oledprotect-core links gpui or gpui_platform (violates 0 MB GPU VRAM daemon invariant)"
             exit 1
           fi
@@ -82,6 +88,10 @@ jobs:
           fi
 
           if [ "$CODE" -ne 0 ]; then
+            TAIL_PLAIN="$(grep -v '^{' "$LOG_FILE" | tail -n 20 | tr '\r\n' '  ' || true)"
+            if [ -n "$TAIL_PLAIN" ]; then
+              echo "::error::cargo test output tail: $TAIL_PLAIN"
+            fi
             echo "::error::cargo test --workspace failed with exit code $CODE"
             exit "$CODE"
           fi
@@ -119,6 +129,10 @@ jobs:
           fi
 
           if [ "$CODE" -ne 0 ]; then
+            TAIL_PLAIN="$(grep -v '^{' "$LOG_FILE" | tail -n 20 | tr '\r\n' '  ' || true)"
+            if [ -n "$TAIL_PLAIN" ]; then
+              echo "::error::cargo clippy output tail: $TAIL_PLAIN"
+            fi
             echo "::error::cargo clippy --workspace --all-targets -- -D warnings failed with exit code $CODE"
             exit "$CODE"
           fi
@@ -126,9 +140,17 @@ jobs:
       - name: Build release binaries (ordered payload -> Setup)
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           echo "=== Step 1: Build OLEDProtect.exe & OLEDProtect-Portable.exe ==="
-          cargo build --release -p oledprotect-app -p oledprotect-portable
+          LOG1="${RUNNER_TEMP}/build-step1.log"
+          cargo build --release -p oledprotect-app -p oledprotect-portable >"$LOG1" 2>&1
+          CODE=$?
+          cat "$LOG1"
+          if [ "$CODE" -ne 0 ]; then
+            TAIL1="$(tail -n 20 "$LOG1" | tr '\r\n' '  ')"
+            echo "::error::Step 1 release build failed (exit $CODE): $TAIL1"
+            exit "$CODE"
+          fi
 
           PAYLOAD_WIN="$(cygpath -w "$PWD/target/release/OLEDProtect.exe")"
           if [ ! -f "$PWD/target/release/OLEDProtect.exe" ]; then
@@ -139,7 +161,15 @@ jobs:
           echo "Embedding payload: $OLEDPROTECT_PAYLOAD_EXE"
 
           echo "=== Step 2: Build OLEDProtect-Setup.exe with embedded OLEDProtect.exe ==="
-          cargo build --release -p oledprotect-setup
+          LOG2="${RUNNER_TEMP}/build-step2.log"
+          cargo build --release -p oledprotect-setup >"$LOG2" 2>&1
+          CODE=$?
+          cat "$LOG2"
+          if [ "$CODE" -ne 0 ]; then
+            TAIL2="$(tail -n 20 "$LOG2" | tr '\r\n' '  ')"
+            echo "::error::Step 2 setup release build failed (exit $CODE): $TAIL2"
+            exit "$CODE"
+          fi
 
       - name: Payload integrity gate & zero-file Portable dry-run smoke test
         shell: bash
