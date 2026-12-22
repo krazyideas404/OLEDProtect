@@ -1993,22 +1993,21 @@ mod win_impl {
                             let stem = clean_process_name(&raw);
                             if !is_noise_process(&stem) {
                                 let key = stem.to_lowercase();
-                                if !map.contains_key(&key) {
+                                if let std::collections::hash_map::Entry::Vacant(slot) =
+                                    map.entry(key)
+                                {
                                     let (_, exe_path) = get_process_stem_and_path(pid);
                                     if let Some(ref p) = exe_path
                                         && !is_windows_system_binary(p)
                                     {
-                                        map.insert(
-                                            key,
-                                            RunningTaskInfo {
-                                                process_name: stem,
-                                                display_title: String::new(),
-                                                pid,
-                                                is_playing_audio: false,
-                                                is_visible: false,
-                                                exe_path,
-                                            },
-                                        );
+                                        slot.insert(RunningTaskInfo {
+                                            process_name: stem,
+                                            display_title: String::new(),
+                                            pid,
+                                            is_playing_audio: false,
+                                            is_visible: false,
+                                            exe_path,
+                                        });
                                     }
                                 }
                             }
