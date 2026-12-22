@@ -1,18 +1,21 @@
 # Rust build artifacts
 /target/
+/dist/
 
-# Built executables (reproducible locally via Build.bat / scripts/build.ps1)
-StillGuard.exe
-OledProtect.exe
+# Built executables
+OLEDProtect.exe
+OLEDProtect-Setup.exe
+OLEDProtect-Portable.exe
+OLEDProtect-Uninstall.exe
 *.pdb
 
-# Runtime state & logs
-oled_protect.log
-oled_protect.log.old
-oled_protect.pid
+# Opt-in debug logs & runtime state
+oledprotect-debug.log
+oledprotect-debug.log.old
+*.debug.log
+*.debug.log.old
 backup_state.json
-runtime_state.json
-StillGuard-windows-x64.zip
+SHA256SUMS.txt
 *.tmp
 
 # OS & editor files

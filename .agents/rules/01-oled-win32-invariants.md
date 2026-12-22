@@ -1,13 +1,13 @@
 ---
-description: Enforces Win32 safety, 0 MB GPU VRAM tray isolation, zero HKLM/Run registry touches, and non-blocking UI threading when editing src/platform.rs, engine.rs, tray.rs, installer.rs, ipc.rs, or config.rs.
+description: Enforces Win32 safety, 0 MB GPU VRAM tray isolation, pure Rust COM/Win32 (zero external shells), zero-log by default, and non-blocking UI threading when editing crates/oledprotect-core/**.
 trigger: model_decision
 ---
 
-# StillGuard Win32, OLED & System Invariants
+# OLEDProtect v4.0 Win32, OLED & System Invariants
 
-- **0 MB VRAM Tray Isolation:** `src/tray.rs`, `src/engine.rs`, `src/platform.rs`, `src/installer.rs`, `src/ipc.rs`, and `src/config.rs` MUST NEVER import `gpui` or `gpui_platform`.
-- **Registry Safety:** Never write to `HKLM` or `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Per-user auto-start uses Task Scheduler (`StillGuard_AutoStart`), and Installed Apps registration uses only `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\StillGuard`.
-- **Unsafe Hygiene:** Every `unsafe` block must document its Win32 memory/lifetime invariant with a `// SAFETY:` comment. Guard `AttachThreadInput` with `IsHungAppWindow` to avoid deadlocks on hung third-party apps.
-- **Atomic Persistence:** Write `config.json` and `runtime_state.json` atomically (temp file + rename) and clamp `NaN`/out-of-range floats in `AppConfig::normalize()`.
-- **Tray Reliability:** Use a hidden top-level tray window listening for `TaskbarCreated` so the tray icon recovers automatically after `explorer.exe` restarts; call `PostMessageW(hwnd, WM_NULL, 0, 0)` after `TrackPopupMenu`; support live `NIM_ADD`/`NIM_DELETE` when `showTrayIcon` changes.
-- **No UI-Thread Blocking:** Never spawn `powershell.exe`, sleep, or run COM WASAPI/EnumWindows polling synchronously on the GPUI foreground thread.
+- **0 MB VRAM Tray Isolation:** `crates/oledprotect-core/**` MUST NEVER import `gpui` or `gpui_platform` (enforced via `cargo tree -p oledprotect-core` in CI).
+- **Pure Rust + Win32/COM Only:** Never spawn external script or shell interpreters. Use native COM `ITaskService` for Task Scheduler logon startup, `IShellLinkW` for Start Menu shortcuts, `IFileOpenDialog` for Browse `.exe…`, `MoveFileExW` for atomic replacement, and `CreateFileMappingW` for Seqlock SHM IPC.
+- **Registry Safety:** Never write to `HKLM` or `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Installed mode registers only `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\OLEDProtect` (removed cleanly on uninstall) and per-user Task Scheduler task `OLEDProtect_AutoStart`. Portable mode never touches Windows registry, Task Scheduler, or Start Menu.
+- **Zero-Log by Default:** `AppConfig::default().log_enabled == false`. `logger::log_debug` short-circuits with zero allocations and zero filesystem writes unless `--debug` CLI or explicit `cfg.log_enabled == true` is active.
+- **Lock-Free IPC & Coalescing Persistence:** Daemon publishes runtime state over Seqlock Named Shared Memory (`Local\OLEDProtect_RuntimeState` / `_Portable`) with zero disk polling; Settings persists via off-thread coalescing `ConfigWriter` (never synchronous `save_to_file` on UI thread).
+- **Unsafe Hygiene & Tray Reliability:** Every `unsafe` block/impl/fn must document its invariant with `// SAFETY:`. Guard `AttachThreadInput` with `IsHungAppWindow`; listen for `TaskbarCreated` to recover after `explorer.exe` restarts; call `PostMessageW(hwnd, WM_NULL, 0, 0)` after `TrackPopupMenu`.

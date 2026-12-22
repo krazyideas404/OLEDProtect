@@ -1,46 +1,27 @@
-[package]
-name = "stillguard"
-version = "3.0.0"
+[workspace]
+resolver = "3"
+members = [
+    "crates/oledprotect-core",
+    "crates/oledprotect-ui",
+    "crates/oledprotect-app",
+    "crates/oledprotect-portable",
+    "crates/oledprotect-setup",
+]
+
+[workspace.package]
+version = "4.0.0"
 edition = "2024"
 authors = ["Satheesh Kumar Sekar"]
-description = "Native Windows 11 OLED protection app in Rust + GPUI with Pure OLED Black x Smoked Mica-Glass design, zero-VRAM tray daemon, and clean per-user installer."
 license = "LicenseRef-MITNC-1.0"
-repository = "https://github.com/krazyideas404/StillGuard"
+repository = "https://github.com/krazyideas404/OLEDProtect"
 
-[[bin]]
-name = "StillGuard"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_Media_Audio",
-    "Win32_Media_Audio_Endpoints",
-    "Win32_Media_Multimedia",
-    "Win32_System_Com",
-    "Win32_System_Console",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Ole",
-    "Win32_System_Power",
-    "Win32_System_Registry",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_UI_Input",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Input_XboxController",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
-    "Win32_UI_WindowsAndMessaging",
-] }
+oledprotect-core = { path = "crates/oledprotect-core" }
+oledprotect-ui = { path = "crates/oledprotect-ui" }
 
 [profile.release]
 opt-level = 3

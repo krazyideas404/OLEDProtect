@@ -1,9 +1,9 @@
 {
-  "stillguard-static-audit": {
+  "oledprotect-static-audit": {
     "enabled": true,
     "PostToolUse": [
       {
-        "matcher": "write_to_file|replace_file_content",
+        "matcher": "write_to_file|replace_file_content|multi_replace_file_content",
         "hooks": [
           {
             "type": "command",

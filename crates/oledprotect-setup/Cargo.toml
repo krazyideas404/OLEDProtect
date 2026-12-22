@@ -1,0 +1,16 @@
+[package]
+name = "oledprotect-setup"
+description = "Self-contained native Rust + GPUI Installer and Uninstaller for OLEDProtect."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "OLEDProtect-Setup"
+path = "src/main.rs"
+
+[dependencies]
+oledprotect-core.workspace = true
+oledprotect-ui.workspace = true

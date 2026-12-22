@@ -33,156 +33,212 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        shell: pwsh
+      - name: Run static security & hygiene guards
+        shell: bash
+        run: bash .agents/hooks/audit-static-guards.sh
+
+      - name: Verify 0 MB GPU VRAM core isolation (zero gpui in oledprotect-core)
+        shell: bash
         run: |
-          $errLines = [System.Collections.Generic.List[string]]::new()
-          $overflow = [System.Collections.Generic.List[string]]::new()
-          $emitted = 0
-          & cargo test --message-format=json 2>&1 | ForEach-Object {
-            $line = $_.ToString()
-            if ($line.StartsWith("{")) {
-              try {
-                $obj = $line | ConvertFrom-Json -ErrorAction Stop
-                if ($obj.reason -eq "compiler-message" -and $null -ne $obj.message) {
-                  if ($obj.message.rendered) { Write-Host $obj.message.rendered }
-                  if ($obj.message.level -eq "error") {
-                    $span = $obj.message.spans | Where-Object { $_.is_primary } | Select-Object -First 1
-                    $msg = ($obj.message.message -replace "`r?`n", " ")
-                    $lbl = if ($span -and $span.label) { " [" + ($span.label -replace "`r?`n", " ") + "]" } else { "" }
-                    $hints = @($obj.message.children | Where-Object { $_.message } | Select-Object -First 2 | ForEach-Object { $_.message -replace "`r?`n", " " }) -join "; "
-                    if ($hints) { $lbl += " :: " + $hints }
-                    if ($emitted -lt 9) {
-                      if ($span -and $span.file_name) {
-                        Write-Host ("::error file={0},line={1},col={2}::{3}{4}" -f $span.file_name, $span.line_start, $span.column_start, $msg, $lbl)
-                      } else {
-                        Write-Host ("::error::{0}{1}" -f $msg, $lbl)
-                      }
-                      $emitted++
-                    } else {
-                      $loc = if ($span -and $span.file_name) { "$($span.file_name):$($span.line_start)" } else { "rustc" }
-                      $overflow.Add("$loc => $msg$lbl")
-                    }
-                  }
-                  return
-                }
-              } catch { }
-            }
-            Write-Host $line
-            if ($line -match "(error|FAILED|panicked|assertion|Could not|failed to)") {
-              $errLines.Add(($line -replace "`r?`n", " "))
-            }
-          }
-          $code = $LASTEXITCODE
-          if ($overflow.Count -gt 0) {
-            Write-Host ("::error::More errors ({0}): {1}" -f $overflow.Count, (($overflow | Select-Object -First 25) -join " || "))
-          } elseif ($code -ne 0 -and $emitted -eq 0 -and $errLines.Count -gt 0) {
-            Write-Host ("::error::{0}" -f (($errLines | Select-Object -Last 20) -join " || "))
-          }
-          if ($code -ne 0) { exit $code }
+          set +e
+          set -uo pipefail
+          TREE_OUT="$(cargo tree -p oledprotect-core 2>&1)"
+          CODE=$?
+          echo "$TREE_OUT"
+          if [ "$CODE" -ne 0 ]; then
+            ERR_SUMMARY="$(echo "$TREE_OUT" | tail -n 12 | tr '\r\n' '  ')"
+            echo "::error::cargo tree -p oledprotect-core failed (exit $CODE): $ERR_SUMMARY"
+            exit "$CODE"
+          fi
+          if echo "$TREE_OUT" | grep -Eq '\b(gpui|gpui_platform)\b'; then
+            echo "::error::oledprotect-core links gpui or gpui_platform (violates 0 MB GPU VRAM daemon invariant)"
+            exit 1
+          fi
+          echo "Verified: oledprotect-core has zero gpui linkage."
 
-      - name: Run Clippy (-D warnings)
-        shell: pwsh
+      - name: Run workspace unit tests
+        shell: bash
         run: |
-          $overflow = [System.Collections.Generic.List[string]]::new()
-          $emitted = 0
-          & cargo clippy --all-targets --message-format=json -- -D warnings 2>&1 | ForEach-Object {
-            $line = $_.ToString()
-            if ($line.StartsWith("{")) {
-              try {
-                $obj = $line | ConvertFrom-Json -ErrorAction Stop
-                if ($obj.reason -eq "compiler-message" -and $null -ne $obj.message) {
-                  if ($obj.message.rendered) { Write-Host $obj.message.rendered }
-                  if ($obj.message.level -eq "error" -or $obj.message.level -eq "warning") {
-                    $span = $obj.message.spans | Where-Object { $_.is_primary } | Select-Object -First 1
-                    $msg = ($obj.message.message -replace "`r?`n", " ")
-                    $loc = if ($span -and $span.file_name) { "$($span.file_name):$($span.line_start)" } else { "clippy" }
-                    if ($emitted -lt 9) {
-                      if ($span -and $span.file_name) {
-                        Write-Host ("::error file={0},line={1},col={2}::{3}" -f $span.file_name, $span.line_start, $span.column_start, $msg)
-                      } else {
-                        Write-Host ("::error::{0}" -f $msg)
-                      }
-                      $emitted++
-                    } else {
-                      $overflow.Add("$loc => $msg")
-                    }
-                  }
-                  return
-                }
-              } catch { }
-            }
-            Write-Host $line
-          }
-          $code = $LASTEXITCODE
-          if ($overflow.Count -gt 0) {
-            Write-Host ("::error::More clippy diagnostics ({0}): {1}" -f $overflow.Count, (($overflow | Select-Object -First 25) -join " || "))
-          }
-          if ($code -ne 0) { exit $code }
+          set +e
+          set -uo pipefail
+          LOG_FILE="${RUNNER_TEMP}/cargo-test.jsonl"
+          cargo test --workspace --message-format=json >"$LOG_FILE" 2>&1
+          CODE=$?
 
-      - name: Build StillGuard.exe (release)
-        shell: pwsh
+          if command -v jq >/dev/null 2>&1; then
+            jq -Rr '
+              (try fromjson catch null) as $obj
+              | if $obj != null and $obj.reason == "compiler-message" and $obj.message != null then
+                  ($obj.message.rendered // empty),
+                  (if $obj.message.level == "error" then
+                    ($obj.message.spans | map(select(.is_primary)) | .[0]) as $span
+                    | ($obj.message.message | gsub("\r?\n"; " ")) as $msg
+                    | if $span != null and ($span.file_name // "") != "" then
+                        "::error file=\($span.file_name),line=\($span.line_start),col=\($span.column_start)::\($msg)"
+                      else
+                        "::error::\($msg)"
+                      end
+                  else empty end)
+                elif $obj == null then
+                  .
+                else
+                  empty
+                end
+            ' "$LOG_FILE"
+          else
+            cat "$LOG_FILE"
+          fi
+
+          if [ "$CODE" -ne 0 ]; then
+            TAIL_PLAIN="$(grep -v '^{' "$LOG_FILE" | tail -n 20 | tr '\r\n' '  ' || true)"
+            if [ -n "$TAIL_PLAIN" ]; then
+              echo "::error::cargo test output tail: $TAIL_PLAIN"
+            fi
+            echo "::error::cargo test --workspace failed with exit code $CODE"
+            exit "$CODE"
+          fi
+
+      - name: Run workspace Clippy (-D warnings)
+        shell: bash
         run: |
-          $errLines = [System.Collections.Generic.List[string]]::new()
-          $emitted = 0
-          & cargo build --release --message-format=json 2>&1 | ForEach-Object {
-            $line = $_.ToString()
-            if ($line.StartsWith("{")) {
-              try {
-                $obj = $line | ConvertFrom-Json -ErrorAction Stop
-                if ($obj.reason -eq "compiler-message" -and $null -ne $obj.message) {
-                  if ($obj.message.rendered) { Write-Host $obj.message.rendered }
-                  if ($obj.message.level -eq "error" -and $emitted -lt 10) {
-                    $span = $obj.message.spans | Where-Object { $_.is_primary } | Select-Object -First 1
-                    $msg = ($obj.message.message -replace "`r?`n", " ")
-                    if ($span -and $span.file_name) {
-                      Write-Host ("::error file={0},line={1},col={2}::{3}" -f $span.file_name, $span.line_start, $span.column_start, $msg)
-                    } else {
-                      Write-Host ("::error::{0}" -f $msg)
-                    }
-                    $emitted++
-                  }
-                  return
-                }
-              } catch { }
-            }
-            Write-Host $line
-            if ($line -match "(error|LNK|unresolved|failed to)") {
-              $errLines.Add(($line -replace "`r?`n", " "))
-            }
-          }
-          $code = $LASTEXITCODE
-          if ($code -ne 0 -and $emitted -eq 0 -and $errLines.Count -gt 0) {
-            Write-Host ("::error::{0}" -f (($errLines | Select-Object -Last 20) -join " || "))
-          }
-          if ($code -ne 0) { exit $code }
+          set +e
+          set -uo pipefail
+          LOG_FILE="${RUNNER_TEMP}/cargo-clippy.jsonl"
+          cargo clippy --workspace --all-targets --message-format=json -- -D warnings >"$LOG_FILE" 2>&1
+          CODE=$?
 
-      - name: Package portable Windows release bundle
-        shell: pwsh
+          if command -v jq >/dev/null 2>&1; then
+            jq -Rr '
+              (try fromjson catch null) as $obj
+              | if $obj != null and $obj.reason == "compiler-message" and $obj.message != null then
+                  ($obj.message.rendered // empty),
+                  (if ($obj.message.level == "error" or $obj.message.level == "warning") then
+                    ($obj.message.spans | map(select(.is_primary)) | .[0]) as $span
+                    | ($obj.message.message | gsub("\r?\n"; " ")) as $msg
+                    | if $span != null and ($span.file_name // "") != "" then
+                        "::error file=\($span.file_name),line=\($span.line_start),col=\($span.column_start)::\($msg)"
+                      else
+                        "::error::\($msg)"
+                      end
+                  else empty end)
+                elif $obj == null then
+                  .
+                else
+                  empty
+                end
+            ' "$LOG_FILE"
+          else
+            cat "$LOG_FILE"
+          fi
+
+          if [ "$CODE" -ne 0 ]; then
+            TAIL_PLAIN="$(grep -v '^{' "$LOG_FILE" | tail -n 20 | tr '\r\n' '  ' || true)"
+            if [ -n "$TAIL_PLAIN" ]; then
+              echo "::error::cargo clippy output tail: $TAIL_PLAIN"
+            fi
+            echo "::error::cargo clippy --workspace --all-targets -- -D warnings failed with exit code $CODE"
+            exit "$CODE"
+          fi
+
+      - name: Build release binaries (ordered payload -> Setup)
+        shell: bash
         run: |
-          $stage = Join-Path $env:RUNNER_TEMP "StillGuard-windows-x64"
-          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Path $stage | Out-Null
+          set +e
+          set -uo pipefail
+          echo "=== Step 1: Build OLEDProtect.exe & OLEDProtect-Portable.exe ==="
+          LOG1="${RUNNER_TEMP}/build-step1.log"
+          cargo build --release -p oledprotect-app -p oledprotect-portable >"$LOG1" 2>&1
+          CODE=$?
+          cat "$LOG1"
+          if [ "$CODE" -ne 0 ]; then
+            TAIL1="$(tail -n 20 "$LOG1" | tr '\r\n' '  ')"
+            echo "::error::Step 1 release build failed (exit $CODE): $TAIL1"
+            exit "$CODE"
+          fi
 
-          Copy-Item "target\release\StillGuard.exe" -Destination $stage
-          Copy-Item "config.json" -Destination $stage
-          Copy-Item "LICENSE" -Destination $stage
-          Copy-Item "README.md" -Destination $stage
-          Copy-Item "*.bat" -Destination $stage
-          Copy-Item "scripts" -Destination (Join-Path $stage "scripts") -Recurse
+          PAYLOAD_WIN="$(cygpath -w "$PWD/target/release/OLEDProtect.exe")"
+          if [ ! -f "$PWD/target/release/OLEDProtect.exe" ]; then
+            echo "::error::Expected payload binary target/release/OLEDProtect.exe was not built"
+            exit 1
+          fi
+          export OLEDPROTECT_PAYLOAD_EXE="$PAYLOAD_WIN"
+          echo "Embedding payload: $OLEDPROTECT_PAYLOAD_EXE"
 
-          Compress-Archive -Path "$stage\*" -DestinationPath "StillGuard-windows-x64.zip" -Force
-          $exeSizeMB = (Get-Item "target\release\StillGuard.exe").Length / 1MB
-          $zipSizeMB = (Get-Item "StillGuard-windows-x64.zip").Length / 1MB
-          Write-Host ("Built StillGuard.exe ({0:N2} MB) and StillGuard-windows-x64.zip ({1:N2} MB)" -f $exeSizeMB, $zipSizeMB)
+          echo "=== Step 2: Build OLEDProtect-Setup.exe with embedded OLEDProtect.exe ==="
+          LOG2="${RUNNER_TEMP}/build-step2.log"
+          cargo build --release -p oledprotect-setup >"$LOG2" 2>&1
+          CODE=$?
+          cat "$LOG2"
+          if [ "$CODE" -ne 0 ]; then
+            TAIL2="$(tail -n 20 "$LOG2" | tr '\r\n' '  ')"
+            echo "::error::Step 2 setup release build failed (exit $CODE): $TAIL2"
+            exit "$CODE"
+          fi
 
-      - name: Upload Windows build artifact
+      - name: Payload integrity gate & zero-file Portable dry-run smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_BIN="target/release/OLEDProtect.exe"
+          PORTABLE_BIN="target/release/OLEDProtect-Portable.exe"
+          SETUP_BIN="target/release/OLEDProtect-Setup.exe"
+
+          for bin in "$APP_BIN" "$PORTABLE_BIN" "$SETUP_BIN"; do
+            if [ ! -f "$bin" ]; then
+              echo "::error::Missing release binary: $bin"
+              exit 1
+            fi
+          done
+
+          APP_SIZE="$(stat -c%s "$APP_BIN")"
+          PORTABLE_SIZE="$(stat -c%s "$PORTABLE_BIN")"
+          SETUP_SIZE="$(stat -c%s "$SETUP_BIN")"
+          echo "Sizes (bytes): App=$APP_SIZE  Portable=$PORTABLE_SIZE  Setup=$SETUP_SIZE"
+
+          if [ "$SETUP_SIZE" -le "$APP_SIZE" ]; then
+            echo "::error::OLEDProtect-Setup.exe ($SETUP_SIZE bytes) must be larger than embedded OLEDProtect.exe ($APP_SIZE bytes)"
+            exit 1
+          fi
+          echo "Verified: OLEDProtect-Setup.exe embeds OLEDProtect.exe payload."
+
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          cp "$PORTABLE_BIN" "$SMOKE_DIR/OLEDProtect-Portable.exe"
+          (cd "$SMOKE_DIR" && ./OLEDProtect-Portable.exe --dry-run)
+
+          EXTRA_FILES="$(find "$SMOKE_DIR" -mindepth 1 ! -name 'OLEDProtect-Portable.exe')"
+          if [ -n "$EXTRA_FILES" ]; then
+            echo "::error::OLEDProtect-Portable.exe --dry-run created unexpected files: $EXTRA_FILES"
+            exit 1
+          fi
+          echo "Verified: OLEDProtect-Portable.exe --dry-run created 0 files."
+
+      - name: Stage release deliverables & SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          cp target/release/OLEDProtect-Setup.exe dist/OLEDProtect-Setup.exe
+          cp target/release/OLEDProtect-Portable.exe dist/OLEDProtect-Portable.exe
+
+          (
+            cd dist
+            sha256sum OLEDProtect-Setup.exe OLEDProtect-Portable.exe > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          ls -lh dist/
+
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: StillGuard-windows-x64
+          name: OLEDProtect-windows-x64
           path: |
-            StillGuard-windows-x64.zip
-            target/release/StillGuard.exe
+            dist/OLEDProtect-Setup.exe
+            dist/OLEDProtect-Portable.exe
+            dist/SHA256SUMS.txt
           retention-days: 30
 
       - name: Attach assets to GitHub Release (on tag push)
@@ -191,5 +247,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            StillGuard-windows-x64.zip
-            target/release/StillGuard.exe
+            dist/OLEDProtect-Setup.exe
+            dist/OLEDProtect-Portable.exe
+            dist/SHA256SUMS.txt
