@@ -119,7 +119,7 @@ pub fn detect_installed() -> Option<InstalledInfo> {
     if !exe_path.is_file() {
         return None;
     }
-    let version = recorded_version();
+    let version = win_installer::recorded_version();
     Some(InstalledInfo {
         install_dir,
         data_dir,
@@ -405,9 +405,9 @@ mod win_installer {
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-        FileDispositionInfoEx, OPEN_EXISTING, SetFileInformationByHandle,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileDispositionInfo, FileDispositionInfoEx, OPEN_EXISTING, SetFileInformationByHandle,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
@@ -1087,7 +1087,9 @@ mod win_installer {
             };
 
             let ex = FILE_DISPOSITION_INFO_EX {
-                Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                    FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0,
+                ),
             };
             let ok_ex = SetFileInformationByHandle(
                 handle,
