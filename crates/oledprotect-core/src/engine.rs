@@ -764,8 +764,10 @@ mod tests {
         let encoded = encode_audio_summary(&sessions);
         assert_eq!(encoded, "vlc\t0.4200");
 
-        let mut cfg = AppConfig::default();
-        cfg.require_visible_window_for_audio = false;
+        let cfg = AppConfig {
+            require_visible_window_for_audio: false,
+            ..AppConfig::default()
+        };
         let state = RuntimeState {
             active_audio_summary: encoded,
             audio_degraded: true,

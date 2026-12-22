@@ -1187,27 +1187,25 @@ mod win_installer {
             "Checking install/data paths and shutting down any running tray daemon...",
         );
         let install_dir =
-            validate_custom_folder(&opts.install_dir, "OLEDProtect").map_err(|e| {
+            validate_custom_folder(&opts.install_dir, "OLEDProtect").inspect_err(|e| {
                 emit_step(
                     &mut on_progress,
                     0,
                     TOTAL,
                     StepPhase::Failed,
                     "Validating folders",
-                    &e,
+                    e,
                 );
-                e
             })?;
-        let data_dir = validate_custom_folder(&opts.data_dir, "OLEDProtect").map_err(|e| {
+        let data_dir = validate_custom_folder(&opts.data_dir, "OLEDProtect").inspect_err(|e| {
             emit_step(
                 &mut on_progress,
                 0,
                 TOTAL,
                 StepPhase::Failed,
                 "Validating folders",
-                &e,
+                e,
             );
-            e
         })?;
         stop_running_oledprotect_gracefully();
         emit_step(
@@ -1327,16 +1325,15 @@ mod win_installer {
             "Configuring startup, taskbar & preferences",
             "Updating Task Scheduler logon task and taskbar auto-hide backup...",
         );
-        set_startup_enabled(opts.enable_startup, Some(&target_exe)).map_err(|e| {
+        set_startup_enabled(opts.enable_startup, Some(&target_exe)).inspect_err(|e| {
             emit_step(
                 &mut on_progress,
                 2,
                 TOTAL,
                 StepPhase::Failed,
                 "Configuring startup",
-                &e,
+                e,
             );
-            e
         })?;
 
         if opts.enable_taskbar_autohide {
@@ -1391,7 +1388,7 @@ mod win_installer {
             "Writing OLEDProtect Start Menu entries via native COM...",
         );
         if opts.create_start_menu {
-            create_start_menu_shortcuts(&target_exe, &uninstall_exe, &install_dir).map_err(
+            create_start_menu_shortcuts(&target_exe, &uninstall_exe, &install_dir).inspect_err(
                 |e| {
                     emit_step(
                         &mut on_progress,
@@ -1399,9 +1396,8 @@ mod win_installer {
                         TOTAL,
                         StepPhase::Failed,
                         "Start Menu shortcuts",
-                        &e,
+                        e,
                     );
-                    e
                 },
             )?;
         }
@@ -1427,19 +1423,17 @@ mod win_installer {
             "Registering Windows Installed Apps entry",
             "Writing isolated per-user Uninstall metadata...",
         );
-        register_uninstall_entry(&target_exe, &uninstall_exe, &install_dir, &data_dir).map_err(
-            |e| {
+        register_uninstall_entry(&target_exe, &uninstall_exe, &install_dir, &data_dir)
+            .inspect_err(|e| {
                 emit_step(
                     &mut on_progress,
                     4,
                     TOTAL,
                     StepPhase::Failed,
                     "Registering Installed Apps",
-                    &e,
+                    e,
                 );
-                e
-            },
-        )?;
+            })?;
         emit_step(
             &mut on_progress,
             4,
@@ -1615,16 +1609,15 @@ mod win_installer {
 
         if running_inside_install || running_inside_data {
             let data_arg = opts.remove_data.then_some(data_dir.as_path());
-            stage_and_spawn_cleanup_helper(&install_dir, data_arg).map_err(|e| {
+            stage_and_spawn_cleanup_helper(&install_dir, data_arg).inspect_err(|e| {
                 emit_step(
                     &mut on_progress,
                     4,
                     TOTAL,
                     StepPhase::Failed,
                     "Removing program files",
-                    &e,
+                    e,
                 );
-                e
             })?;
         } else {
             if install_dir.exists() {
