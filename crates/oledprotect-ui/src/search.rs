@@ -56,7 +56,7 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Auto-hide taskbar",
         subtitle: "Hide the Windows taskbar when your pointer leaves the screen edge",
-        explanation: "Hides static taskbar icons, Start button, and clock to prevent OLED burn-in along the bottom edge. In Installed mode, your original setting is backed up and restored on uninstall.",
+        explanation: "Hides static taskbar icons, Start button, and clock to prevent OLED burn-in along the bottom edge. In Installed mode, your original setting is backed up and restored when removed.",
         keywords: "taskbar auto hide StuckRects3 SHAppBarMessage",
         tab: TabId::Protection,
         rule_category: None,
