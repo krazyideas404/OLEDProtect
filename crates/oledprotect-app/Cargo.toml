@@ -1,0 +1,16 @@
+[package]
+name = "oledprotect-app"
+description = "OLEDProtect installed Windows application (0 MB VRAM Win32 tray daemon + on-demand GPUI Settings)."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "OLEDProtect"
+path = "src/main.rs"
+
+[dependencies]
+oledprotect-core.workspace = true
+oledprotect-ui.workspace = true

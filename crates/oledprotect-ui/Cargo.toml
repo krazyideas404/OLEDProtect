@@ -1,0 +1,13 @@
+[package]
+name = "oledprotect-ui"
+description = "Pure #000000 OLED Black GPUI 0.3.0 UI components, Settings shell, Task Picker, and NVIDIA-inspired Setup Wizard for OLEDProtect."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oledprotect-core.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true

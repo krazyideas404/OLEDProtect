@@ -1,0 +1,16 @@
+[package]
+name = "oledprotect-portable"
+description = "OLEDProtect standalone zero-OS-footprint portable executable."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "OLEDProtect-Portable"
+path = "src/main.rs"
+
+[dependencies]
+oledprotect-core.workspace = true
+oledprotect-ui.workspace = true

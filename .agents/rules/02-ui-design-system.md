@@ -1,14 +1,14 @@
 ---
-description: Enforces StillGuard's Cider-inspired Pure #000000 OLED Black x Smoked WinUI 3 Mica-Glass x Apple Liquid Glass design system and 100% dual hover explanation coverage when editing src/ui/**.
+description: Enforces OLEDProtect v4.0 Pure #000000 OLED Black design system, plain-English UX copy budget, expanded 4-tab sidebar, Live Task Picker, and 100% dual hover explanation coverage when editing crates/oledprotect-ui/**.
 trigger: model_decision
 ---
 
-# StillGuard v3.0 UI Design System Rules
+# OLEDProtect v4.0 UI Design System Rules
 
-- **Pure `#000000` OLED Core + Smoked Mica-Glass:** Use GPUI `0.3.0` premultiplied DWM compositing (`MicaAltBackdrop` default, `Blurred` Acrylic alt, `Opaque` `#000000` alt) so `#000000` stage/gutters stay true zero-nit black while floating rails, cards, and Cider docks use smoked translucent obsidian with `1px` top specular light catches.
-- **Zero Raw Hex Outside `theme.rs`:** All colors, alpha surfaces, borders, shadows, and typography sizes must come from `src/ui/tokens.rs` and `src/ui/theme.rs`.
-- **Consolidated 4-Tab IA:** `Protection`, `Exemptions`, unified `Apps & Media` (Master-Detail 10-category split), and `System & Live`.
-- **100% Dual Hover Explanations:** Every interactive control (toggles, sliders, presets, rule rows, inputs, nav items, dock buttons, titlebar controls) must wire BOTH a frosted floating `HoverTooltipView` AND the instant non-truncated bottom Inspector Dock.
-- **Instant Auto-Apply + `Ctrl+Z` Undo:** Commit toggles/checkboxes/presets immediately (sliders on mouse-up / 300ms debounce) with a 20-step undo ring buffer and floating Undo pill.
-- **Destructive Safety:** `Uninstall` and `Reset Defaults` require an explicit in-app Glass Confirmation Modal.
-- **GPUI Overlay Hygiene:** Never put `.occlude()` on full-width centering wrappers; keep floating Cider docks outside `overflow_y_scroll()` with `.pb(px(92.))` bottom clearance; never nest clickable pills inside `WindowControlArea::Drag`.
+- **Pure `#000000` OLED Black Only:** Every GPUI window uses `ThemePalette::oled()` and `ThemePalette::window_background()` (`WindowBackgroundAppearance::Opaque`) so background OLED subpixels stay physically OFF. Never add translucent backdrop or surface material switchers.
+- **Zero Raw Hex Outside `theme.rs`:** All colors, alpha surfaces, borders, shadows, and geometry tokens must come exclusively from `crates/oledprotect-ui/src/tokens.rs` and `crates/oledprotect-ui/src/theme.rs`.
+- **Expanded 4-Tab Sidebar (`rail_expanded: true`, `196px`):** `Protection`, `Exemptions`, `Apps & Rules`, and `Diagnostics` — unmistakable plain-English labels, collapsible to `64px`.
+- **Plain-English Copy Budget:** Short 2–4 word titles and clean 1-line subtitles in visible UI; place Win32/WASAPI/IPC technical rationale in dual hover explanations (floating `HoverTooltipView` + shared non-truncated bottom `render_inspector_dock`).
+- **Live Task Picker + Clean `.exe` Fallback:** In `Apps & Rules`, process categories provide a searchable live Task Picker (`telemetry.running_tasks` with `Audio`/`Visible` and current-category badges), an off-thread `Browse .exe…` button (`platform::pick_exe_dialog`), and manual input fallback — all committing cleanly via `RuleCategory::assign_exe_clean` with `Ctrl+Z` undo.
+- **Off-Thread Persistence & Anti-Flicker:** Use `ConfigWriter` (zero sync `save_to_file`), single-flight `TELEMETRY_IN_FLIGHT`, and `action_epoch` anti-flicker guard on Pause/Resume.
+- **Destructive Safety & GPUI Overlay Hygiene:** `Uninstall` and `Reset Defaults` require an explicit confirmation modal. Never put `.occlude()` on full-width centering wrappers; keep floating docks outside `overflow_y_scroll()` with `FLOATING_DOCK_CLEARANCE`; never nest clickable pills inside `WindowControlArea::Drag`.
