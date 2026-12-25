@@ -5,6 +5,7 @@
 use crate::ipc::{self, WM_OP_RELOAD_CONFIG};
 use crate::profile::RuntimeProfile;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,20 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Named snapshot of per-app rules and category tags stored in the Presets tab.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RulePreset {
+    pub id: String,
+    pub name: String,
+    pub never_block_processes: Vec<String>,
+    pub ignore_audio_from_processes: Vec<String>,
+    pub capture_recording_processes: Vec<String>,
+    pub exempt_foreground_processes: Vec<String>,
+    pub never_minimize_processes: Vec<String>,
+    pub app_tags: BTreeMap<String, Vec<String>>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -48,14 +63,112 @@ pub struct AppConfig {
     pub video_player_processes: Vec<String>,
     pub exempt_foreground_processes: Vec<String>,
     pub never_minimize_processes: Vec<String>,
+
+    /// User-defined category tags mapped by normalized process name (e.g. "Spotify" -> ["Music"]).
+    pub app_tags: BTreeMap<String, Vec<String>>,
+    /// Saved rule presets (ships with a single deletable "Default" preset).
+    pub presets: Vec<RulePreset>,
+    /// Currently active preset identifier, if any.
+    pub active_preset_id: Option<String>,
+    /// Tracks whether initial preset seeding has occurred so deleting "Default" persists permanently.
+    pub presets_initialized: bool,
 }
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
 
+pub fn default_app_tags() -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for app in ["Discord", "DiscordPTB", "DiscordCanary"] {
+        map.insert(app.to_string(), vec!["Chat".to_string()]);
+    }
+    for app in [
+        "Spotify",
+        "Cider",
+        "MusicBee",
+        "foobar2000",
+        "iTunes",
+        "AppleMusic",
+        "TIDAL",
+        "AIMP",
+        "Winamp",
+        "Amazon Music",
+        "Qobuz",
+        "Deezer",
+        "YouTube Music",
+        "YouTube Music Desktop App",
+        "ytmdesktop",
+        "SoundCloud",
+        "MediaMonkey",
+        "Clementine",
+        "Strawberry",
+        "Music.UI",
+    ] {
+        map.insert(app.to_string(), vec!["Music".to_string()]);
+    }
+    for app in [
+        "obs64",
+        "obs32",
+        "Streamlabs OBS",
+        "Streamlabs Desktop",
+        "XSplit.Core",
+        "bdcam",
+        "CamRecorder",
+        "Loom",
+    ] {
+        map.insert(app.to_string(), vec!["Streaming".to_string()]);
+    }
+    map
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
+        let never_block_processes = svec(&["Discord", "DiscordPTB", "DiscordCanary"]);
+        let ignore_audio_from_processes = svec(&[
+            "Spotify",
+            "Cider",
+            "MusicBee",
+            "foobar2000",
+            "iTunes",
+            "AppleMusic",
+            "TIDAL",
+            "AIMP",
+            "Winamp",
+            "Amazon Music",
+            "Qobuz",
+            "Deezer",
+            "YouTube Music",
+            "YouTube Music Desktop App",
+            "ytmdesktop",
+            "SoundCloud",
+            "MediaMonkey",
+            "Clementine",
+            "Strawberry",
+            "Music.UI",
+        ]);
+        let capture_recording_processes = svec(&[
+            "obs64",
+            "obs32",
+            "Streamlabs OBS",
+            "Streamlabs Desktop",
+            "XSplit.Core",
+            "bdcam",
+            "CamRecorder",
+            "Loom",
+        ]);
+        let app_tags = default_app_tags();
+        let default_preset = RulePreset {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            never_block_processes: never_block_processes.clone(),
+            ignore_audio_from_processes: ignore_audio_from_processes.clone(),
+            capture_recording_processes: capture_recording_processes.clone(),
+            exempt_foreground_processes: Vec::new(),
+            never_minimize_processes: Vec::new(),
+            app_tags: app_tags.clone(),
+        };
+
         Self {
             idle_timeout_seconds: 300,
             poll_interval_seconds: 5,
@@ -75,29 +188,8 @@ impl Default for AppConfig {
             check_presentation_mode: false,
             check_display_required: false,
             exempt_fullscreen_video_players_when_silent: false,
-            never_block_processes: svec(&["Discord", "DiscordPTB", "DiscordCanary"]),
-            ignore_audio_from_processes: svec(&[
-                "Spotify",
-                "Cider",
-                "MusicBee",
-                "foobar2000",
-                "iTunes",
-                "AppleMusic",
-                "TIDAL",
-                "AIMP",
-                "Winamp",
-                "Amazon Music",
-                "Qobuz",
-                "Deezer",
-                "YouTube Music",
-                "YouTube Music Desktop App",
-                "ytmdesktop",
-                "SoundCloud",
-                "MediaMonkey",
-                "Clementine",
-                "Strawberry",
-                "Music.UI",
-            ]),
+            never_block_processes,
+            ignore_audio_from_processes,
             ignore_microphone_from_processes: svec(&[
                 "NVIDIA Broadcast",
                 "NVBroadcast",
@@ -111,16 +203,7 @@ impl Default for AppConfig {
                 "ElgatoAudioControlServer",
                 "WaveLink",
             ]),
-            capture_recording_processes: svec(&[
-                "obs64",
-                "obs32",
-                "Streamlabs OBS",
-                "Streamlabs Desktop",
-                "XSplit.Core",
-                "bdcam",
-                "CamRecorder",
-                "Loom",
-            ]),
+            capture_recording_processes,
             screen_share_window_title_patterns: svec(&[
                 "is sharing your screen",
                 "is sharing a window",
@@ -176,6 +259,10 @@ impl Default for AppConfig {
             ]),
             exempt_foreground_processes: Vec::new(),
             never_minimize_processes: Vec::new(),
+            app_tags,
+            presets: vec![default_preset],
+            active_preset_id: Some("default".to_string()),
+            presets_initialized: true,
         }
     }
 }
@@ -193,6 +280,106 @@ impl AppConfig {
             self.audio_peak_threshold = 0.001;
         }
         self.max_log_size_kb = self.max_log_size_kb.clamp(32, 16_384);
+        self.presets_initialized = true;
+    }
+
+    /// Resets ONLY application settings (timers, exemption toggles, audio sensitivity, tray icon,
+    /// and debug logging) to defaults. Preserves all app rules, category tags, filters, and presets,
+    /// and never resurrects deleted presets.
+    pub fn reset_settings_only(&mut self) {
+        let def = Self::default();
+        self.idle_timeout_seconds = def.idle_timeout_seconds;
+        self.poll_interval_seconds = def.poll_interval_seconds;
+        self.recheck_minimize_cooldown_seconds = def.recheck_minimize_cooldown_seconds;
+        self.audio_peak_threshold = def.audio_peak_threshold;
+        self.show_tray_icon = def.show_tray_icon;
+        self.log_enabled = def.log_enabled;
+        self.max_log_size_kb = def.max_log_size_kb;
+
+        self.check_audio_playback = def.check_audio_playback;
+        self.require_visible_window_for_audio = def.require_visible_window_for_audio;
+        self.check_gamepad_input = def.check_gamepad_input;
+        self.check_direct_input_controllers = def.check_direct_input_controllers;
+        self.check_d3d_fullscreen = def.check_d3d_fullscreen;
+        self.check_webcam_active = def.check_webcam_active;
+        self.check_microphone_active = def.check_microphone_active;
+        self.check_screen_recording_and_sharing = def.check_screen_recording_and_sharing;
+        self.check_presentation_mode = def.check_presentation_mode;
+        self.check_display_required = def.check_display_required;
+        self.exempt_fullscreen_video_players_when_silent =
+            def.exempt_fullscreen_video_players_when_silent;
+    }
+
+    /// Snapshots current Apps & Rules and category tags into a new named preset.
+    pub fn save_current_as_preset(&mut self, name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let base_slug: String = trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let base_slug = base_slug.trim_matches('-').to_string();
+        let base_id = if base_slug.is_empty() {
+            "preset".to_string()
+        } else {
+            base_slug
+        };
+        let mut id = base_id.clone();
+        let mut n = 2usize;
+        while self.presets.iter().any(|p| p.id == id) {
+            id = format!("{base_id}-{n}");
+            n += 1;
+        }
+        self.presets.push(RulePreset {
+            id: id.clone(),
+            name: trimmed.to_string(),
+            never_block_processes: self.never_block_processes.clone(),
+            ignore_audio_from_processes: self.ignore_audio_from_processes.clone(),
+            capture_recording_processes: self.capture_recording_processes.clone(),
+            exempt_foreground_processes: self.exempt_foreground_processes.clone(),
+            never_minimize_processes: self.never_minimize_processes.clone(),
+            app_tags: self.app_tags.clone(),
+        });
+        self.active_preset_id = Some(id.clone());
+        self.presets_initialized = true;
+        Some(id)
+    }
+
+    /// Applies an existing preset's app rules and tags to the active configuration.
+    pub fn apply_preset(&mut self, preset_id: &str) -> bool {
+        let Some(preset) = self.presets.iter().find(|p| p.id == preset_id).cloned() else {
+            return false;
+        };
+        self.never_block_processes = preset.never_block_processes;
+        self.ignore_audio_from_processes = preset.ignore_audio_from_processes;
+        self.capture_recording_processes = preset.capture_recording_processes;
+        self.exempt_foreground_processes = preset.exempt_foreground_processes;
+        self.never_minimize_processes = preset.never_minimize_processes;
+        self.app_tags = preset.app_tags;
+        self.active_preset_id = Some(preset.id);
+        true
+    }
+
+    /// Permanently deletes a preset (including the shipped "Default" preset) without resurrecting it.
+    pub fn delete_preset(&mut self, preset_id: &str) -> bool {
+        let before = self.presets.len();
+        self.presets.retain(|p| p.id != preset_id);
+        if self.presets.len() == before {
+            return false;
+        }
+        if self.active_preset_id.as_deref() == Some(preset_id) {
+            self.active_preset_id = None;
+        }
+        self.presets_initialized = true;
+        true
     }
 
     /// Loads config if the file exists; otherwise returns embedded defaults in RAM with zero writes.
@@ -209,11 +396,18 @@ impl AppConfig {
 
     /// Atomically persists JSON via a unique `<name>.<pid>.<seq>.tmp` file and `MoveFileExW`
     /// (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`) with bounded retries on sharing locks.
+    /// Skips writing to disk completely when the existing file already matches byte-for-byte.
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
         let mut normalized = self.clone();
         normalized.normalize();
         let json = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
-        atomic_write_bytes(path, format!("{json}\n").as_bytes())
+        let payload = format!("{json}\n");
+        if let Ok(existing) = fs::read(path)
+            && existing == payload.as_bytes()
+        {
+            return Ok(());
+        }
+        atomic_write_bytes(path, payload.as_bytes())
     }
 }
 
@@ -364,7 +558,12 @@ impl ConfigWriter {
         Self { shared }
     }
 
-    pub fn enqueue(&self, config: AppConfig, path: PathBuf, notify_profile: Option<RuntimeProfile>) {
+    pub fn enqueue(
+        &self,
+        config: AppConfig,
+        path: PathBuf,
+        notify_profile: Option<RuntimeProfile>,
+    ) {
         if let Ok(mut guard) = self.shared.pending.lock() {
             *guard = Some(PendingWrite {
                 config,
@@ -397,11 +596,7 @@ impl ConfigWriter {
 
 pub fn clean_process_name(name: &str) -> String {
     let trimmed = name.trim();
-    let base = trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
     if base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
         base[..base.len() - 4].to_string()
     } else {
@@ -533,7 +728,10 @@ mod tests {
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftover_tmps.is_empty(), "atomic save left .tmp files behind");
+        assert!(
+            leftover_tmps.is_empty(),
+            "atomic save left .tmp files behind"
+        );
 
         let loaded = AppConfig::load_from_file(&path).expect("reload");
         assert_eq!(loaded.idle_timeout_seconds, 10);
@@ -575,5 +773,102 @@ mod tests {
         assert!(writer.completed_writes() >= 1);
         writer.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_file_skips_identical_content_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "oledprotect_nowrite_test_{}_{}",
+            std::process::id(),
+            ipc::now_unix_ms()
+        ));
+        let path = dir.join("config.json");
+        let cfg = AppConfig::default();
+        cfg.save_to_file(&path).expect("initial save");
+        let mtime1 = fs::metadata(&path).expect("meta 1").modified().expect("m1");
+
+        std::thread::sleep(Duration::from_millis(30));
+        cfg.save_to_file(&path).expect("identical save should skip");
+        let mtime2 = fs::metadata(&path).expect("meta 2").modified().expect("m2");
+        assert_eq!(
+            mtime1, mtime2,
+            "identical config save must not rewrite file on disk"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_settings_only_preserves_rules_tags_filters_and_deleted_presets() {
+        let mut cfg = AppConfig::default();
+        // Ships with exactly one preset named Default
+        assert_eq!(cfg.presets.len(), 1);
+        assert_eq!(cfg.presets[0].name, "Default");
+
+        // User modifies settings, adds custom rule/tag/filter, and deletes the Default preset
+        cfg.idle_timeout_seconds = 900;
+        cfg.poll_interval_seconds = 15;
+        cfg.check_d3d_fullscreen = false;
+        cfg.log_enabled = true;
+        cfg.never_minimize_processes.push("HWInfo64".to_string());
+        cfg.app_tags
+            .insert("HWInfo64".to_string(), vec!["Utilities".to_string()]);
+        cfg.ignore_music_browser_title_patterns
+            .push("CustomRadio".to_string());
+        assert!(cfg.delete_preset("default"));
+        assert!(cfg.presets.is_empty());
+
+        // Reset settings only
+        cfg.reset_settings_only();
+
+        // Application settings restored
+        assert_eq!(cfg.idle_timeout_seconds, 300);
+        assert_eq!(cfg.poll_interval_seconds, 5);
+        assert!(cfg.check_d3d_fullscreen);
+        assert!(!cfg.log_enabled);
+
+        // User rules, tags, filters, and deleted preset state preserved!
+        assert!(
+            cfg.never_minimize_processes
+                .contains(&"HWInfo64".to_string())
+        );
+        assert_eq!(
+            cfg.app_tags.get("HWInfo64"),
+            Some(&vec!["Utilities".to_string()])
+        );
+        assert!(
+            cfg.ignore_music_browser_title_patterns
+                .contains(&"CustomRadio".to_string())
+        );
+        assert!(
+            cfg.presets.is_empty(),
+            "reset_settings_only must not resurrect deleted Default preset"
+        );
+
+        // Verify JSON round-trip also keeps deleted Default preset absent
+        let json = serde_json::to_string_pretty(&cfg).expect("serialize");
+        let reloaded: AppConfig = serde_json::from_str(&json).expect("reload");
+        assert!(reloaded.presets.is_empty());
+    }
+
+    #[test]
+    fn preset_save_apply_and_delete_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.never_minimize_processes.push("Taskmgr".to_string());
+        let id = cfg
+            .save_current_as_preset("Work Mode")
+            .expect("save preset");
+        assert_eq!(cfg.presets.len(), 2);
+
+        cfg.never_minimize_processes.clear();
+        assert!(cfg.apply_preset(&id));
+        assert!(
+            cfg.never_minimize_processes
+                .contains(&"Taskmgr".to_string())
+        );
+        assert_eq!(cfg.active_preset_id.as_deref(), Some(id.as_str()));
+
+        assert!(cfg.delete_preset(&id));
+        assert_eq!(cfg.presets.len(), 1);
+        assert!(cfg.active_preset_id.is_none());
     }
 }

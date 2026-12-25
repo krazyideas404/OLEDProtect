@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Global Ctrl+K command search catalog and renderer covering all 4 OLEDProtect v4.1 tabs,
-// 4 smart rule groups + on-demand Add App picker, and the Settings menu (Debug mode,
-// Windows integration, tray icon, Portable status, Reset Defaults).
+// Global Ctrl+K command search catalog and renderer covering all 6 OLEDProtect v0.5.2 tabs
+// (Protection, Exemptions, Apps & Rules, Filters, Presets, Live Activity) and Settings menu.
 
 use crate::components::glass_card::glass_section;
-use crate::components::tooltip::{build_tooltip, info_badge};
+use crate::components::tooltip::build_tooltip;
 use crate::shell::OLEDProtectShell;
-use crate::state::{ActiveInput, ModalKind, RuleCategory, TabId};
+use crate::state::{ActiveInput, AppRuleKind, ModalKind, RuleCategory, TabId};
 use crate::theme::ThemePalette;
 use crate::tokens;
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
@@ -33,6 +32,7 @@ pub struct SearchCatalogItem {
     pub keywords: &'static str,
     pub tab: TabId,
     pub rule_category: Option<RuleCategory>,
+    pub app_rule_filter: Option<AppRuleKind>,
     pub expand: Option<ExpandTarget>,
     pub opens_modal: Option<ModalKind>,
     pub opens_task_picker: bool,
@@ -45,10 +45,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Idle timer",
         subtitle: "Minimize windows automatically after inactivity (2m / 5m / 10m)",
-        explanation: "How long your PC must have zero genuine mouse, keyboard, controller, or exempt media activity before OLEDProtect minimizes open windows to prevent static burn-in. Default: 5 minutes.",
+        explanation: "How long your PC must have zero genuine mouse, keyboard, controller, or exempt media activity before OLEDProtect minimizes open windows. Default: 5 minutes.",
         keywords: "idleTimeoutSeconds timer minutes burn-in presets sweep 2m 5m 10m",
         tab: TabId::Protection,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -58,10 +59,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Auto-hide taskbar",
         subtitle: "Hide the Windows taskbar when your pointer leaves the screen edge",
-        explanation: "Hides static taskbar icons, Start button, and clock to prevent OLED burn-in along the bottom edge. In Installed mode, your original setting is backed up and restored when removed.",
+        explanation: "Hides static taskbar icons, Start button, and clock to prevent OLED burn-in along the bottom edge. Installed mode backs up and restores your original setting when removed.",
         keywords: "taskbar auto hide StuckRects3 SHAppBarMessage",
         tab: TabId::Protection,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -71,10 +73,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Check interval",
         subtitle: "How often OLEDProtect checks idle time and active exemptions",
-        explanation: "Controls how frequently OLEDProtect evaluates idle time, WASAPI audio, controllers, webcam, and microphone state. Default is 5 seconds (~0% CPU).",
+        explanation: "Controls how frequently the daemon evaluates idle time, audio, controllers, webcam, and microphone state. Default: 5 seconds (~0% CPU).",
         keywords: "pollIntervalSeconds timing cadence interval sweep",
         tab: TabId::Protection,
         rule_category: None,
+        app_rule_filter: None,
         expand: Some(ExpandTarget::Timing),
         opens_modal: None,
         opens_task_picker: false,
@@ -84,10 +87,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Re-minimize cooldown",
         subtitle: "Minimum wait before sweeping again if a popup appears while away",
-        explanation: "After minimizing open windows, OLEDProtect waits at least this many seconds before sweeping again if a notification or popup restores a window while you remain idle. Default: 60 seconds.",
+        explanation: "Minimum wait before running another sweep if a popup restores a window while idle. Taskbar flashes are cleared automatically on the next poll tick. Default: 60 seconds.",
         keywords: "recheckMinimizeCooldownSeconds popup cooldown timing",
         tab: TabId::Protection,
         rule_category: None,
+        app_rule_filter: None,
         expand: Some(ExpandTarget::Timing),
         opens_modal: None,
         opens_task_picker: false,
@@ -97,10 +101,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Minimize now",
         subtitle: "Run an OLED desktop sweep immediately to clear static windows",
-        explanation: "Minimizes eligible open windows right away (respecting your Never Minimize list) and clears flashing taskbar attention alerts.",
+        explanation: "Minimizes eligible open windows right away (respecting your Never minimize rules) and clears flashing taskbar attention alerts.",
         keywords: "minimize sweep clear desktop test now",
         tab: TabId::Protection,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -108,12 +113,13 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         visibility: CatalogVisibility::All,
     },
     SearchCatalogItem {
-        title: "Reset defaults",
-        subtitle: "Restore 5-minute idle timer, exemptions, and default app rules",
-        explanation: "Opens a confirmation dialog before restoring OLED-safe defaults (5-minute timer, Discord never blocks, music apps minimize). Reversible with Ctrl+Z.",
-        keywords: "reset defaults restore factory undo settings menu",
+        title: "Reset settings",
+        subtitle: "Restore default timers and toggles while keeping rules and presets",
+        explanation: "Resets application timers, toggles, and exemption settings to defaults while preserving your Apps & Rules, tags, filters, and presets. Reversible with Ctrl+Z.",
+        keywords: "reset defaults restore settings menu undo",
         tab: TabId::Protection,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: Some(ModalKind::ResetDefaults),
         opens_task_picker: false,
@@ -124,10 +130,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Fullscreen Direct3D games",
         subtitle: "Keep exclusive fullscreen Direct3D games open automatically",
-        explanation: "Queries Windows' SHQueryUserNotificationState API for exclusive fullscreen Direct3D games so OLEDProtect never minimizes your game during cutscenes or lobbies.",
+        explanation: "Pauses idle sweeps during exclusive fullscreen Direct3D games so cutscenes and lobbies never minimize.",
         keywords: "checkD3DFullscreen gaming fullscreen d3d directx",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -137,10 +144,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Xbox & XInput controllers",
         subtitle: "Detect Xbox and Steam Input gamepads with deadzone filtering",
-        explanation: "Monitors up to 4 connected XInput controllers with analog stick deadzone filtering so minor desk stick drift never defeats OLED protection.",
+        explanation: "Monitors up to 4 connected XInput controllers with analog stick deadzone filtering.",
         keywords: "checkGamepadInput xbox xinput controller gamepad steam gaming",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -150,10 +158,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "PlayStation & USB controllers",
         subtitle: "Detect DualSense, DualShock, Switch Pro, wheels, and flight sticks",
-        explanation: "Uses Windows multimedia joystick APIs (winmm.dll) with analog deadzone filtering to detect non-XInput controllers, steering wheels, and HOTAS sticks.",
+        explanation: "Uses Windows multimedia joystick APIs with deadzone filtering to detect non-XInput controllers.",
         keywords: "checkDirectInputControllers dualsense ps5 switch wheel hotas joystick gaming",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -163,10 +172,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Videos with sound",
         subtitle: "Pause while a visible video player or browser plays audible audio",
-        explanation: "Monitors Windows Core Audio (WASAPI) across active render endpoints. Paused or muted videos still minimize, while music apps and Discord never block.",
+        explanation: "Monitors Windows Core Audio across active render endpoints. Paused or muted videos still minimize, while music apps and Discord never block.",
         keywords: "checkAudioPlayback audio video wasapi youtube twitch netflix",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -176,10 +186,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Visible window required",
         subtitle: "Ignore audio from hidden or minimized background apps",
-        explanation: "When ON (recommended), an app producing sound only pauses OLED protection if it currently has a visible, non-minimized window on your screen.",
+        explanation: "Sound only pauses OLED protection if the app currently has a visible, non-minimized window on screen.",
         keywords: "requireVisibleWindowForAudio hidden minimized background audio",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -189,10 +200,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Active webcam",
         subtitle: "Pause while a video call or camera app uses your webcam",
-        explanation: "Reads Windows' CapabilityAccessManager ConsentStore to detect live webcam calls (Zoom, Teams, Google Meet). Apps in Never Block (like Discord) are ignored.",
+        explanation: "Detects live webcam calls (Zoom, Teams, Meet). Apps in Never block (like Discord) are ignored.",
         keywords: "checkWebcamActive webcam camera zoom teams meet call",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -202,10 +214,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Active microphone",
         subtitle: "Pause while a voice or video call uses your microphone",
-        explanation: "Detects live microphone usage while ignoring always-on audio routers (NVIDIA Broadcast, Krisp, Voicemeeter, Sonar, WaveLink) and Never Block apps.",
+        explanation: "Detects live microphone usage while ignoring virtual mic routers in Filters and Never block apps.",
         keywords: "checkMicrophoneActive microphone mic voice call",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -215,10 +228,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Screen recording & sharing",
         subtitle: "Pause while OBS or screen-sharing banners are active",
-        explanation: "Checks your Recording Apps list (OBS Studio, Streamlabs, XSplit, Loom) and visible screen-sharing indicator banners so active recordings stay undisturbed.",
+        explanation: "Checks Awake (running) recording apps and Screen-share windows in Filters so active recordings stay undisturbed.",
         keywords: "checkScreenRecordingAndSharing obs streamlabs capture recording share",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -228,10 +242,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Presentation mode",
         subtitle: "Pause while Windows Presentation Mode is active",
-        explanation: "Optional (OFF by default): defers minimization when Windows reports QUNS_PRESENTATION_MODE during slide presentations.",
+        explanation: "Optional (OFF by default): defers minimization during Windows Presentation Mode.",
         keywords: "checkPresentationMode presentation slides advanced signals",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: Some(ExpandTarget::AdvSignals),
         opens_modal: None,
         opens_task_picker: false,
@@ -241,10 +256,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Keep-awake requests",
         subtitle: "Honor apps holding Windows' display-required power flag",
-        explanation: "Optional (OFF by default): some browsers and launchers hold ES_DISPLAY_REQUIRED permanently even when idle, so leave OFF unless specifically needed.",
+        explanation: "Optional (OFF by default): honors ES_DISPLAY_REQUIRED power requests.",
         keywords: "checkDisplayRequired ES_DISPLAY_REQUIRED power awake advanced signals",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: Some(ExpandTarget::AdvSignals),
         opens_modal: None,
         opens_task_picker: false,
@@ -254,10 +270,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Silent fullscreen video",
         subtitle: "Keep fullscreen video players open even when paused or muted",
-        explanation: "When ON, apps in your Video Players list stay open while fullscreen even if silent. Leave OFF (default) so paused movies still protect your OLED screen.",
+        explanation: "Optional (OFF by default): keeps listed video players open while fullscreen even when silent.",
         keywords: "exemptFullscreenVideoPlayersWhenSilent muted paused silent vlc mpv advanced",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: Some(ExpandTarget::AdvSignals),
         opens_modal: None,
         opens_task_picker: false,
@@ -267,24 +284,26 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Audio sensitivity",
         subtitle: "Minimum audio peak level for active video detection",
-        explanation: "Controls the WASAPI peak meter threshold required to treat a visible window as actively playing video. Default (0.001) catches quiet dialogue while ignoring silent streams.",
+        explanation: "Controls the WASAPI peak threshold required to treat a visible window as playing video. Default: 0.001.",
         keywords: "audioPeakThreshold sensitivity threshold 0.0005 0.001 0.005 0.02 advanced",
         tab: TabId::Exemptions,
         rule_category: None,
+        app_rule_filter: None,
         expand: Some(ExpandTarget::AdvSignals),
         opens_modal: None,
         opens_task_picker: false,
         opens_settings_menu: false,
         visibility: CatalogVisibility::All,
     },
-    // ── Apps & Rules (4 Smart Groups + On-Demand Add App Picker) ────────────
+    // ── Apps & Rules (5 Exact Engine Rules + Add App Drawer) ────────────────
     SearchCatalogItem {
         title: "Add app (running apps & .exe)",
         subtitle: "Pick from currently running apps or browse for any .exe",
-        explanation: "Opens the on-demand Add App panel to assign any currently running app or browse for an .exe on disk, automatically resolving conflicting rules with Ctrl+Z undo.",
+        explanation: "Opens the Add App drawer to assign any running app or .exe to one of the 5 per-app rules.",
         keywords: "add app task picker pick running app browse exe assign process live",
         tab: TabId::AppsRules,
         rule_category: Some(RuleCategory::NeverBlock),
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: true,
@@ -292,25 +311,13 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         visibility: CatalogVisibility::All,
     },
     SearchCatalogItem {
-        title: "Never Block",
-        subtitle: "Allow Sleep: apps that never block OLED protection (e.g. Discord)",
-        explanation: "Apps in Allow Sleep / Never Block (like Discord) never prevent OLED auto-minimization across audio, microphone, webcam, or foreground checks.",
-        keywords: "allow sleep neverBlockProcesses discord chat block background",
-        tab: TabId::AppsRules,
-        rule_category: Some(RuleCategory::NeverBlock),
-        expand: None,
-        opens_modal: None,
-        opens_task_picker: false,
-        opens_settings_menu: false,
-        visibility: CatalogVisibility::All,
-    },
-    SearchCatalogItem {
-        title: "Music Apps",
-        subtitle: "Allow Sleep: music keeps playing while windows still minimize",
-        explanation: "Music players (Spotify, Cider, Apple Music, TIDAL, foobar2000) minimize on idle so static album art hides while audio keeps playing.",
-        keywords: "allow sleep ignoreAudioFromProcesses spotify cider music apple tidal foobar2000",
+        title: "Ignore audio",
+        subtitle: "Everything still minimizes while music keeps playing in the background",
+        explanation: "Music players (Spotify, Apple Music, Cider, foobar2000) minimize on idle while audio keeps playing.",
+        keywords: "ignoreAudioFromProcesses spotify cider music apple tidal foobar2000",
         tab: TabId::AppsRules,
         rule_category: Some(RuleCategory::MusicApps),
+        app_rule_filter: Some(AppRuleKind::IgnoreAudio),
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -318,12 +325,27 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         visibility: CatalogVisibility::All,
     },
     SearchCatalogItem {
-        title: "Recording Apps",
-        subtitle: "Keep Awake: keeps the screen awake while recording or streaming",
-        explanation: "Running capture studios (OBS Studio, Streamlabs, XSplit, Loom) keep your OLED screen awake while recording or broadcasting.",
-        keywords: "keep awake captureRecordingProcesses obs64 streamlabs loom xsplit",
+        title: "Never block",
+        subtitle: "Audio, mic, and webcam never stop the timer (e.g. Discord)",
+        explanation: "Apps like Discord never prevent OLED auto-minimization while voice calls stay connected.",
+        keywords: "neverBlockProcesses discord chat block background",
+        tab: TabId::AppsRules,
+        rule_category: Some(RuleCategory::NeverBlock),
+        app_rule_filter: Some(AppRuleKind::NeverBlock),
+        expand: None,
+        opens_modal: None,
+        opens_task_picker: false,
+        opens_settings_menu: false,
+        visibility: CatalogVisibility::All,
+    },
+    SearchCatalogItem {
+        title: "Awake (running)",
+        subtitle: "Pauses protection for your entire PC while open, even in the background",
+        explanation: "Recording and capture studios (OBS Studio, Streamlabs, Loom) keep your screen awake whenever running.",
+        keywords: "captureRecordingProcesses obs64 streamlabs loom xsplit keep awake running",
         tab: TabId::AppsRules,
         rule_category: Some(RuleCategory::RecordingApps),
+        app_rule_filter: Some(AppRuleKind::AwakeRunning),
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -331,64 +353,42 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         visibility: CatalogVisibility::All,
     },
     SearchCatalogItem {
-        title: "Never Minimize",
-        subtitle: "Keeps pinned windows visible during an OLED sweep",
-        explanation: "Listed apps are skipped during idle sweeps — useful for a reference window on a secondary non-OLED monitor.",
+        title: "Awake (focused)",
+        subtitle: "Pauses protection for your entire PC only while this is your front window",
+        explanation: "Pauses OLED auto-minimization only while the app is your active foreground window.",
+        keywords: "exemptForegroundProcesses foreground active focus keep awake focused",
+        tab: TabId::AppsRules,
+        rule_category: Some(RuleCategory::ExemptForeground),
+        app_rule_filter: Some(AppRuleKind::AwakeFocused),
+        expand: None,
+        opens_modal: None,
+        opens_task_picker: false,
+        opens_settings_menu: false,
+        visibility: CatalogVisibility::All,
+    },
+    SearchCatalogItem {
+        title: "Never minimize",
+        subtitle: "All other windows still minimize — only this app stays visible",
+        explanation: "Listed apps are skipped during idle sweeps while every other window minimizes and the taskbar hides.",
         keywords: "neverMinimizeProcesses keep visible exclude sweep pinned",
         tab: TabId::AppsRules,
         rule_category: Some(RuleCategory::NeverMinimize),
+        app_rule_filter: Some(AppRuleKind::NeverMinimize),
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
         opens_settings_menu: false,
         visibility: CatalogVisibility::All,
     },
+    // ── Filters (Dedicated Tab 4) ───────────────────────────────────────────
     SearchCatalogItem {
-        title: "Ignore Mic Apps",
-        subtitle: "Advanced: audio mixers/filters ignored by call detection",
-        explanation: "Always-on audio routers (NVIDIA Broadcast, Krisp, Voicemeeter, SteelSeries Sonar, WaveLink) ignored by microphone call detection.",
-        keywords: "advanced ignoreMicrophoneFromProcesses nvidia broadcast krisp voicemeeter wavelink sonar",
-        tab: TabId::AppsRules,
-        rule_category: Some(RuleCategory::IgnoreMicApps),
-        expand: None,
-        opens_modal: None,
-        opens_task_picker: false,
-        opens_settings_menu: false,
-        visibility: CatalogVisibility::All,
-    },
-    SearchCatalogItem {
-        title: "Always Exempt",
-        subtitle: "Keep Awake: pauses protection while focused in the foreground",
-        explanation: "Listed apps pause OLED auto-minimization whenever they are the active foreground window.",
-        keywords: "keep awake exemptForegroundProcesses foreground active focus",
-        tab: TabId::AppsRules,
-        rule_category: Some(RuleCategory::ExemptForeground),
-        expand: None,
-        opens_modal: None,
-        opens_task_picker: false,
-        opens_settings_menu: false,
-        visibility: CatalogVisibility::All,
-    },
-    SearchCatalogItem {
-        title: "Web Browsers",
-        subtitle: "Keep Awake: browsers checked for active video or music tabs",
-        explanation: "Recognized web browsers (Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Arc, Zen) inspected against Music Tab Titles.",
-        keywords: "keep awake browserProcesses chrome edge firefox brave opera vivaldi arc zen",
-        tab: TabId::AppsRules,
-        rule_category: Some(RuleCategory::Browsers),
-        expand: None,
-        opens_modal: None,
-        opens_task_picker: false,
-        opens_settings_menu: false,
-        visibility: CatalogVisibility::All,
-    },
-    SearchCatalogItem {
-        title: "Music Tab Titles",
-        subtitle: "Advanced: browser tab keywords treated as background music",
-        explanation: "Browser tabs whose title matches a saved keyword (Spotify, YouTube Music, Discord, SoundCloud) still minimize on idle.",
-        keywords: "advanced ignoreMusicBrowserTitlePatterns music tabs youtube music soundcloud tidal",
-        tab: TabId::AppsRules,
+        title: "Browser music tabs",
+        subtitle: "Browser tab titles treated as background music so OLED can sleep",
+        explanation: "Browsers stay awake for videos with sound, but tabs matching these music titles let your OLED sleep.",
+        keywords: "filters ignoreMusicBrowserTitlePatterns music tabs youtube music soundcloud spotify",
+        tab: TabId::Filters,
         rule_category: Some(RuleCategory::MusicBrowserTitles),
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -396,12 +396,13 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         visibility: CatalogVisibility::All,
     },
     SearchCatalogItem {
-        title: "Video Players",
-        subtitle: "Keep Awake: dedicated video players exempt during playback",
-        explanation: "Dedicated video players (VLC, mpv, Plex, Stremio, PotPlayer) recognized for video playback and silent fullscreen rules.",
-        keywords: "keep awake videoPlayerProcesses vlc mpv plex stremio potplayer kodi netflix",
-        tab: TabId::AppsRules,
-        rule_category: Some(RuleCategory::VideoPlayers),
+        title: "Recognized browsers",
+        subtitle: "Web browsers inspected against Browser music tabs",
+        explanation: "Browsers (Chrome, Edge, Firefox, Brave, Opera, Vivaldi, Arc, Zen) checked for music tab titles.",
+        keywords: "filters browserProcesses chrome edge firefox brave opera vivaldi arc zen",
+        tab: TabId::Filters,
+        rule_category: Some(RuleCategory::Browsers),
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -409,40 +410,86 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         visibility: CatalogVisibility::All,
     },
     SearchCatalogItem {
-        title: "Screen Share Titles",
-        subtitle: "Advanced: window title keywords indicating screen sharing",
-        explanation: "Visible window title phrases indicating an active Zoom or browser screen-sharing session so your stream stays open.",
-        keywords: "advanced screenShareWindowTitlePatterns zoom share banner meeting",
-        tab: TabId::AppsRules,
+        title: "Screen-share windows",
+        subtitle: "Window title phrases that pause sweeps while presenting or sharing",
+        explanation: "Visible window title phrases indicating active screen sharing so your stream stays open.",
+        keywords: "filters screenShareWindowTitlePatterns zoom share banner meeting presenting",
+        tab: TabId::Filters,
         rule_category: Some(RuleCategory::ScreenShareTitles),
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
         opens_settings_menu: false,
         visibility: CatalogVisibility::All,
     },
-    // ── Diagnostics (Live Telemetry) ────────────────────────────────────────
+    SearchCatalogItem {
+        title: "Virtual mic routers",
+        subtitle: "Always-on audio routers ignored by microphone call detection",
+        explanation: "Always-on audio utilities (NVIDIA Broadcast, Krisp, Voicemeeter, WaveLink, Sonar) ignored by mic call detection.",
+        keywords: "filters ignoreMicrophoneFromProcesses nvidia broadcast krisp voicemeeter wavelink sonar",
+        tab: TabId::Filters,
+        rule_category: Some(RuleCategory::IgnoreMicApps),
+        app_rule_filter: None,
+        expand: None,
+        opens_modal: None,
+        opens_task_picker: false,
+        opens_settings_menu: false,
+        visibility: CatalogVisibility::All,
+    },
+    SearchCatalogItem {
+        title: "Silent fullscreen video players",
+        subtitle: "Dedicated video players kept awake when fullscreen and muted",
+        explanation: "Video players (VLC, mpv, Plex, Stremio, PotPlayer) used when Silent fullscreen video is enabled under Exemptions.",
+        keywords: "filters videoPlayerProcesses vlc mpv plex stremio potplayer kodi netflix",
+        tab: TabId::Filters,
+        rule_category: Some(RuleCategory::VideoPlayers),
+        app_rule_filter: None,
+        expand: None,
+        opens_modal: None,
+        opens_task_picker: false,
+        opens_settings_menu: false,
+        visibility: CatalogVisibility::All,
+    },
+    // ── Presets (Dedicated Tab 5) ───────────────────────────────────────────
+    SearchCatalogItem {
+        title: "Presets",
+        subtitle: "Save, switch, or delete named Apps & Rules presets",
+        explanation: "Snapshot your current Apps & Rules and category tags into reusable presets and switch in one click.",
+        keywords: "presets default profile snapshot save apply switch rules",
+        tab: TabId::Presets,
+        rule_category: None,
+        app_rule_filter: None,
+        expand: None,
+        opens_modal: None,
+        opens_task_picker: false,
+        opens_settings_menu: false,
+        visibility: CatalogVisibility::All,
+    },
+    // ── Live Activity (Tab 6) ───────────────────────────────────────────────
     SearchCatalogItem {
         title: "Live activity monitor",
-        subtitle: "Real-time idle timer, exemption status, audio sessions, and windows",
-        explanation: "Inspect live idle countdown, filtered phantom HID packets, active exemptions, WASAPI audio sessions, and 0 MB GPU protection service status.",
-        keywords: "diagnostics live monitor telemetry raw input phantom vram shm ipc windows audio",
-        tab: TabId::Diagnostics,
+        subtitle: "Real-time idle timer, exemption status, audio streams, and windows",
+        explanation: "Inspect live idle countdown, active audio streams, visible windows, and 0 MB GPU protection service status.",
+        keywords: "live activity diagnostics monitor telemetry raw input vram shm ipc windows audio",
+        tab: TabId::LiveActivity,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
         opens_settings_menu: false,
         visibility: CatalogVisibility::All,
     },
-    // ── Settings Menu (Runtime, Windows Integration, Opt-In Debug Mode) ─────
+    // ── Settings Menu ───────────────────────────────────────────────────────
     SearchCatalogItem {
         title: "Show tray icon",
-        subtitle: "Settings menu: keep OLEDProtect's monitor icon in the system tray",
-        explanation: "Displays OLEDProtect's 0 MB GPU VRAM tray icon for quick pause, sweep, and Settings access (showTrayIcon).",
+        subtitle: "Settings menu: keep OLEDProtect's icon in the system tray",
+        explanation: "Displays OLEDProtect's 0 MB GPU VRAM tray icon for quick pause, sweep, and Settings access.",
         keywords: "showTrayIcon tray icon notification area system tray settings menu",
-        tab: TabId::Diagnostics,
+        tab: TabId::LiveActivity,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -452,10 +499,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Start with Windows",
         subtitle: "Settings menu: launch OLEDProtect automatically when you sign in",
-        explanation: "Registers a clean per-user Windows Task Scheduler logon task (OLEDProtect_AutoStart) via native COM ITaskService — zero admin rights and zero HKLM or HKCU\\Run registry writes.",
+        explanation: "Registers a per-user Windows Task Scheduler logon task (OLEDProtect_AutoStart) via native COM ITaskService.",
         keywords: "startup boot logon task scheduler autostart windows settings menu",
-        tab: TabId::Diagnostics,
+        tab: TabId::LiveActivity,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -465,10 +513,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Uninstall OLEDProtect",
         subtitle: "Settings menu: stop protection, restore taskbar, and remove installed files",
-        explanation: "Opens a confirmation dialog before launching clean uninstall: stops the daemon, removes OLEDProtect_AutoStart, restores your backed-up taskbar setting, and deletes all installed files.",
+        explanation: "Stops the daemon, removes OLEDProtect_AutoStart, restores your original taskbar setting, and deletes installed files.",
         keywords: "uninstall remove clean delete localappdata restore taskbar settings menu",
-        tab: TabId::Diagnostics,
+        tab: TabId::LiveActivity,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: Some(ModalKind::Uninstall),
         opens_task_picker: false,
@@ -478,10 +527,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Portable mode",
         subtitle: "Settings menu: running standalone without changing Windows settings",
-        explanation: "OLEDProtect Portable runs in an isolated namespace with zero registry writes, zero Task Scheduler entries, and zero Start Menu changes.",
+        explanation: "OLEDProtect Portable runs in an isolated namespace with zero registry, Task Scheduler, or Start Menu changes.",
         keywords: "portable standalone zero install usb isolated settings menu",
-        tab: TabId::Diagnostics,
+        tab: TabId::LiveActivity,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -491,10 +541,11 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Debug mode & logs",
         subtitle: "Settings menu: opt-in diagnostic logging (--debug CLI or toggle)",
-        explanation: "Zero logs are written by default. Open the Settings menu to enable Debug mode, adjust max log size, or open an existing oledprotect-debug.log.",
+        explanation: "Zero logs are written by default. Open Settings to enable Debug mode or open an existing oledprotect-debug.log.",
         keywords: "debug --debug logEnabled maxLogSizeKB logging oledprotect-debug.log open debug log settings menu",
-        tab: TabId::Diagnostics,
+        tab: TabId::LiveActivity,
         rule_category: None,
+        app_rule_filter: None,
         expand: None,
         opens_modal: None,
         opens_task_picker: false,
@@ -570,7 +621,7 @@ pub fn render_search_results(
                     div()
                         .text_xs()
                         .text_color(palette.text_tertiary)
-                        .child("Try searching for \"idle\", \"taskbar\", \"Discord\", \"add app\", \"controller\", \"webcam\", or \"debug\"."),
+                        .child("Try searching for \"idle\", \"taskbar\", \"Discord\", \"preset\", \"filter\", \"controller\", or \"debug\"."),
                 )
                 .into_any_element(),
         );
@@ -578,7 +629,7 @@ pub fn render_search_results(
         let p_copy = *palette;
         for (idx, item) in matches.into_iter().enumerate() {
             let item_tab = item.tab;
-            let item_cat = item.rule_category;
+            let item_rule_filter = item.app_rule_filter;
             let item_expand = item.expand;
             let item_modal = item.opens_modal;
             let opens_picker = item.opens_task_picker;
@@ -586,9 +637,7 @@ pub fn render_search_results(
             let title = item.title;
             let explanation = item.explanation;
             let tab_badge = if opens_settings {
-                "Settings menu".to_string()
-            } else if let Some(cat) = item_cat {
-                format!("{} · {}", cat.group().label(), cat.label())
+                "Settings".to_string()
             } else {
                 item_tab.label().to_string()
             };
@@ -608,11 +657,6 @@ pub fn render_search_results(
                     .cursor_pointer()
                     .hover(move |s| s.bg(p_copy.bg_row_hover))
                     .tooltip(build_tooltip(title, explanation, p_copy))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(title.to_uppercase(), explanation, cx);
-                        }
-                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.global_search.clear();
                         this.active_input = ActiveInput::None;
@@ -626,10 +670,9 @@ pub fn render_search_results(
                             this.settings_menu_open = false;
                             this.active_tab = item_tab;
                         }
-                        if let Some(cat) = item_cat {
-                            this.active_rule_group = cat.group();
-                            this.active_rule_cat = cat;
-                            this.rule_filter.clear();
+                        if let Some(rf) = item_rule_filter {
+                            this.app_rule_filter = Some(rf);
+                            this.app_scope = crate::state::AppScope::All;
                         }
                         if opens_picker {
                             this.open_add_app_picker(window, cx);
@@ -643,7 +686,7 @@ pub fn render_search_results(
                         if let Some(modal) = item_modal {
                             this.active_modal = Some(modal);
                         }
-                        this.set_hover(title.to_uppercase(), explanation, cx);
+                        cx.notify();
                     }))
                     .child(
                         div()
@@ -654,18 +697,11 @@ pub fn render_search_results(
                             .flex_1()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(info_badge(p_copy)),
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(title),
                             )
                             .child(
                                 div()
@@ -685,7 +721,7 @@ pub fn render_search_results(
                             .border_color(palette.accent_border)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.accent)
+                            .text_color(palette.live_accent)
                             .flex_shrink_0()
                             .child(tab_badge),
                     )
@@ -694,7 +730,21 @@ pub fn render_search_results(
         }
     }
 
-    glass_section(&header, palette, rows)
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(
+            div()
+                .font_family(tokens::FONT_DISPLAY)
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child("Search settings"),
+        )
+        .child(glass_section(&header, palette, rows))
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -733,16 +783,14 @@ mod tests {
             "discord",
             "spotify",
             "obs",
-            "task picker",
             "add app",
-            "allow sleep",
-            "keep awake",
             "browse",
-            "diagnostics",
+            "filters",
+            "presets",
+            "live activity",
             "tray",
             "debug",
             "--debug",
-            "settings menu",
             "reset",
         ] {
             assert!(
@@ -751,7 +799,6 @@ mod tests {
             );
         }
 
-        // Settings menu routes Debug mode, Startup (Installed), and Portable status cleanly
         assert!(
             search_catalog_for_mode("debug", false)
                 .iter()
@@ -768,7 +815,6 @@ mod tests {
                 .any(|item| item.opens_settings_menu)
         );
 
-        // Mode-specific visibility
         assert!(!search_catalog_for_mode("startup", false).is_empty());
         assert!(search_catalog_for_mode("startup", true).is_empty());
         assert!(!search_catalog_for_mode("uninstall", false).is_empty());
@@ -776,7 +822,6 @@ mod tests {
         assert!(!search_catalog_for_mode("portable", true).is_empty());
         assert!(search_catalog_for_mode("portable", false).is_empty());
 
-        // Zero hits for legacy removed brand, log name, or surface material tokens
         for forbidden in [
             concat!("Still", "Guard"),
             concat!("oled_protect", ".log"),

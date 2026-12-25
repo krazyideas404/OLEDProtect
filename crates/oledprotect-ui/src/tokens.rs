@@ -21,9 +21,12 @@ pub const CAPTION_BTN_W: Pixels = px(46.0);
 pub const RAIL_COLLAPSED_W: Pixels = px(64.0);
 pub const RAIL_EXPANDED_W: Pixels = px(196.0);
 pub const RAIL_ICON_BTN: Pixels = px(40.0);
-pub const SETTINGS_MENU_W: Pixels = px(380.0);
+pub const SETTINGS_MENU_W: Pixels = px(320.0);
+pub const ADD_DRAWER_W: Pixels = px(320.0);
+pub const RULE_BTN_W: Pixels = px(144.0);
+pub const STAGE_MAX_W: Pixels = px(896.0);
 pub const INSPECTOR_DOCK_MIN_H: Pixels = px(38.0);
-pub const FLOATING_DOCK_CLEARANCE: Pixels = px(96.0);
+pub const FLOATING_DOCK_CLEARANCE: Pixels = px(84.0);
 
 // Optical vector icon sizes
 pub const ICON_SM: f32 = 16.0;

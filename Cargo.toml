@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.0"
+version = "0.5.2"
 edition = "2024"
 authors = ["Satheesh Kumar Sekar"]
 license = "LicenseRef-MITNC-1.0"

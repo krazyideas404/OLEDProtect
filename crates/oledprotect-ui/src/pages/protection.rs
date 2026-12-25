@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Tab 1: Protection — Calm Live OLED Guard Hero, unified Idle Timer card with inline compact
-// presets (2m / 5m / 10m), Auto-Hide Taskbar toggle, and collapsed Timing advanced drawer.
+// Tab 1: Protection — Minimal OLED Guard Hero, unified Idle Timer card with 2m/5m/10m presets,
+// Auto-Hide Taskbar toggle, and collapsed Timing drawer (all explanations strictly on 10s hover).
 
-use crate::components::glass_card::{glass_card, glass_section, hairline_divider, status_pill};
+use crate::components::glass_card::{glass_card, glass_section, hairline_divider};
 use crate::components::segmented::render_preset_pills;
 use crate::components::slider::render_glass_slider;
-use crate::components::tooltip::{build_tooltip, build_tooltip_owned, info_badge};
+use crate::components::toggle::render_toggle_switch;
+use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
 use crate::icons::{self, IconKind};
 use crate::shell::{OLEDProtectShell, format_mm_ss};
 use crate::theme::ThemePalette;
 use crate::tokens;
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, relative};
-use oledprotect_core::platform;
+use gpui::{
+    AnyElement, Context, FontWeight, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px,
+    relative,
+};
 
 const IDLE_PRESET_MINS: [u32; 3] = [2, 5, 10];
 
@@ -22,8 +25,8 @@ pub fn render_protection_page(
 ) -> AnyElement {
     let p = *palette;
 
-    // ── 1. Calm Live OLED Guard Hero Card ───────────────────────────────────
-    let idle_secs = shell.effective_idle_secs();
+    // ── 1. Minimal Live Guarding Hero Card ──────────────────────────────────
+    let idle_secs = shell.smooth_idle_secs();
     let timeout_u = shell.config.idle_timeout_seconds.max(10);
     let timeout_f = f64::from(timeout_u);
     let progress_ratio = (idle_secs / timeout_f).clamp(0.0, 1.0) as f32;
@@ -31,55 +34,16 @@ pub fn render_protection_page(
     let is_exempt = shell.telemetry.report.exempt;
     let paused_or_exempt = is_paused || is_exempt;
 
-    let (hero_state_title, hero_state_sub, badge_label, badge_fg, badge_bg, badge_border) =
-        if is_paused {
-            (
-                "Protection paused",
-                "Windows stay open until you resume or the 1-hour pause ends.",
-                "Paused",
-                p.warning,
-                p.warning_soft,
-                p.warning_border,
-            )
-        } else if is_exempt {
-            let reason = shell
-                .telemetry
-                .report
-                .reasons
-                .first()
-                .map(String::as_str)
-                .unwrap_or("Active media or session");
-            (
-                "Exemption active",
-                reason,
-                "Exempt",
-                p.warning,
-                p.warning_soft,
-                p.warning_border,
-            )
-        } else {
-            (
-                "OLED protection active",
-                "Watching for idle time before clearing static windows.",
-                "Guarding",
-                p.accent,
-                p.accent_soft,
-                p.accent_border,
-            )
-        };
-
-    let phantoms = shell.effective_phantom_count();
-    let raw_active = shell.telemetry.daemon_connected || platform::is_raw_input_tracker_active();
-    let signal_note = if !raw_active {
-        "OS idle timer".to_string()
-    } else if phantoms > 0 {
-        format!("{phantoms} jitter filtered")
+    let (state_label, dot_col) = if is_paused {
+        ("Paused", p.warning)
+    } else if is_exempt {
+        ("Exempt", p.warning)
     } else {
-        "Raw input clean".to_string()
+        ("Guarding", p.live_accent)
     };
 
-    let hero_tip_title = "Live OLED Protection";
-    let hero_tip_body = "Tracks genuine mouse and keyboard input via Win32 Raw Input (filtering phantom 0-pixel USB/HID resets) and sweeps eligible windows once your idle timer completes.";
+    let hero_tip_title = "OLED Protection";
+    let hero_tip_body = "Monitors genuine mouse and keyboard activity via Win32 Raw Input (filtering phantom USB/HID jitter) and sweeps eligible windows once your idle timer completes.";
     let pause_title = if is_paused {
         "Resume protection"
     } else {
@@ -88,12 +52,11 @@ pub fn render_protection_page(
     let pause_body = if is_paused {
         "Resume automatic OLED idle window minimization immediately."
     } else {
-        "Temporarily pause idle window minimization for 1 hour across Settings and the background tray daemon."
+        "Temporarily pause idle window minimization for 1 hour."
     };
     let sweep_title = "Minimize now";
-    let sweep_body = "Immediately minimize eligible open windows (respecting your Never Minimize list) and clear flashing taskbar alerts.";
+    let sweep_body = "Immediately minimize eligible open windows (respecting your Never minimize rules) and clear flashing taskbar alerts.";
 
-    let win_count = shell.telemetry.report.visible_windows.len();
     let hero_card = div()
         .id("protection-hero-card")
         .w_full()
@@ -101,16 +64,11 @@ pub fn render_protection_page(
         .bg(p.bg_surface)
         .border_1()
         .border_color(p.border_whisper)
-        .p(px(20.0))
+        .p(px(18.0))
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(14.0))
         .tooltip(build_tooltip(hero_tip_title, hero_tip_body, p))
-        .on_hover(cx.listener(move |this, hovered, _, cx| {
-            if *hovered {
-                this.set_hover(hero_tip_title.to_uppercase(), hero_tip_body, cx);
-            }
-        }))
         .child(
             div()
                 .flex()
@@ -120,38 +78,39 @@ pub fn render_protection_page(
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(6.0))
+                        .items_center()
+                        .gap(px(10.0))
                         .min_w_0()
-                        .flex_1()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(status_pill(badge_label, badge_fg, badge_bg, badge_border))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_tertiary)
-                                        .whitespace_nowrap()
-                                        .child(signal_note),
-                                ),
+                                .w(px(7.5))
+                                .h(px(7.5))
+                                .rounded_full()
+                                .bg(dot_col)
+                                .flex_shrink_0(),
                         )
                         .child(
                             div()
                                 .font_family(tokens::FONT_DISPLAY)
-                                .text_lg()
+                                .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(hero_state_title),
+                                .text_color(if paused_or_exempt {
+                                    p.warning
+                                } else {
+                                    p.text_primary
+                                })
+                                .child(state_label),
                         )
                         .child(
                             div()
+                                .font_family(tokens::FONT_MONO)
                                 .text_xs()
                                 .text_color(p.text_secondary)
-                                .truncate()
-                                .child(hero_state_sub.to_string()),
+                                .child(format!(
+                                    "{} / {}",
+                                    format_mm_ss(idle_secs as u32),
+                                    format_mm_ss(timeout_u)
+                                )),
                         ),
                 )
                 .child(
@@ -163,7 +122,7 @@ pub fn render_protection_page(
                         .child(
                             div()
                                 .id("hero-pause-cta")
-                                .h(px(32.0))
+                                .h(px(30.0))
                                 .px(px(12.0))
                                 .rounded(tokens::RADIUS_CONTROL)
                                 .bg(if is_paused {
@@ -179,7 +138,7 @@ pub fn render_protection_page(
                                 })
                                 .flex()
                                 .items_center()
-                                .gap(px(7.0))
+                                .gap(px(6.0))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if is_paused { p.warning } else { p.text_primary })
@@ -189,11 +148,6 @@ pub fn render_protection_page(
                                     s.bg(p.bg_control_hover).border_color(p.border_strong)
                                 })
                                 .tooltip(build_tooltip(pause_title, pause_body, p))
-                                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                    if *hovered {
-                                        this.set_hover(pause_title.to_uppercase(), pause_body, cx);
-                                    }
-                                }))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_pause(cx);
                                 }))
@@ -206,92 +160,53 @@ pub fn render_protection_page(
                         .child(
                             div()
                                 .id("hero-sweep-cta")
-                                .h(px(32.0))
-                                .px(px(13.0))
+                                .h(px(30.0))
+                                .px(px(12.0))
                                 .rounded(tokens::RADIUS_CONTROL)
-                                .bg(p.accent)
+                                .bg(p.cta_primary_bg)
                                 .flex()
                                 .items_center()
-                                .gap(px(7.0))
+                                .gap(px(6.0))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_on_accent)
+                                .text_color(p.cta_primary_text)
                                 .whitespace_nowrap()
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(p.accent_hover))
+                                .hover(move |s| s.bg(p.cta_primary_hover))
                                 .tooltip(build_tooltip(sweep_title, sweep_body, p))
-                                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                    if *hovered {
-                                        this.set_hover(sweep_title.to_uppercase(), sweep_body, cx);
-                                    }
-                                }))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_sweep(cx);
                                 }))
-                                .child(icons::sweep_icon(p.text_on_accent))
+                                .child(icons::sweep_icon(p.cta_primary_text))
                                 .child("Minimize now"),
                         ),
                 ),
         )
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
+                .w_full()
+                .h(tokens::HAIRLINE_PROGRESS_H)
+                .rounded_full()
+                .bg(p.slider_track)
+                .overflow_hidden()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().text_color(p.text_tertiary).child(format!(
-                            "{win_count} open window{} · Taskbar {}",
-                            if win_count == 1 { "" } else { "s" },
-                            if shell.taskbar_auto_hide {
-                                "auto-hidden"
-                            } else {
-                                "visible"
-                            }
-                        )))
-                        .child(
-                            div()
-                                .font_family(tokens::FONT_MONO)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if paused_or_exempt {
-                                    p.warning
-                                } else {
-                                    p.text_secondary
-                                })
-                                .child(format!(
-                                    "{} / {}",
-                                    format_mm_ss(idle_secs as u32),
-                                    format_mm_ss(timeout_u)
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(tokens::HAIRLINE_PROGRESS_H)
+                        .h_full()
+                        .w(relative(progress_ratio))
                         .rounded_full()
-                        .bg(p.slider_track)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(progress_ratio))
-                                .rounded_full()
-                                .bg(if paused_or_exempt {
-                                    p.warning
-                                } else {
-                                    p.accent
-                                }),
-                        ),
+                        .when(paused_or_exempt, |d| d.bg(p.warning))
+                        .when(!paused_or_exempt, |d| {
+                            d.bg(linear_gradient(
+                                90.0,
+                                linear_color_stop(Hsla::from(p.live_bar_start), 0.0),
+                                linear_color_stop(Hsla::from(p.live_bar_end), 1.0),
+                            ))
+                        }),
                 ),
         )
         .into_any_element();
 
-    // ── 2. Cohesive Idle Timer Row (Inline Compact Presets + Precision Slider) ──
+    // ── 2. Screen Protection Card (Minimal on screen, explanations strictly on hover) ──
     let idle_mins = (f64::from(shell.config.idle_timeout_seconds) / 60.0)
         .round()
         .clamp(1.0, 120.0) as u32;
@@ -299,8 +214,7 @@ pub fn render_protection_page(
     let selected_preset = IDLE_PRESET_MINS.iter().position(|&m| m == idle_mins);
 
     let idle_title = "Idle timer";
-    let idle_sub = "Minimize open windows after this many minutes away.";
-    let idle_tip = "How long your PC must have zero genuine mouse, keyboard, controller, or exempt media activity before OLEDProtect minimizes open windows to prevent static burn-in. Default: 5 minutes.";
+    let idle_tip = "Minimize open windows after this many minutes with no genuine mouse, keyboard, controller, or exempt media activity. Default: 5 minutes.";
     let idle_value_label = if idle_mins == 1 {
         "1 min".to_string()
     } else {
@@ -310,11 +224,11 @@ pub fn render_protection_page(
     let idle_preset_options: &[(&str, &str)] = &[
         (
             "2m",
-            "2 min — Fast burn-in protection; clears static windows after 2 minutes of inactivity.",
+            "2 min — Faster OLED protection; clears static windows after 2 minutes of inactivity.",
         ),
         (
             "5m",
-            "5 min (Recommended) — Balanced OLED default; protects your display without interrupting short breaks.",
+            "5 min (Recommended) — Balanced default; protects your display without interrupting short breaks.",
         ),
         (
             "10m",
@@ -334,11 +248,6 @@ pub fn render_protection_page(
         .gap(px(12.0))
         .hover(move |s| s.bg(p.bg_row_hover))
         .tooltip(build_tooltip(idle_title, idle_tip, p))
-        .on_hover(cx.listener(move |this, hovered, _, cx| {
-            if *hovered {
-                this.set_hover(idle_title.to_uppercase(), idle_tip, cx);
-            }
-        }))
         .child(
             div()
                 .flex()
@@ -347,26 +256,10 @@ pub fn render_protection_page(
                 .gap(px(12.0))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(idle_title),
-                                )
-                                .child(info_badge(p)),
-                        )
-                        .child(div().text_xs().text_color(p.text_secondary).child(idle_sub)),
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(idle_title),
                 )
                 .child(
                     div()
@@ -432,15 +325,10 @@ pub fn render_protection_page(
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_subtle))
                         .tooltip(build_tooltip_owned(
-                            "Decrease Idle timer".to_string(),
+                            "Decrease idle timer".to_string(),
                             idle_tip.to_string(),
                             p,
                         ))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.set_hover(idle_title.to_uppercase(), idle_tip, cx);
-                            }
-                        }))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let next = (this.config.idle_timeout_seconds / 60)
                                 .saturating_sub(1)
@@ -491,15 +379,10 @@ pub fn render_protection_page(
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_subtle))
                         .tooltip(build_tooltip_owned(
-                            "Increase Idle timer".to_string(),
+                            "Increase idle timer".to_string(),
                             idle_tip.to_string(),
                             p,
                         ))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.set_hover(idle_title.to_uppercase(), idle_tip, cx);
-                            }
-                        }))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let next = ((this.config.idle_timeout_seconds / 60) + 1).min(120);
                             this.commit_config_change(
@@ -513,18 +396,33 @@ pub fn render_protection_page(
         )
         .into_any_element();
 
-    let taskbar_row = shell.render_toggle_row(
-        "toggle-taskbar-autohide",
-        "Auto-hide taskbar",
-        "Hide the Windows taskbar when your pointer moves away.",
-        "Hides static taskbar icons, Start button, and clock — the #1 source of OLED monitor burn-in. Installed mode backs up your original setting and restores it cleanly on uninstall.",
-        shell.taskbar_auto_hide,
-        palette,
-        |this, _win, cx| {
+    let taskbar_tip = "Hides static Windows taskbar icons, Start button, and clock when your pointer moves away. Installed mode backs up your original setting and restores it cleanly on uninstall.";
+    let taskbar_row = div()
+        .id("toggle-taskbar-autohide")
+        .mx(px(6.0))
+        .my(px(2.0))
+        .px(px(12.0))
+        .py(px(12.0))
+        .rounded(tokens::RADIUS_CONTROL)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(14.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.bg_row_hover))
+        .tooltip(build_tooltip("Auto-hide taskbar", taskbar_tip, p))
+        .on_click(cx.listener(|this, _, _, cx| {
             this.toggle_taskbar(cx);
-        },
-        cx,
-    );
+        }))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child("Auto-hide taskbar"),
+        )
+        .child(render_toggle_switch(shell.taskbar_auto_hide, palette))
+        .into_any_element();
 
     let protection_section = glass_section(
         "Screen protection",
@@ -544,8 +442,8 @@ pub fn render_protection_page(
     let timing_header = shell.render_expander_header(
         "expander-timing-header",
         "Timing",
-        format!("{poll}s poll · {cooldown}s cooldown"),
-        "Fine-tune how often OLEDProtect checks idle sensors (pollIntervalSeconds) and how long it waits before re-sweeping a popup while away (recheckMinimizeCooldownSeconds).",
+        format!("{poll}s · {cooldown}s"),
+        "Adjust how often OLEDProtect checks idle sensors and how long it waits before re-sweeping if a popup appears while away.",
         shell.expand_timing,
         palette,
         |this, cx| {
@@ -558,11 +456,10 @@ pub fn render_protection_page(
     let mut timing_children: Vec<AnyElement> = vec![timing_header];
     if shell.expand_timing {
         timing_children.push(hairline_divider(palette));
-        timing_children.push(shell.render_slider_row(
+        timing_children.push(shell.render_compact_slider_row(
             "slider-poll-interval",
             "Check interval",
-            "How often OLEDProtect checks idle time and exemptions.",
-            "Controls how frequently the background daemon evaluates idle time, WASAPI audio, controllers, webcam, and microphone state (pollIntervalSeconds). Default: 5 seconds (~0% CPU).",
+            "How often the background daemon evaluates idle time, audio, controllers, webcam, and microphone state. Default: 5 seconds (~0% CPU).",
             format!("{poll} sec"),
             poll_ratio,
             shell.poll_slider_bounds.clone(),
@@ -603,11 +500,10 @@ pub fn render_protection_page(
             cx,
         ));
         timing_children.push(hairline_divider(palette));
-        timing_children.push(shell.render_slider_row(
+        timing_children.push(shell.render_compact_slider_row(
             "slider-remin-cooldown",
             "Re-minimize cooldown",
-            "Wait before sweeping again if a popup appears while idle.",
-            "After sweeping your desktop, OLEDProtect waits at least this many seconds before running another sweep if a notification or popup restores a window (recheckMinimizeCooldownSeconds). Default: 60 seconds.",
+            "Minimum wait before running another sweep if a popup restores a window while you remain idle. Taskbar flashes are cleared automatically on the next poll tick. Default: 60 seconds.",
             format!("{cooldown} sec"),
             cooldown_ratio,
             shell.cooldown_slider_bounds.clone(),
@@ -660,7 +556,15 @@ pub fn render_protection_page(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(16.0))
+        .child(
+            div()
+                .font_family(tokens::FONT_DISPLAY)
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child("Protection"),
+        )
         .child(hero_card)
         .child(protection_section)
         .child(timing_drawer)

@@ -3,12 +3,10 @@
 
 use crate::components::checkbox::render_checkbox;
 use crate::components::glass_card::{glass_card, status_pill};
-use crate::components::inspector_dock::render_inspector_dock;
 use crate::components::modal::render_confirm_modal;
 use crate::components::segmented::render_segmented_bar;
 use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
 use crate::icons;
-use crate::state::HoverInfo;
 use crate::theme::ThemePalette;
 use crate::tokens;
 use gpui::{
@@ -134,8 +132,6 @@ pub struct SetupWizard {
     in_progress: bool,
     error_message: Option<String>,
     installed_exe_result: Option<PathBuf>,
-
-    hover: HoverInfo,
 }
 
 impl SetupWizard {
@@ -162,19 +158,6 @@ impl SetupWizard {
             WizardStage::UninstallConfirm
         } else {
             WizardStage::Mode
-        };
-
-        let hover = HoverInfo {
-            title: if force_uninstall {
-                "OLEDPROTECT UNINSTALL".into()
-            } else {
-                "OLEDPROTECT SETUP".into()
-            },
-            body: if force_uninstall {
-                "Hover any option to see what will be restored or removed. No administrator prompt is required.".into()
-            } else {
-                "Hover any option to inspect folders, startup tasks, and Windows integration details.".into()
-            },
         };
 
         // Detect existing installation off the GPUI thread so first frame paints immediately.
@@ -223,7 +206,6 @@ impl SetupWizard {
             in_progress: false,
             error_message: None,
             installed_exe_result: None,
-            hover,
         }
     }
 
@@ -234,27 +216,19 @@ impl SetupWizard {
     }
 
     fn on_component_hover(
-        title: &'static str,
-        body: &'static str,
+        _title: &'static str,
+        _body: &'static str,
         _window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
-        Self::with_wizard(cx, |this, cx| {
-            this.set_hover(title.to_uppercase(), body, cx);
-        });
     }
 
     fn set_hover(
         &mut self,
-        title: impl Into<SharedString>,
-        body: impl Into<SharedString>,
-        cx: &mut Context<Self>,
+        _title: impl Into<SharedString>,
+        _body: impl Into<SharedString>,
+        _cx: &mut Context<Self>,
     ) {
-        self.hover = HoverInfo {
-            title: title.into(),
-            body: body.into(),
-        };
-        cx.notify();
     }
 
     fn is_close_locked(&self) -> bool {
@@ -893,23 +867,7 @@ impl SetupWizard {
                     .gap(px(8.0))
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(icons::brand_emblem(
-                        if destructive {
-                            palette.danger
-                        } else {
-                            palette.accent
-                        },
-                        if destructive {
-                            palette.danger_soft
-                        } else {
-                            palette.accent_soft
-                        },
-                        if destructive {
-                            palette.danger_border
-                        } else {
-                            palette.accent_border
-                        },
-                    ))
+                    .child(icons::brand_logo(20.0))
                     .child(
                         div()
                             .text_xs()
@@ -2874,8 +2832,6 @@ impl Render for SetupWizard {
                             .child(self.render_footer(&palette, cx)),
                     ),
             )
-            // Shared non-truncated Hover Inspector Dock
-            .child(render_inspector_dock(&self.hover, &palette))
             .when_some(modal_overlay, |d, modal| d.child(modal))
     }
 }
