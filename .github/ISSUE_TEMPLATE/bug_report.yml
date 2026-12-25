@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in OLEDProtect.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please fill in the details below so we can reproduce and fix it quickly.
+        **Do not include personal emails, usernames, or private file paths in logs.**
+
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Distribution / Mode
+      options:
+        - Installed (OLEDProtect-Setup.exe)
+        - Portable (OLEDProtect-Portable.exe)
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: OLEDProtect Version
+      placeholder: e.g. v4.0.0
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Build
+      placeholder: e.g. Windows 11 24H2 (26100.x)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch OLEDProtect...
+        2. Open Settings -> ...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug Log Output (Optional)
+      description: If reproduced with `--debug` or Debug Mode enabled, paste relevant sanitized lines here.
+      render: text
