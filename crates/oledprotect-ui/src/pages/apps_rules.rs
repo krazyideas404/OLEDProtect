@@ -1,23 +1,37 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Tab 3: Apps & Rules — 10-Category Master-Detail Split with Live Task Picker,
-// native off-thread Browse .exe… dialog, clean conflict resolution, and manual fallback.
+// Tab 3: Apps & Rules — 4 smart rule groups (Allow Sleep, Keep Awake, Never Minimize, Advanced)
+// with an on-demand Add App panel (running apps, off-thread Browse .exe…, manual fallback).
+// Running apps are NEVER listed permanently — only after the user clicks `+ Add app`.
 
-use crate::components::checkbox::render_checkbox;
 use crate::components::glass_card::{glass_card, running_pill, status_pill};
-use crate::components::tooltip::{build_tooltip, build_tooltip_owned, info_badge};
+use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
+use crate::icons;
 use crate::shell::{OLEDProtectShell, format_with_caret};
-use crate::state::{ActiveInput, RuleCategory};
+use crate::state::{ActiveInput, RuleCategory, RuleGroup};
 use crate::theme::ThemePalette;
 use crate::tokens;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, Rgba, SharedString, Window, div, prelude::*, px};
 use oledprotect_core::config::clean_process_name;
 use std::collections::HashSet;
 
+/// Rows shown in the running-apps list of the Add App panel before asking to narrow the search.
+const MAX_PICKER_ROWS: usize = 8;
+/// Show the saved-rules filter only when the list is long enough to need it.
+const FILTER_MIN_ROWS: usize = 8;
+
 struct RuleRowItem {
+    cat: RuleCategory,
     value: String,
     running_title: Option<String>,
     has_audio: bool,
     is_running: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnKind {
+    Primary,
+    Secondary,
+    Warning,
 }
 
 fn cat_slug(cat: RuleCategory) -> &'static str {
@@ -42,12 +56,193 @@ fn add_placeholder_for(cat: RuleCategory) -> &'static str {
         RuleCategory::RecordingApps => "Type recording app .exe (e.g. obs64, Loom)...",
         RuleCategory::NeverMinimize => "Type .exe to keep visible during sweeps...",
         RuleCategory::IgnoreMicApps => "Type mic utility .exe (e.g. Krisp, WaveLink)...",
-        RuleCategory::ExemptForeground => "Type .exe to always exempt when focused...",
+        RuleCategory::ExemptForeground => "Type .exe to keep awake when focused...",
         RuleCategory::Browsers => "Type browser .exe (e.g. chrome, zen)...",
         RuleCategory::MusicBrowserTitles => "Add music tab keyword (e.g. SoundCloud)...",
         RuleCategory::VideoPlayers => "Type video player .exe (e.g. vlc, mpv, Plex)...",
         RuleCategory::ScreenShareTitles => "Add screen-share window title keyword...",
     }
+}
+
+/// Foreground / soft background / border colors for a group's behavior tag.
+fn tag_colors(group: RuleGroup, p: &ThemePalette) -> (Rgba, Rgba, Rgba) {
+    match group {
+        RuleGroup::AllowSleep => (p.info, p.info_soft, p.info_border),
+        RuleGroup::KeepAwake => (p.accent, p.accent_soft, p.accent_border),
+        RuleGroup::NeverMinimize => (p.warning, p.warning_soft, p.warning_border),
+        RuleGroup::Advanced => (p.text_secondary, p.bg_control, p.border_subtle),
+    }
+}
+
+fn tag_pill(label: &'static str, colors: (Rgba, Rgba, Rgba)) -> AnyElement {
+    div()
+        .px(px(8.0))
+        .py(px(1.0))
+        .rounded_full()
+        .bg(colors.1)
+        .border_1()
+        .border_color(colors.2)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.0)
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(label)
+        .into_any_element()
+}
+
+/// Compact button with dual hover explanation (tooltip + inspector dock).
+#[allow(clippy::too_many_arguments)]
+fn action_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon: Option<AnyElement>,
+    kind: BtnKind,
+    enabled: bool,
+    tip_title: &'static str,
+    tip_body: &'static str,
+    palette: &ThemePalette,
+    on_click: impl Fn(&mut OLEDProtectShell, &mut Window, &mut Context<OLEDProtectShell>) + 'static,
+    cx: &mut Context<OLEDProtectShell>,
+) -> AnyElement {
+    let p = *palette;
+    div()
+        .id(id.into())
+        .h(px(32.0))
+        .px(px(13.0))
+        .rounded(tokens::RADIUS_CONTROL)
+        .border_1()
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .when(!enabled, |d| {
+            d.bg(p.bg_control_disabled)
+                .border_color(p.border_hairline)
+                .text_color(p.text_disabled)
+        })
+        .when(enabled && kind == BtnKind::Primary, |d| {
+            d.bg(p.accent)
+                .border_color(p.accent)
+                .text_color(p.text_on_accent)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.accent_hover))
+        })
+        .when(enabled && kind == BtnKind::Secondary, |d| {
+            d.bg(p.bg_control)
+                .border_color(p.border_hairline)
+                .text_color(p.text_primary)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+        })
+        .when(enabled && kind == BtnKind::Warning, |d| {
+            d.bg(p.warning_soft)
+                .border_color(p.warning_border)
+                .text_color(p.warning)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.warning).text_color(p.text_on_accent))
+        })
+        .tooltip(build_tooltip(tip_title, tip_body, p))
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            if *hovered {
+                this.set_hover(tip_title.to_uppercase(), tip_body, cx);
+            }
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if enabled {
+                on_click(this, window, cx);
+            }
+        }))
+        .when_some(icon, |d, ic| d.child(ic))
+        .child(label.into())
+        .into_any_element()
+}
+
+/// Single-line text input bound to one of the shell's `ActiveInput` buffers.
+#[allow(clippy::too_many_arguments)]
+fn text_field(
+    shell: &OLEDProtectShell,
+    p: ThemePalette,
+    id: &'static str,
+    placeholder: &'static str,
+    value: &str,
+    kind: ActiveInput,
+    with_search_icon: bool,
+    tip_title: &'static str,
+    tip_body: &'static str,
+    cx: &mut Context<OLEDProtectShell>,
+) -> AnyElement {
+    let focused = shell.active_input == kind;
+    let selected = focused && shell.input_selected_all && !value.is_empty();
+    let shown = if focused {
+        format_with_caret(value, shell.input_cursor)
+    } else {
+        value.to_string()
+    };
+
+    div()
+        .id(id)
+        .flex_1()
+        .min_w(px(120.0))
+        .h(px(34.0))
+        .px(px(11.0))
+        .rounded(tokens::RADIUS_CONTROL)
+        .bg(p.bg_control)
+        .border_1()
+        .border_color(if focused {
+            p.border_focus
+        } else {
+            p.border_hairline
+        })
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .cursor_text()
+        .tooltip(build_tooltip(tip_title, tip_body, p))
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            if *hovered {
+                this.set_hover(tip_title.to_uppercase(), tip_body, cx);
+            }
+        }))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.active_input = kind;
+            this.input_cursor = match kind {
+                ActiveInput::RuleFilter => this.rule_filter.len(),
+                ActiveInput::RuleAdd => this.rule_add_input.len(),
+                ActiveInput::TaskPickerFilter => this.task_picker_filter.len(),
+                _ => 0,
+            };
+            this.input_selected_all = false;
+            this.focus_handle.focus(window, cx);
+            cx.notify();
+        }))
+        .when(with_search_icon, |d| {
+            d.child(icons::icon_search(if focused {
+                p.accent
+            } else {
+                p.text_tertiary
+            }))
+        })
+        .child(if value.is_empty() && !focused {
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .truncate()
+                .child(placeholder)
+        } else {
+            div()
+                .text_xs()
+                .text_color(p.text_primary)
+                .when(selected, |d| {
+                    d.px(px(4.0)).rounded(px(4.0)).bg(p.accent_soft)
+                })
+                .truncate()
+                .child(shown)
+        })
+        .into_any_element()
 }
 
 pub fn render_apps_rules_page(
@@ -56,615 +251,287 @@ pub fn render_apps_rules_page(
     cx: &mut Context<OLEDProtectShell>,
 ) -> AnyElement {
     let p = *palette;
+    let group = shell.active_rule_group;
     let active_cat = shell.active_rule_cat;
-    let is_proc_cat = active_cat.is_process_list();
+    let is_advanced = group == RuleGroup::Advanced;
+    let proc_cat = active_cat.is_process_list();
+    let picker_open = shell.add_app_picker_open && proc_cat;
 
-    // ── Left Master Rail (10 Categories: APP RULES (6) + MEDIA & BROWSERS (4)) ──
-    let mut master_rows: Vec<AnyElement> = Vec::new();
-
-    let render_group_heading = |label: &'static str| -> AnyElement {
-        div()
-            .px(px(12.0))
-            .pt(px(10.0))
-            .pb(px(4.0))
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text_tertiary)
-            .child(label)
-            .into_any_element()
-    };
-
-    let render_cat_row = |cat: RuleCategory, cx: &mut Context<OLEDProtectShell>| -> AnyElement {
-        let is_selected = cat == active_cat;
-        let count = cat.list(&shell.config).len();
-        let label = cat.label();
-        let desc = cat.description();
-        let row_id = SharedString::from(format!("master-cat-{}", cat_slug(cat)));
-
-        div()
-            .id(row_id)
-            .mx(px(6.0))
-            .my(px(1.5))
-            .px(px(10.0))
-            .h(px(34.0))
-            .rounded(tokens::RADIUS_CONTROL)
-            .border_1()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .when(is_selected, |d| {
-                d.bg(p.accent_soft).border_color(p.accent_border)
-            })
-            .when(!is_selected, |d| {
-                d.border_color(p.transparent())
-                    .hover(move |s| s.bg(p.bg_row_hover))
-            })
-            .tooltip(build_tooltip(label, desc, p))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hover(label.to_uppercase(), desc, cx);
-                }
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.active_rule_cat = cat;
-                this.rule_filter.clear();
-                this.input_selected_all = false;
-                if !cat.is_process_list() {
-                    this.task_picker_open = false;
-                    if this.active_input == ActiveInput::TaskPickerFilter {
-                        this.active_input = ActiveInput::None;
-                    }
-                }
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(if is_selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if is_selected {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    })
-                    .truncate()
-                    .child(label),
-            )
-            .child(
-                div()
-                    .px(px(7.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(if is_selected {
-                        p.accent_soft
-                    } else {
-                        p.bg_control
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        p.accent_border
-                    } else {
-                        p.border_subtle
-                    })
-                    .font_family(tokens::FONT_MONO)
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if is_selected {
-                        p.accent
-                    } else {
-                        p.text_tertiary
-                    })
-                    .flex_shrink_0()
-                    .child(count.to_string()),
-            )
-            .into_any_element()
-    };
-
-    master_rows.push(render_group_heading("APP RULES (6)"));
-    for cat in RuleCategory::APP_GROUP {
-        master_rows.push(render_cat_row(cat, cx));
-    }
-    master_rows.push(
-        div()
-            .mx(px(12.0))
-            .my(px(4.0))
-            .h(px(1.0))
-            .bg(p.border_subtle)
-            .into_any_element(),
-    );
-    master_rows.push(render_group_heading("MEDIA & BROWSERS (4)"));
-    for cat in RuleCategory::MEDIA_GROUP {
-        master_rows.push(render_cat_row(cat, cx));
-    }
-    master_rows.push(div().h(px(6.0)).into_any_element());
-
-    let master_pane = div()
-        .w(tokens::RULE_MASTER_W)
-        .flex_shrink_0()
-        .child(glass_card(palette, master_rows));
-
-    // ── Right Detail Panel ──────────────────────────────────────────────────
-    let selected_list = active_cat.list(&shell.config);
-    let selected_set: HashSet<String> = selected_list
-        .iter()
-        .map(|s| {
-            if is_proc_cat {
-                clean_process_name(s).to_lowercase()
-            } else {
-                s.trim().to_lowercase()
-            }
-        })
-        .collect();
-
-    let cat_label = active_cat.label();
-    let cat_desc = active_cat.description();
-    let active_count = selected_list.len();
-
-    // 1. Contextual category header card
-    let callout = glass_card(
-        palette,
-        vec![
-            div()
-                .id("apps-detail-callout")
-                .px(px(14.0))
-                .py(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .tooltip(build_tooltip(cat_label, cat_desc, p))
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered {
-                        this.set_hover(cat_label.to_uppercase(), cat_desc, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(cat_label),
-                                )
-                                .child(info_badge(p)),
-                        )
-                        .child(
-                            div()
-                                .px(px(9.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(p.accent_soft)
-                                .border_1()
-                                .border_color(p.accent_border)
-                                .font_family(tokens::FONT_MONO)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent)
-                                .child(if active_count == 1 {
-                                    "1 rule".to_string()
-                                } else {
-                                    format!("{active_count} rules")
-                                }),
-                        ),
-                )
-                .child(div().text_xs().text_color(p.text_secondary).child(cat_desc))
-                .into_any_element(),
-        ],
-    );
-
-    let mut detail_pane = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(callout);
-
-    // 2. Process categories: Prominent Task Picker + Browse .exe… + Refresh action bar
-    if is_proc_cat {
-        let picker_open = shell.task_picker_open;
-        let running_count = shell.telemetry.running_tasks.len();
-
-        let pick_tip_title = "Pick running app";
-        let pick_tip_body = "Browse currently running visible windows and audio apps and assign any app cleanly in one click. Conflicting rules move automatically with Ctrl+Z undo.";
-        let browse_tip_title = "Browse .exe…";
-        let browse_tip_body = "Open a native Windows file picker off-thread to select any .exe on disk and add it cleanly to this rule category.";
-        let refresh_tip_title = "Refresh running apps";
-        let refresh_tip_body = "Re-scan open windows and active audio sessions off-thread.";
-
-        let action_bar = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("apps-btn-pick-running")
-                    .h(px(34.0))
-                    .px(px(13.0))
-                    .rounded(tokens::RADIUS_CONTROL)
-                    .border_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .when(picker_open, |d| {
-                        d.bg(p.accent)
-                            .border_color(p.accent)
-                            .text_color(p.text_on_accent)
-                            .shadow(p.accent_glow_shadow())
-                            .hover(move |s| s.bg(p.accent_hover))
-                    })
-                    .when(!picker_open, |d| {
-                        d.bg(p.accent_soft)
-                            .border_color(p.accent_border)
-                            .text_color(p.accent)
-                            .hover(move |s| s.bg(p.accent).text_color(p.text_on_accent))
-                    })
-                    .tooltip(build_tooltip(pick_tip_title, pick_tip_body, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(pick_tip_title.to_uppercase(), pick_tip_body, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.task_picker_open = !this.task_picker_open;
-                        if this.task_picker_open {
-                            this.active_input = ActiveInput::TaskPickerFilter;
-                            this.input_cursor = this.task_picker_filter.len();
-                            this.input_selected_all = false;
-                            this.focus_handle.focus(window, cx);
-                            this.refresh_telemetry_now(cx);
-                        } else if this.active_input == ActiveInput::TaskPickerFilter {
-                            this.active_input = ActiveInput::None;
-                            this.input_cursor = 0;
-                            this.input_selected_all = false;
-                        }
-                        cx.notify();
-                    }))
-                    .child(if picker_open {
-                        format!("▾ Pick running app ({running_count})")
-                    } else {
-                        format!("▸ Pick running app ({running_count})")
-                    }),
-            )
-            .child(
-                div()
-                    .id("apps-btn-browse-exe")
-                    .h(px(34.0))
-                    .px(px(12.0))
-                    .rounded(tokens::RADIUS_CONTROL)
-                    .bg(p.bg_control)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .hover(move |s| s.bg(p.bg_control_hover).border_color(p.accent_border))
-                    .tooltip(build_tooltip(browse_tip_title, browse_tip_body, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(browse_tip_title.to_uppercase(), browse_tip_body, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.browse_exe_for_active_category(cx);
-                    }))
-                    .child("Browse .exe…"),
-            )
-            .child(
-                div()
-                    .id("apps-btn-refresh")
-                    .h(px(34.0))
-                    .px(px(11.0))
-                    .rounded(tokens::RADIUS_CONTROL)
-                    .bg(p.bg_control)
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .hover(move |s| {
-                        s.bg(p.bg_control_hover)
-                            .border_color(p.border_strong)
-                            .text_color(p.text_primary)
-                    })
-                    .tooltip(build_tooltip(refresh_tip_title, refresh_tip_body, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(refresh_tip_title.to_uppercase(), refresh_tip_body, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_telemetry_now(cx);
-                    }))
-                    .child("↻ Refresh"),
-            );
-
-        detail_pane = detail_pane.child(action_bar);
-
-        // Live Task Picker drawer card
-        if picker_open {
-            detail_pane = detail_pane.child(render_task_picker_card(
-                shell,
-                active_cat,
-                &selected_set,
-                palette,
-                cx,
-            ));
-        }
-    }
-
-    // 3. Filter bar + Selected chip + compact fallback Add bar
-    let filter_focused = shell.active_input == ActiveInput::RuleFilter;
-    let add_focused = shell.active_input == ActiveInput::RuleAdd;
-
-    let filter_tip_title = "Filter list";
-    let filter_tip_body =
-        "Filter rules in this category. Supports cursor navigation and Ctrl+C/V/X/A/Backspace.";
-    let selected_tip_title = "Selected only";
-    let selected_tip_body =
-        "Show only saved rules in this category, hiding unchecked running apps.";
-    let add_input_title = if is_proc_cat {
-        "Manual .exe fallback"
-    } else {
-        "Add title keyword"
-    };
-    let add_input_body = if is_proc_cat {
-        "Type any process name (with or without .exe) and press Enter or click + Add. Conflicting categories move cleanly with Ctrl+Z undo."
-    } else {
-        "Type a window or browser tab title phrase and press Enter or click + Add. Saves automatically with Ctrl+Z undo."
-    };
-
-    let filter_and_add = div()
+    // ── 1. Compact group segmented bar (4 smart groups, rule counts inline) ──
+    let mut group_bar = div()
+        .id("rules-group-bar")
         .w_full()
+        .p(px(3.0))
+        .rounded(px(10.0))
+        .bg(p.bg_card_recessed)
+        .border_1()
+        .border_color(p.border_subtle)
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .child(
-            div()
-                .id("apps-rule-filter-input")
-                .flex_1()
-                .min_w(px(120.0))
-                .h(px(34.0))
-                .px(px(11.0))
-                .rounded(tokens::RADIUS_CONTROL)
-                .bg(p.bg_control)
-                .border_1()
-                .border_color(if filter_focused {
-                    p.border_focus
-                } else {
-                    p.border_hairline
-                })
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .cursor_text()
-                .tooltip(build_tooltip(filter_tip_title, filter_tip_body, p))
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered {
-                        this.set_hover(filter_tip_title.to_uppercase(), filter_tip_body, cx);
-                    }
-                }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.active_input = ActiveInput::RuleFilter;
-                    this.input_cursor = this.rule_filter.len();
-                    this.input_selected_all = false;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if filter_focused {
-                            p.accent
-                        } else {
-                            p.text_tertiary
-                        })
-                        .child("⌕"),
-                )
-                .child(if shell.rule_filter.is_empty() && !filter_focused {
-                    div()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .truncate()
-                        .child("Filter saved rules...")
-                } else {
-                    let selected =
-                        filter_focused && shell.input_selected_all && !shell.rule_filter.is_empty();
-                    div()
-                        .text_xs()
-                        .text_color(p.text_primary)
-                        .when(selected, |d| {
-                            d.px(px(4.0)).rounded(px(4.0)).bg(p.accent_soft)
-                        })
-                        .truncate()
-                        .child(if filter_focused {
-                            format_with_caret(&shell.rule_filter, shell.input_cursor)
-                        } else {
-                            shell.rule_filter.clone()
-                        })
-                }),
-        )
-        .when(is_proc_cat, |d| {
-            d.child(
-                div()
-                    .id("apps-chip-selected")
-                    .h(px(34.0))
-                    .px(px(11.0))
-                    .rounded(tokens::RADIUS_CONTROL)
-                    .border_1()
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .when(shell.selected_only, |inner| {
-                        inner
-                            .bg(p.accent_soft)
-                            .border_color(p.accent_border)
-                            .text_color(p.accent)
-                    })
-                    .when(!shell.selected_only, |inner| {
-                        inner
-                            .bg(p.bg_control)
-                            .border_color(p.border_hairline)
-                            .text_color(p.text_secondary)
-                            .hover(move |s| s.bg(p.bg_control_hover).text_color(p.text_primary))
-                    })
-                    .tooltip(build_tooltip(selected_tip_title, selected_tip_body, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(
-                                selected_tip_title.to_uppercase(),
-                                selected_tip_body,
-                                cx,
-                            );
-                        }
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selected_only = !this.selected_only;
-                        cx.notify();
-                    }))
-                    .child("Selected"),
-            )
-        });
+        .gap(px(3.0));
 
-    let add_bar = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(
+    for g in RuleGroup::ALL {
+        let selected = g == group;
+        let label = g.label();
+        let help = g.hover_help();
+        let count = g.rule_count(&shell.config);
+
+        group_bar = group_bar.child(
             div()
-                .id("apps-rule-add-input")
+                .id(SharedString::from(format!("rules-group-{}", g.slug())))
                 .flex_1()
-                .min_w(px(140.0))
-                .h(px(34.0))
-                .px(px(11.0))
+                .min_w_0()
+                .h(px(32.0))
+                .px(px(10.0))
                 .rounded(tokens::RADIUS_CONTROL)
-                .bg(p.bg_control)
                 .border_1()
-                .border_color(if add_focused {
-                    p.border_focus
-                } else {
-                    p.border_hairline
-                })
-                .flex()
-                .items_center()
-                .cursor_text()
-                .tooltip(build_tooltip(add_input_title, add_input_body, p))
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered {
-                        this.set_hover(add_input_title.to_uppercase(), add_input_body, cx);
-                    }
-                }))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.active_input = ActiveInput::RuleAdd;
-                    this.input_cursor = this.rule_add_input.len();
-                    this.input_selected_all = false;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                }))
-                .child(if shell.rule_add_input.is_empty() && !add_focused {
-                    div()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .truncate()
-                        .child(add_placeholder_for(active_cat))
-                } else {
-                    let selected =
-                        add_focused && shell.input_selected_all && !shell.rule_add_input.is_empty();
-                    div()
-                        .text_xs()
-                        .text_color(p.text_primary)
-                        .when(selected, |d| {
-                            d.px(px(4.0)).rounded(px(4.0)).bg(p.accent_soft)
-                        })
-                        .truncate()
-                        .child(if add_focused {
-                            format_with_caret(&shell.rule_add_input, shell.input_cursor)
-                        } else {
-                            shell.rule_add_input.clone()
-                        })
-                }),
-        )
-        .child(
-            div()
-                .id("apps-rule-add-btn")
-                .h(px(34.0))
-                .px(px(14.0))
-                .rounded(tokens::RADIUS_CONTROL)
-                .bg(p.accent)
-                .border_1()
-                .border_color(p.accent)
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_on_accent)
+                .gap(px(7.0))
                 .cursor_pointer()
-                .flex_shrink_0()
-                .hover(move |s| s.bg(p.accent_hover))
-                .tooltip(build_tooltip(
-                    "Add rule",
-                    "Adds the typed process name or keyword to this category and saves automatically.",
-                    p,
-                ))
+                .when(selected, |d| {
+                    d.bg(p.accent_soft).border_color(p.accent_border)
+                })
+                .when(!selected, |d| {
+                    d.border_color(p.transparent())
+                        .hover(move |s| s.bg(p.bg_row_hover))
+                })
+                .tooltip(build_tooltip(label, help, p))
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                     if *hovered {
-                        this.set_hover(
-                            "ADD RULE",
-                            "Adds the typed process name or keyword to this category and saves automatically.",
-                            cx,
-                        );
+                        this.set_hover(label.to_uppercase(), help, cx);
                     }
                 }))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.commit_custom_rule_entry(cx);
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_rule_group(g, cx);
+                    if !this.active_rule_cat.is_process_list() {
+                        this.add_app_picker_open = false;
+                    }
                 }))
-                .child("+ Add"),
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if selected { p.accent } else { p.text_secondary })
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font_family(tokens::FONT_MONO)
+                        .text_xs()
+                        .text_color(if selected { p.accent } else { p.text_tertiary })
+                        .flex_shrink_0()
+                        .child(count.to_string()),
+                ),
         );
+    }
 
-    // 4. Checklist rows
+    // ── 2. Description + `+ Add app` button ─────────────────────────────────
+    let add_tip_title = "Add app";
+    let add_tip_body = "Opens the Add App panel: pick from your running apps, browse for any .exe, or type a name. Conflicting rules move automatically with Ctrl+Z undo.";
+    let add_btn = proc_cat.then(|| {
+        action_button(
+            "apps-btn-add-app",
+            if picker_open { "Done" } else { "Add app" },
+            Some(if picker_open {
+                icons::icon_check(p.text_primary)
+            } else {
+                icons::icon_plus(p.text_on_accent)
+            }),
+            if picker_open {
+                BtnKind::Secondary
+            } else {
+                BtnKind::Primary
+            },
+            true,
+            add_tip_title,
+            add_tip_body,
+            palette,
+            move |this, window, cx| {
+                if this.add_app_picker_open {
+                    this.close_add_app_picker(cx);
+                } else {
+                    this.open_add_app_picker(window, cx);
+                }
+            },
+            cx,
+        )
+    });
+
+    let group_desc = group.description();
+    let header_row = div()
+        .id("rules-group-desc")
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .tooltip(build_tooltip(group.label(), group.hover_help(), p))
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            if *hovered {
+                this.set_hover(group.label().to_uppercase(), group.hover_help(), cx);
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(group_desc),
+        )
+        .when_some(add_btn, |d, btn| d.child(btn));
+
+    let mut page = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(group_bar)
+        .child(header_row);
+
+    // ── 3. Advanced: compact sub-chips choosing which hidden list to edit ───
+    if is_advanced {
+        let mut chips = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_wrap();
+        for cat in group.members().iter().copied() {
+            let selected = cat == active_cat;
+            let label = cat.label();
+            let desc = cat.description();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("adv-chip-{}", cat_slug(cat))))
+                    .h(px(28.0))
+                    .px(px(11.0))
+                    .rounded(tokens::RADIUS_CHIP)
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(p.accent_soft)
+                            .border_color(p.accent_border)
+                            .text_color(p.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |d| {
+                        d.bg(p.bg_control)
+                            .border_color(p.border_subtle)
+                            .text_color(p.text_secondary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .hover(move |s| s.bg(p.bg_control_hover).text_color(p.text_primary))
+                    })
+                    .tooltip(build_tooltip(label, desc, p))
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        if *hovered {
+                            this.set_hover(label.to_uppercase(), desc, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_rule_cat = cat;
+                        this.rule_filter.clear();
+                        this.input_selected_all = false;
+                        if !cat.is_process_list() {
+                            this.add_app_picker_open = false;
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .child(
+                        div()
+                            .font_family(tokens::FONT_MONO)
+                            .text_color(p.text_tertiary)
+                            .child(cat.list(&shell.config).len().to_string()),
+                    ),
+            );
+        }
+        page = page.child(chips);
+    }
+
+    // ── 4. On-demand Add App panel (ONLY while `+ Add app` is open) ─────────
+    if picker_open {
+        page = page.child(render_add_app_panel(shell, group, active_cat, palette, cx));
+    }
+
+    // ── 5. Keyword categories keep a simple inline add bar (no running apps) ─
+    if !proc_cat {
+        let add_tip_title = "Add keyword";
+        let add_tip_body = "Type a window or browser tab title phrase and press Enter or click Add. Saves automatically with Ctrl+Z undo.";
+        let field = text_field(
+            shell,
+            p,
+            "apps-keyword-add-input",
+            add_placeholder_for(active_cat),
+            &shell.rule_add_input,
+            ActiveInput::RuleAdd,
+            false,
+            add_tip_title,
+            add_tip_body,
+            cx,
+        );
+        let add_kw_btn = action_button(
+            "apps-keyword-add-btn",
+            "Add",
+            Some(icons::icon_plus(p.text_on_accent)),
+            BtnKind::Primary,
+            true,
+            "Add keyword",
+            "Adds the typed keyword to this list and saves automatically with Ctrl+Z undo.",
+            palette,
+            |this, _, cx| {
+                this.commit_custom_rule_entry(cx);
+            },
+            cx,
+        );
+        page = page.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(field)
+                .child(add_kw_btn),
+        );
+    }
+
+    // ── 6. Configured rules (rows, no permanent running-app dump) ───────────
+    let visible_cats: Vec<RuleCategory> = if is_advanced {
+        vec![active_cat]
+    } else {
+        group.members().to_vec()
+    };
+    let multi_tags = group.is_multi_type() && !is_advanced;
+    let tag_colors_for_group = tag_colors(group, &p);
+
     let mut rows_data: Vec<RuleRowItem> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    for entry in selected_list {
-        let key = if is_proc_cat {
-            clean_process_name(entry).to_lowercase()
-        } else {
-            entry.trim().to_lowercase()
-        };
-        if seen.insert(key) {
-            let task = if is_proc_cat {
+    for cat in &visible_cats {
+        let cat = *cat;
+        let is_proc = cat.is_process_list();
+        let mut seen: HashSet<String> = HashSet::new();
+        for entry in cat.list(&shell.config) {
+            let key = if is_proc {
+                clean_process_name(entry).to_lowercase()
+            } else {
+                entry.trim().to_lowercase()
+            };
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            let task = if is_proc {
                 shell.telemetry.running_tasks.iter().find(|t| {
                     clean_process_name(&t.process_name)
                         .eq_ignore_ascii_case(&clean_process_name(entry))
@@ -673,44 +540,40 @@ pub fn render_apps_rules_page(
                 None
             };
             rows_data.push(RuleRowItem {
+                cat,
                 value: entry.clone(),
                 running_title: task
                     .map(|t| t.display_title.clone())
                     .filter(|s| !s.is_empty()),
-                has_audio: task.map(|t| t.is_playing_audio).unwrap_or(false),
+                has_audio: task.is_some_and(|t| t.is_playing_audio),
                 is_running: task.is_some(),
             });
         }
     }
 
-    if is_proc_cat && !shell.selected_only {
-        for task in &shell.telemetry.running_tasks {
-            let cleaned = clean_process_name(&task.process_name);
-            let key = cleaned.to_lowercase();
-            if !key.is_empty() && seen.insert(key) {
-                rows_data.push(RuleRowItem {
-                    value: cleaned,
-                    running_title: (!task.display_title.is_empty())
-                        .then(|| task.display_title.clone()),
-                    has_audio: task.is_playing_audio,
-                    is_running: true,
-                });
-            }
-        }
+    let total_rows = rows_data.len();
+    let filter_q = shell.rule_filter.trim().to_lowercase();
+    let show_filter = total_rows > FILTER_MIN_ROWS || !filter_q.is_empty();
+    if show_filter {
+        page = page.child(
+            div().w_full().flex().items_center().child(text_field(
+                shell,
+                p,
+                "apps-rule-filter-input",
+                "Filter saved rules...",
+                &shell.rule_filter,
+                ActiveInput::RuleFilter,
+                true,
+                "Filter list",
+                "Filter the saved rules in this group. Supports cursor navigation and Ctrl+C/V/X/A/Backspace.",
+                cx,
+            )),
+        );
     }
 
-    let filter_q = shell.rule_filter.trim().to_lowercase();
     let filtered: Vec<RuleRowItem> = rows_data
         .into_iter()
         .filter(|item| {
-            let key = if is_proc_cat {
-                clean_process_name(&item.value).to_lowercase()
-            } else {
-                item.value.trim().to_lowercase()
-            };
-            if shell.selected_only && !selected_set.contains(&key) {
-                return false;
-            }
             if filter_q.is_empty() {
                 return true;
             }
@@ -718,81 +581,69 @@ pub fn render_apps_rules_page(
                 || item
                     .running_title
                     .as_deref()
-                    .map(|t| t.to_lowercase().contains(&filter_q))
-                    .unwrap_or(false)
+                    .is_some_and(|t| t.to_lowercase().contains(&filter_q))
         })
         .collect();
 
-    let mut checklist_children: Vec<AnyElement> = Vec::new();
+    let mut list_children: Vec<AnyElement> = Vec::new();
     if filtered.is_empty() {
-        checklist_children.push(
+        let empty_msg = if !filter_q.is_empty() {
+            "No saved rules match your filter."
+        } else if proc_cat {
+            "Nothing here yet. Click Add app to pick a running app or browse for an .exe."
+        } else {
+            "No keywords yet. Type a phrase above and press Add."
+        };
+        list_children.push(
             div()
                 .px(px(16.0))
                 .py(px(22.0))
                 .text_xs()
                 .text_color(p.text_tertiary)
-                .child(if is_proc_cat {
-                    "No rules match your filter. Use Pick running app, Browse .exe…, or type an app name above."
-                } else {
-                    "No keywords match your filter. Clear the filter or type a phrase above."
-                })
+                .child(empty_msg)
                 .into_any_element(),
         );
     } else {
         let total = filtered.len();
         for (idx, item) in filtered.into_iter().enumerate() {
-            let key = if is_proc_cat {
-                clean_process_name(&item.value).to_lowercase()
-            } else {
-                item.value.trim().to_lowercase()
-            };
-            let checked = selected_set.contains(&key);
-            let val_click = item.value.clone();
-            let row_id = SharedString::from(format!(
-                "rule-item-{}-{idx}-{}",
-                cat_slug(active_cat),
-                item.value
-            ));
-            let row_tip_title = format!("{} · {}", item.value, cat_label);
-            let row_tip_body = if checked {
-                format!(
-                    "Saved in {cat_label}. Click to remove '{}' (reversible with Ctrl+Z). {}",
-                    item.value, cat_desc
-                )
-            } else {
-                format!(
-                    "Running now. Click to assign '{}' to {cat_label} cleanly (resolves conflicting categories automatically). {}",
-                    item.value, cat_desc
-                )
-            };
+            let cat = item.cat;
+            let row_id = SharedString::from(format!("rule-item-{}-{idx}", cat_slug(cat)));
+            let del_id = SharedString::from(format!("rule-del-{}-{idx}", cat_slug(cat)));
+            let row_tip_title = format!("{} · {}", item.value, cat.label());
+            let row_tip_body = format!(
+                "{} Use the × button to remove it (reversible with Ctrl+Z).",
+                cat.description()
+            );
+            let del_tip_title = format!("Remove {}", item.value);
+            let del_tip_body = format!(
+                "Remove '{}' from {} (reversible with Ctrl+Z).",
+                item.value,
+                cat.label()
+            );
             let hover_title = row_tip_title.to_uppercase();
             let hover_body = row_tip_body.clone();
+            let del_hover_title = del_tip_title.to_uppercase();
+            let del_hover_body = del_tip_body.clone();
+            let del_value = item.value.clone();
+            let tag = cat.tag();
 
-            checklist_children.push(
+            list_children.push(
                 div()
                     .id(row_id)
                     .mx(px(6.0))
                     .my(px(1.5))
-                    .px(px(10.0))
-                    .h(px(38.0))
+                    .px(px(12.0))
+                    .h(px(40.0))
                     .rounded(tokens::RADIUS_CONTROL)
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .cursor_pointer()
                     .hover(move |s| s.bg(p.bg_row_hover))
                     .tooltip(build_tooltip_owned(row_tip_title, row_tip_body, p))
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         if *hovered {
                             this.set_hover(hover_title.clone(), hover_body.clone(), cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_proc_cat && !checked {
-                            this.assign_exe_to_active_category(&val_click, cx);
-                        } else {
-                            this.toggle_rule_item(val_click.clone(), cx);
                         }
                     }))
                     .child(
@@ -802,57 +653,68 @@ pub fn render_apps_rules_page(
                             .gap(px(10.0))
                             .min_w_0()
                             .flex_1()
-                            .child(render_checkbox(checked, false, palette))
                             .child(
                                 div()
                                     .text_sm()
-                                    .font_weight(if checked {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if checked {
-                                        p.text_primary
-                                    } else {
-                                        p.text_secondary
-                                    })
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
                                     .truncate()
                                     .child(item.value),
+                            )
+                            .when(multi_tags, |d| d.child(tag_pill(tag, tag_colors_for_group)))
+                            .when_some(item.running_title, |d, title| {
+                                d.child(
+                                    div()
+                                        .max_w(px(170.0))
+                                        .text_xs()
+                                        .text_color(p.text_tertiary)
+                                        .truncate()
+                                        .child(title),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(item.has_audio, |d| {
+                                d.child(status_pill("Audio", p.info, p.info_soft, p.info_border))
+                            })
+                            .when(item.is_running, |d| d.child(running_pill(palette)))
+                            .child(
+                                div()
+                                    .id(del_id)
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(tokens::RADIUS_CONTROL)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.danger_soft))
+                                    .tooltip(build_tooltip_owned(del_tip_title, del_tip_body, p))
+                                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                        if *hovered {
+                                            this.set_hover(
+                                                del_hover_title.clone(),
+                                                del_hover_body.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_rule_item(cat, del_value.clone(), cx);
+                                    }))
+                                    .child(icons::icon_close(p.text_tertiary)),
                             ),
                     )
-                    .when(item.is_running, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_shrink_0()
-                                .when_some(item.running_title, |inner, title| {
-                                    inner.child(
-                                        div()
-                                            .max_w(px(150.0))
-                                            .text_xs()
-                                            .text_color(p.text_tertiary)
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                })
-                                .when(item.has_audio, |inner| {
-                                    inner.child(status_pill(
-                                        "Audio",
-                                        p.info,
-                                        p.info_soft,
-                                        p.info_border,
-                                    ))
-                                })
-                                .child(running_pill(palette)),
-                        )
-                    })
                     .into_any_element(),
             );
 
             if idx + 1 < total {
-                checklist_children.push(
+                list_children.push(
                     div()
                         .mx(px(14.0))
                         .h(px(1.0))
@@ -863,41 +725,194 @@ pub fn render_apps_rules_page(
         }
     }
 
-    let checklist_card = glass_card(palette, checklist_children);
-
-    detail_pane = detail_pane
-        .child(filter_and_add)
-        .child(add_bar)
-        .child(checklist_card);
-
-    div()
-        .w_full()
-        .flex()
-        .items_start()
-        .gap(px(14.0))
-        .child(master_pane)
-        .child(detail_pane)
+    page.child(glass_card(palette, list_children))
         .into_any_element()
 }
 
-fn render_task_picker_card(
+/// Sleek on-demand Add App panel: behavior target, searchable running apps, off-thread
+/// Browse .exe…, manual fallback, and Close.
+fn render_add_app_panel(
     shell: &OLEDProtectShell,
+    group: RuleGroup,
     active_cat: RuleCategory,
-    selected_set: &HashSet<String>,
     palette: &ThemePalette,
     cx: &mut Context<OLEDProtectShell>,
 ) -> AnyElement {
     let p = *palette;
-    let picker_focused = shell.active_input == ActiveInput::TaskPickerFilter;
     let query = shell.task_picker_filter.trim().to_lowercase();
     let cat_label = active_cat.label();
     let conflicts = active_cat.conflicting_categories();
+    let browse_busy = shell.browse_busy;
+    let colors = tag_colors(group, &p);
 
-    let filtered_tasks: Vec<_> = shell
+    // Header: title + behavior target chips (multi-type groups only).
+    let mut header = div()
+        .px(px(16.0))
+        .pt(px(14.0))
+        .pb(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(if group == RuleGroup::Advanced {
+                            format!("Add app to {}", active_cat.label())
+                        } else {
+                            format!("Add app to {}", group.label())
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("Changes save automatically · Ctrl+Z undoes"),
+                ),
+        );
+
+    let proc_members: Vec<RuleCategory> = group
+        .members()
+        .iter()
+        .copied()
+        .filter(|cat| cat.is_process_list())
+        .collect();
+    if proc_members.len() > 1 {
+        let mut chips = div().flex().items_center().gap(px(6.0)).flex_wrap().child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .mr(px(4.0))
+                .child("Add as"),
+        );
+        for cat in proc_members {
+            let selected = cat == active_cat;
+            let tag = cat.tag();
+            let desc = cat.description();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("add-target-{}", cat_slug(cat))))
+                    .h(px(26.0))
+                    .px(px(11.0))
+                    .rounded_full()
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(colors.1)
+                            .border_color(colors.2)
+                            .text_color(colors.0)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |d| {
+                        d.bg(p.bg_control)
+                            .border_color(p.border_subtle)
+                            .text_color(p.text_secondary)
+                            .font_weight(FontWeight::MEDIUM)
+                            .hover(move |s| s.bg(p.bg_control_hover).text_color(p.text_primary))
+                    })
+                    .tooltip(build_tooltip(tag, desc, p))
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        if *hovered {
+                            this.set_hover(tag.to_uppercase(), desc, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_rule_cat = cat;
+                        cx.notify();
+                    }))
+                    .child(tag),
+            );
+        }
+        header = header.child(chips);
+    }
+
+    // Toolbar: search + Refresh + Browse .exe…
+    let search = text_field(
+        shell,
+        p,
+        "add-app-search-input",
+        "Search running apps...",
+        &shell.task_picker_filter,
+        ActiveInput::TaskPickerFilter,
+        true,
+        "Search running apps",
+        "Type an app name, window title, or .exe name to filter your running apps, then click Add.",
+        cx,
+    );
+    let refresh_btn = action_button(
+        "add-app-refresh",
+        "Refresh",
+        Some(icons::icon_refresh(p.text_secondary)),
+        BtnKind::Secondary,
+        true,
+        "Refresh running apps",
+        "Re-scan open windows and active audio sessions off-thread.",
+        palette,
+        |this, _, cx| {
+            this.refresh_telemetry_now(cx);
+        },
+        cx,
+    );
+    let browse_btn = action_button(
+        "add-app-browse",
+        if browse_busy {
+            "Browsing…"
+        } else {
+            "Browse .exe…"
+        },
+        Some(icons::icon_folder(if browse_busy {
+            p.text_disabled
+        } else {
+            p.text_secondary
+        })),
+        BtnKind::Secondary,
+        !browse_busy,
+        "Browse .exe…",
+        "Open a native Windows file picker off-thread to select any .exe on disk and add it to this group.",
+        palette,
+        |this, _, cx| {
+            this.browse_exe_for_active_category(cx);
+        },
+        cx,
+    );
+
+    let toolbar = div()
+        .px(px(16.0))
+        .pb(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(search)
+        .child(refresh_btn)
+        .child(browse_btn);
+
+    let mut children: Vec<AnyElement> = vec![
+        header.into_any_element(),
+        toolbar.into_any_element(),
+        div().h(px(1.0)).bg(p.border_subtle).into_any_element(),
+    ];
+
+    // Running apps (deduplicated by process, filtered by the search query).
+    let mut seen: HashSet<String> = HashSet::new();
+    let tasks: Vec<_> = shell
         .telemetry
         .running_tasks
         .iter()
         .filter(|task| {
+            let key = clean_process_name(&task.process_name).to_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                return false;
+            }
             if query.is_empty() {
                 return true;
             }
@@ -906,168 +921,25 @@ fn render_task_picker_card(
         })
         .collect();
 
-    let search_tip_title = "Search running apps";
-    let search_tip_body = "Type an app name, window title, or .exe name to filter live running apps. Click Assign or Move here to update rules cleanly.";
-
-    let mut children: Vec<AnyElement> = vec![
-        div()
-            .px(px(14.0))
-            .py(px(10.0))
-            .bg(p.bg_card_recessed)
-            .border_b_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.accent)
-                            .flex_shrink_0()
-                            .child("TASK PICKER"),
-                    )
-                    .child(
-                        div()
-                            .id("task-picker-search-input")
-                            .flex_1()
-                            .min_w(px(120.0))
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(tokens::RADIUS_CONTROL)
-                            .bg(p.bg_control)
-                            .border_1()
-                            .border_color(if picker_focused {
-                                p.border_focus
-                            } else {
-                                p.border_hairline
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_text()
-                            .tooltip(build_tooltip(search_tip_title, search_tip_body, p))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover(
-                                        search_tip_title.to_uppercase(),
-                                        search_tip_body,
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = ActiveInput::TaskPickerFilter;
-                                this.input_cursor = this.task_picker_filter.len();
-                                this.input_selected_all = false;
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if picker_focused {
-                                        p.accent
-                                    } else {
-                                        p.text_tertiary
-                                    })
-                                    .child("⌕"),
-                            )
-                            .child(if shell.task_picker_filter.is_empty() && !picker_focused {
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .truncate()
-                                    .child("Search running windows or audio apps...")
-                            } else {
-                                let selected = picker_focused
-                                    && shell.input_selected_all
-                                    && !shell.task_picker_filter.is_empty();
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_primary)
-                                    .when(selected, |d| {
-                                        d.px(px(4.0)).rounded(px(4.0)).bg(p.accent_soft)
-                                    })
-                                    .truncate()
-                                    .child(if picker_focused {
-                                        format_with_caret(
-                                            &shell.task_picker_filter,
-                                            shell.input_cursor,
-                                        )
-                                    } else {
-                                        shell.task_picker_filter.clone()
-                                    })
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("task-picker-close")
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(tokens::RADIUS_CHIP)
-                    .bg(p.bg_control)
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .hover(move |s| s.bg(p.bg_control_hover).text_color(p.text_primary))
-                    .tooltip(build_tooltip(
-                        "Close Task Picker",
-                        "Hide the live running app picker.",
-                        p,
-                    ))
-                    .on_hover(cx.listener(|this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(
-                                "CLOSE TASK PICKER",
-                                "Hide the live running app picker.",
-                                cx,
-                            );
-                        }
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.task_picker_open = false;
-                        if this.active_input == ActiveInput::TaskPickerFilter {
-                            this.active_input = ActiveInput::None;
-                        }
-                        cx.notify();
-                    }))
-                    .child("×"),
-            )
-            .into_any_element(),
-    ];
-
-    if filtered_tasks.is_empty() {
+    if tasks.is_empty() {
         children.push(
             div()
-                .px(px(14.0))
+                .px(px(16.0))
                 .py(px(16.0))
                 .text_xs()
                 .text_color(p.text_tertiary)
-                .child("No matching running apps found. Click Refresh or use Browse .exe… to pick any app from disk.")
+                .child("No matching running apps. Try Refresh, Browse .exe…, or type a name below.")
                 .into_any_element(),
         );
     } else {
-        let max_shown = filtered_tasks.len().min(12);
-        for (idx, task) in filtered_tasks.iter().take(max_shown).enumerate() {
+        let shown = tasks.len().min(MAX_PICKER_ROWS);
+        for (idx, task) in tasks.iter().take(shown).enumerate() {
             let cleaned = clean_process_name(&task.process_name);
-            let normalized_exe = format!("{cleaned}.exe");
-            let in_active = selected_set.contains(&cleaned.to_lowercase());
+            let exe_label = format!("{cleaned}.exe");
+            let in_active = active_cat
+                .list(&shell.config)
+                .iter()
+                .any(|v| clean_process_name(v).eq_ignore_ascii_case(&cleaned));
             let current_cats = RuleCategory::categories_containing(&shell.config, &cleaned);
             let other_cat = current_cats.iter().copied().find(|&c| c != active_cat);
             let will_move = current_cats.iter().any(|c| conflicts.contains(c));
@@ -1079,35 +951,31 @@ fn render_task_picker_card(
             };
 
             let exe_click = cleaned.clone();
-            let row_tip_title = format!("{title_display} ({normalized_exe})");
+            let row_tip_title = format!("{title_display} ({exe_label})");
             let row_tip_body = if in_active {
-                format!("{normalized_exe} is already assigned to {cat_label}.")
+                format!("{exe_label} is already in {cat_label}.")
             } else if will_move {
-                let from_label = other_cat
-                    .map(RuleCategory::label)
-                    .unwrap_or("another category");
+                let from_label = other_cat.map(RuleCategory::label).unwrap_or("another list");
                 format!(
-                    "Click to move {normalized_exe} from {from_label} to {cat_label} cleanly (Ctrl+Z undo supported)."
+                    "Click Move here to move {exe_label} from {from_label} to {cat_label} cleanly (Ctrl+Z undo supported)."
                 )
             } else {
-                format!(
-                    "Click to assign {normalized_exe} to {cat_label} automatically (Ctrl+Z undo supported)."
-                )
+                format!("Click Add to put {exe_label} in {cat_label} (Ctrl+Z undo supported).")
             };
             let hover_t = row_tip_title.to_uppercase();
             let hover_b = row_tip_body.clone();
 
             let btn_label = if in_active {
-                "✓ In list"
+                "✓ Added"
             } else if will_move {
                 "Move here"
             } else {
-                "+ Assign"
+                "Add"
             };
 
             children.push(
                 div()
-                    .id(SharedString::from(format!("tp-row-{idx}-{cleaned}")))
+                    .id(SharedString::from(format!("add-app-row-{idx}")))
                     .mx(px(6.0))
                     .my(px(1.5))
                     .px(px(10.0))
@@ -1128,14 +996,14 @@ fn render_task_picker_card(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
                             .min_w_0()
                             .flex_1()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.0))
+                                    .gap(px(8.0))
                                     .min_w_0()
                                     .child(
                                         div()
@@ -1151,7 +1019,7 @@ fn render_task_picker_card(
                                             .text_xs()
                                             .text_color(p.text_tertiary)
                                             .flex_shrink_0()
-                                            .child(normalized_exe),
+                                            .child(exe_label),
                                     ),
                             )
                             .child(
@@ -1185,77 +1053,112 @@ fn render_task_picker_card(
                                     }),
                             ),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tp-assign-{idx}-{cleaned}")))
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .rounded(tokens::RADIUS_CHIP)
-                            .border_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_shrink_0()
-                            .when(in_active, |d| {
-                                d.bg(p.accent_soft)
-                                    .border_color(p.accent_border)
-                                    .text_color(p.accent)
-                            })
-                            .when(!in_active && will_move, |d| {
-                                d.bg(p.warning_soft)
-                                    .border_color(p.warning_border)
-                                    .text_color(p.warning)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.warning).text_color(p.text_on_accent))
-                            })
-                            .when(!in_active && !will_move, |d| {
-                                d.bg(p.bg_control)
-                                    .border_color(p.border_strong)
-                                    .text_color(p.text_primary)
-                                    .cursor_pointer()
-                                    .hover(move |s| {
-                                        s.bg(p.accent)
-                                            .border_color(p.accent)
-                                            .text_color(p.text_on_accent)
-                                    })
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !in_active {
-                                    this.assign_exe_to_active_category(&exe_click, cx);
-                                }
-                            }))
-                            .child(btn_label),
-                    )
+                    .child(action_button(
+                        SharedString::from(format!("add-app-assign-{idx}")),
+                        btn_label,
+                        None,
+                        if will_move {
+                            BtnKind::Warning
+                        } else {
+                            BtnKind::Secondary
+                        },
+                        !in_active,
+                        if in_active {
+                            "Already added"
+                        } else if will_move {
+                            "Move here"
+                        } else {
+                            "Add to list"
+                        },
+                        if in_active {
+                            "This running app is already saved in the selected list."
+                        } else if will_move {
+                            "Moves this app out of its conflicting rule list into the selected list (Ctrl+Z undo supported)."
+                        } else {
+                            "Adds this running app to the selected list and resolves conflicting rules automatically."
+                        },
+                        palette,
+                        move |this, _, cx| {
+                            let target = this.active_rule_cat;
+                            this.assign_exe_to_category(target, &exe_click, cx);
+                        },
+                        cx,
+                    ))
                     .into_any_element(),
             );
-
-            if idx + 1 < max_shown {
-                children.push(
-                    div()
-                        .mx(px(12.0))
-                        .h(px(1.0))
-                        .bg(p.border_subtle)
-                        .into_any_element(),
-                );
-            }
         }
-        if filtered_tasks.len() > max_shown {
+        if tasks.len() > shown {
             children.push(
                 div()
-                    .px(px(14.0))
+                    .px(px(16.0))
                     .py(px(6.0))
                     .text_xs()
                     .text_color(p.text_tertiary)
                     .child(format!(
-                        "Showing {max_shown} of {} running apps — type to narrow results.",
-                        filtered_tasks.len()
+                        "Showing {shown} of {} running apps — type to narrow results.",
+                        tasks.len()
                     ))
                     .into_any_element(),
             );
         }
     }
+
+    // Manual `.exe` / name fallback + Close.
+    let manual = text_field(
+        shell,
+        p,
+        "add-app-manual-input",
+        add_placeholder_for(active_cat),
+        &shell.rule_add_input,
+        ActiveInput::RuleAdd,
+        false,
+        "Manual .exe or name",
+        "Type any process name (with or without .exe) and press Enter or Add. Conflicting rules move cleanly with Ctrl+Z undo.",
+        cx,
+    );
+    let manual_add_btn = action_button(
+        "add-app-manual-add",
+        "Add",
+        None,
+        BtnKind::Primary,
+        true,
+        "Add typed app",
+        "Adds the typed process name to the selected list and saves automatically.",
+        palette,
+        |this, _, cx| {
+            this.commit_custom_rule_entry(cx);
+        },
+        cx,
+    );
+    let close_btn = action_button(
+        "add-app-close",
+        "Close",
+        None,
+        BtnKind::Secondary,
+        true,
+        "Close Add App",
+        "Hide the Add App panel (Esc). Your saved rules stay unchanged.",
+        palette,
+        |this, _, cx| {
+            this.close_add_app_picker(cx);
+        },
+        cx,
+    );
+
+    children.push(div().h(px(1.0)).bg(p.border_subtle).into_any_element());
+    children.push(
+        div()
+            .px(px(16.0))
+            .py(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(manual)
+            .child(manual_add_btn)
+            .child(div().w(px(1.0)).h(px(18.0)).bg(p.border_hairline))
+            .child(close_btn)
+            .into_any_element(),
+    );
 
     glass_card(palette, children)
 }

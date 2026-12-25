@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// OLEDProtect v4.0 Settings Shell — Pure #000000 OLED Black, expanded 4-tab sidebar,
+// OLEDProtect v4.1 Settings Shell — Pure #000000 OLED Black, 4-tab sidebar (icon-only when collapsed),
 // off-thread coalescing ConfigWriter, lock-free Seqlock SHM telemetry, action_epoch anti-flicker,
-// Live Task Picker + Browse .exe…, 20-step Ctrl+Z Undo, and shared non-truncated Inspector Dock.
+// on-demand Add App picker + Browse .exe…, Settings menu (Windows integration, Debug mode,
+// maintenance), 20-step Ctrl+Z Undo, and shared non-truncated Inspector Dock.
 
+use crate::components::glass_card::glass_section;
 use crate::components::inspector_dock::render_inspector_dock;
 use crate::components::modal::render_confirm_modal;
 use crate::components::slider::{SliderTrackBounds, new_slider_track_bounds, render_glass_slider};
@@ -13,7 +15,7 @@ use crate::icons;
 use crate::pages;
 use crate::search;
 use crate::state::{
-    ActiveInput, HoverInfo, ModalKind, RuleCategory, TabId, TelemetrySnapshot, UndoEntry,
+    ActiveInput, HoverInfo, ModalKind, RuleCategory, RuleGroup, TabId, TelemetrySnapshot, UndoEntry,
 };
 use crate::theme::ThemePalette;
 use crate::tokens;
@@ -38,6 +40,10 @@ use std::time::{Duration, Instant};
 const MAX_UNDO_STEPS: usize = 20;
 const PAUSE_GUARD_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Max-log-size steps (KB) offered by the Settings menu stepper.
+const LOG_SIZE_KB: [u32; 5] = [128, 256, 512, 1024, 2048];
+const LOG_SIZE_LABELS: [&str; 5] = ["128 KB", "256 KB", "512 KB", "1 MB", "2 MB"];
+
 /// Single-flight guard preventing overlapping background telemetry polls when a refresh runs.
 static TELEMETRY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -51,6 +57,7 @@ struct StartupInitBatch {
     startup_enabled: bool,
     debug_log_exists: bool,
     debug_log_bytes: u64,
+    data_dir_exists: bool,
 }
 
 pub struct OLEDProtectShell {
@@ -66,6 +73,9 @@ pub struct OLEDProtectShell {
 
     pub active_tab: TabId,
     pub rail_expanded: bool,
+    /// Active smart rule group (Allow Sleep / Keep Awake / Never Minimize / Advanced).
+    pub active_rule_group: RuleGroup,
+    /// Add-target category inside the active group (and the viewed list for Advanced).
     pub active_rule_cat: RuleCategory,
 
     pub active_input: ActiveInput,
@@ -74,10 +84,12 @@ pub struct OLEDProtectShell {
     pub global_search: String,
     pub rule_filter: String,
     pub rule_add_input: String,
-    pub task_picker_open: bool,
+    /// On-demand Add App panel (running apps + Browse .exe… + manual entry).
+    pub add_app_picker_open: bool,
     pub task_picker_filter: String,
-
-    pub selected_only: bool,
+    /// Guards against duplicate native Browse .exe… dialogs from rapid clicks.
+    pub browse_busy: bool,
+    pub settings_menu_open: bool,
 
     pub expand_timing: bool,
     pub expand_adv_signals: bool,
@@ -139,12 +151,14 @@ impl OLEDProtectShell {
                     };
                     let (debug_log_exists, debug_log_bytes) =
                         inspect_debug_log(&init_profile.debug_log_path);
+                    let data_dir_exists = init_profile.data_dir.exists();
                     StartupInitBatch {
                         is_installed,
                         taskbar_auto_hide,
                         startup_enabled,
                         debug_log_exists,
                         debug_log_bytes,
+                        data_dir_exists,
                     }
                 })
                 .await;
@@ -157,6 +171,7 @@ impl OLEDProtectShell {
                 view.startup_busy = false;
                 view.telemetry.debug_log_exists = batch.debug_log_exists;
                 view.telemetry.debug_log_bytes = batch.debug_log_bytes;
+                view.telemetry.data_dir_exists = batch.data_dir_exists;
                 cx.notify();
             });
         })
@@ -224,6 +239,7 @@ impl OLEDProtectShell {
             uninstall_busy: false,
             active_tab: TabId::Protection,
             rail_expanded: true,
+            active_rule_group: RuleGroup::AllowSleep,
             active_rule_cat: RuleCategory::NeverBlock,
             active_input: ActiveInput::None,
             input_cursor: 0,
@@ -231,9 +247,10 @@ impl OLEDProtectShell {
             global_search: String::new(),
             rule_filter: String::new(),
             rule_add_input: String::new(),
-            task_picker_open: false,
+            add_app_picker_open: false,
             task_picker_filter: String::new(),
-            selected_only: false,
+            browse_busy: false,
+            settings_menu_open: false,
             expand_timing: false,
             expand_adv_signals: false,
             expand_debug: false,
@@ -771,11 +788,103 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Task Picker + Clean .exe Assignment & Browse .exe… Fallback
+    // Smart Rule Groups, On-Demand Add App Picker, Clean .exe Assignment & Browse .exe…
     // -------------------------------------------------------------------------
+
+    /// Switches the Apps & Rules group and resets transient per-group UI state.
+    pub fn select_rule_group(&mut self, group: RuleGroup, cx: &mut Context<Self>) {
+        self.active_rule_group = group;
+        if !group.contains_category(self.active_rule_cat) {
+            self.active_rule_cat = group.default_category();
+        }
+        self.rule_filter.clear();
+        self.rule_add_input.clear();
+        self.input_selected_all = false;
+        if matches!(
+            self.active_input,
+            ActiveInput::RuleFilter | ActiveInput::RuleAdd
+        ) {
+            self.active_input = ActiveInput::None;
+            self.input_cursor = 0;
+        }
+        cx.notify();
+    }
+
+    /// Opens the on-demand Add App panel and refreshes running apps off-thread.
+    pub fn open_add_app_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_app_picker_open = true;
+        self.task_picker_filter.clear();
+        self.active_input = ActiveInput::TaskPickerFilter;
+        self.input_cursor = 0;
+        self.input_selected_all = false;
+        self.focus_handle.focus(window, cx);
+        self.refresh_telemetry_now(cx);
+        cx.notify();
+    }
+
+    pub fn close_add_app_picker(&mut self, cx: &mut Context<Self>) {
+        self.add_app_picker_open = false;
+        self.task_picker_filter.clear();
+        if matches!(
+            self.active_input,
+            ActiveInput::TaskPickerFilter | ActiveInput::RuleAdd
+        ) {
+            self.active_input = ActiveInput::None;
+            self.input_cursor = 0;
+            self.input_selected_all = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_settings_menu(&mut self, cx: &mut Context<Self>) {
+        self.settings_menu_open = !self.settings_menu_open;
+        if self.settings_menu_open {
+            self.active_modal = None;
+            self.active_input = ActiveInput::None;
+            self.input_selected_all = false;
+            self.refresh_log_presence(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_settings_menu(&mut self, cx: &mut Context<Self>) {
+        if self.settings_menu_open {
+            self.settings_menu_open = false;
+            cx.notify();
+        }
+    }
+
+    /// Re-checks (read-only, off-thread) whether a debug log file exists so `Open Debug Log`
+    /// stays disabled and never creates an empty file.
+    fn refresh_log_presence(&mut self, cx: &mut Context<Self>) {
+        let log_path = self.profile.debug_log_path.clone();
+        let data_dir = self.profile.data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let ((exists, bytes), dir_exists) = cx
+                .background_executor()
+                .spawn(async move { (inspect_debug_log(&log_path), data_dir.exists()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.telemetry.debug_log_exists = exists;
+                view.telemetry.debug_log_bytes = bytes;
+                view.telemetry.data_dir_exists = dir_exists;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
     pub fn assign_exe_to_active_category(&mut self, raw_exe: &str, cx: &mut Context<Self>) {
         let cat = self.active_rule_cat;
+        self.assign_exe_to_category(cat, raw_exe, cx);
+    }
+
+    pub fn assign_exe_to_category(
+        &mut self,
+        cat: RuleCategory,
+        raw_exe: &str,
+        cx: &mut Context<Self>,
+    ) {
         if !cat.is_process_list() {
             return;
         }
@@ -825,10 +934,13 @@ impl OLEDProtectShell {
         self.set_hover("RULE UPDATED", label, cx);
     }
 
+    /// Opens the native `.exe` file dialog off-thread (single-flight via `browse_busy`).
     pub fn browse_exe_for_active_category(&mut self, cx: &mut Context<Self>) {
-        if !self.active_rule_cat.is_process_list() {
+        if self.browse_busy || !self.active_rule_cat.is_process_list() {
             return;
         }
+        self.browse_busy = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_executor()
@@ -837,17 +949,24 @@ impl OLEDProtectShell {
                 })
                 .await;
 
-            if let Some(path_str) = picked {
-                let _ = this.update(cx, |view, cx| {
+            let _ = this.update(cx, |view, cx| {
+                view.browse_busy = false;
+                if let Some(path_str) = picked {
                     view.assign_exe_to_active_category(&path_str, cx);
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    pub fn toggle_rule_item(&mut self, raw_value: String, cx: &mut Context<Self>) {
-        let cat = self.active_rule_cat;
+    /// Removes one saved rule from a specific category (reversible with Ctrl+Z).
+    pub fn remove_rule_item(
+        &mut self,
+        cat: RuleCategory,
+        raw_value: String,
+        cx: &mut Context<Self>,
+    ) {
         let is_proc = cat.is_process_list();
         let normalized = if is_proc {
             clean_process_name(&raw_value)
@@ -857,34 +976,17 @@ impl OLEDProtectShell {
         if normalized.is_empty() {
             return;
         }
-        let exists = cat.list(&self.config).iter().any(|v| {
-            if is_proc {
-                clean_process_name(v).eq_ignore_ascii_case(&normalized)
-            } else {
-                v.eq_ignore_ascii_case(&normalized)
-            }
-        });
-        let label = if exists {
-            format!("Removed '{normalized}' from {}", cat.label())
-        } else {
-            format!("Added '{normalized}' to {}", cat.label())
-        };
-
+        let label = format!("Removed '{normalized}' from {}", cat.label());
         self.commit_config_change(
             label,
             move |cfg| {
-                let list = cat.list_mut(cfg);
-                if let Some(pos) = list.iter().position(|v| {
+                cat.list_mut(cfg).retain(|v| {
                     if is_proc {
-                        clean_process_name(v).eq_ignore_ascii_case(&normalized)
+                        !clean_process_name(v).eq_ignore_ascii_case(&normalized)
                     } else {
-                        v.eq_ignore_ascii_case(&normalized)
+                        !v.eq_ignore_ascii_case(&normalized)
                     }
-                }) {
-                    list.remove(pos);
-                } else {
-                    list.push(normalized);
-                }
+                });
             },
             cx,
         );
@@ -961,6 +1063,7 @@ impl OLEDProtectShell {
         // Global Ctrl+K / Ctrl+F focuses Command Search
         if ctrl && (ks.key.eq_ignore_ascii_case("k") || ks.key.eq_ignore_ascii_case("f")) {
             self.active_modal = None;
+            self.settings_menu_open = false;
             self.active_input = ActiveInput::GlobalSearch;
             self.input_cursor = self.global_search.len();
             self.input_selected_all = !self.global_search.is_empty();
@@ -980,6 +1083,7 @@ impl OLEDProtectShell {
             };
             if let Some(tab) = target {
                 self.active_tab = tab;
+                self.settings_menu_open = false;
                 self.global_search.clear();
                 self.active_input = ActiveInput::None;
                 self.input_cursor = 0;
@@ -998,10 +1102,15 @@ impl OLEDProtectShell {
             return;
         }
 
-        // Layered Escape dismiss: modal -> search -> task picker -> blur input -> close window
+        // Layered Escape dismiss: modal -> settings menu -> search -> Add App picker -> blur input -> close window
         if ks.key.eq_ignore_ascii_case("escape") {
             if self.active_modal.is_some() {
                 self.active_modal = None;
+                cx.notify();
+                return;
+            }
+            if self.settings_menu_open {
+                self.settings_menu_open = false;
                 cx.notify();
                 return;
             }
@@ -1013,14 +1122,8 @@ impl OLEDProtectShell {
                 cx.notify();
                 return;
             }
-            if self.task_picker_open {
-                self.task_picker_open = false;
-                if self.active_input == ActiveInput::TaskPickerFilter {
-                    self.active_input = ActiveInput::None;
-                    self.input_cursor = 0;
-                    self.input_selected_all = false;
-                }
-                cx.notify();
+            if self.add_app_picker_open {
+                self.close_add_app_picker(cx);
                 return;
             }
             if self.active_input != ActiveInput::None {
@@ -1034,7 +1137,10 @@ impl OLEDProtectShell {
             return;
         }
 
-        if self.active_modal.is_some() || self.active_input == ActiveInput::None {
+        if self.active_modal.is_some()
+            || self.settings_menu_open
+            || self.active_input == ActiveInput::None
+        {
             return;
         }
 
@@ -1627,7 +1733,7 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Left Expanded-by-Default 4-Tab Sidebar Rail (196px <-> 64px)
+    // Left 4-Tab Sidebar Rail: 196px labeled <-> 64px crisp icon-only (zero labels/badges collapsed)
     // -------------------------------------------------------------------------
     fn render_sidebar_rail(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let p = *palette;
@@ -1637,49 +1743,47 @@ impl OLEDProtectShell {
             .map(|c| c.list(&self.config).len())
             .sum();
         let expanded = self.rail_expanded;
+        let icon_size = if expanded {
+            tokens::ICON_SM
+        } else {
+            tokens::ICON_LG
+        };
 
-        let mut nav_col = div().flex().flex_col().gap(px(6.0)).w_full();
+        let mut nav_col = div().flex().flex_col().gap(px(4.0)).w_full();
+        if !expanded {
+            nav_col = nav_col.items_center();
+        }
 
         for (idx, tab) in TabId::ALL.into_iter().enumerate() {
             let active = !in_search && self.active_tab == tab;
             let tab_label = tab.label();
             let tab_help = tab.hover_help();
             let icon_color = if active { p.accent } else { p.text_secondary };
-            let badge = (tab == TabId::AppsRules).then(|| total_rules.to_string());
+            let badge = (expanded && tab == TabId::AppsRules).then(|| total_rules.to_string());
             let tooltip_title = format!("{tab_label} (Alt+{})", idx + 1);
 
             nav_col = nav_col.child(
                 div()
                     .id(SharedString::from(format!("rail-tab-{idx}")))
                     .relative()
-                    .w_full()
+                    .flex()
+                    .items_center()
+                    .rounded(tokens::RADIUS_CONTROL)
+                    .cursor_pointer()
                     .when(expanded, |d| {
-                        d.h(px(40.0))
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
+                        d.w_full()
+                            .h(px(40.0))
+                            .px(px(12.0))
+                            .gap(px(12.0))
                             .justify_between()
-                            .gap(px(10.0))
                     })
                     .when(!expanded, |d| {
-                        d.h(px(50.0))
-                            .px(px(4.0))
-                            .flex()
-                            .flex_col()
-                            .items_center()
+                        d.w(tokens::RAIL_ICON_BTN)
+                            .h(tokens::RAIL_ICON_BTN)
                             .justify_center()
-                            .gap(px(4.0))
                     })
-                    .rounded(tokens::RADIUS_CONTROL)
-                    .border_1()
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(p.accent_soft).border_color(p.accent_border)
-                    })
-                    .when(!active, |d| {
-                        d.border_color(p.transparent())
-                            .hover(move |s| s.bg(p.bg_row_hover))
-                    })
+                    .when(active, |d| d.bg(p.accent_soft))
+                    .when(!active, |d| d.hover(move |s| s.bg(p.bg_row_hover)))
                     .tooltip(build_tooltip_owned(tooltip_title, tab_help.to_string(), p))
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         if *hovered {
@@ -1690,6 +1794,7 @@ impl OLEDProtectShell {
                         this.global_search.clear();
                         this.active_input = ActiveInput::None;
                         this.input_selected_all = false;
+                        this.settings_menu_open = false;
                         this.active_tab = tab;
                         if tab == TabId::AppsRules || tab == TabId::Diagnostics {
                             this.refresh_telemetry_now(cx);
@@ -1701,24 +1806,30 @@ impl OLEDProtectShell {
                             div()
                                 .absolute()
                                 .left(px(0.0))
-                                .top(px(9.0))
-                                .bottom(px(9.0))
+                                .top(px(11.0))
+                                .bottom(px(11.0))
                                 .w(px(3.0))
                                 .rounded_full()
-                                .bg(p.accent)
-                                .shadow(p.accent_glow_shadow()),
+                                .bg(p.accent),
                         )
                     })
-                    .when(expanded, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .min_w_0()
-                                .flex_1()
-                                .child(icons::tab_icon(tab, icon_color))
-                                .child(
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icons::tab_icon_sized(tab, icon_size, icon_color)),
+                            )
+                            .when(expanded, |d| {
+                                d.child(
                                     div()
                                         .text_sm()
                                         .font_weight(if active {
@@ -1731,104 +1842,96 @@ impl OLEDProtectShell {
                                         } else {
                                             p.text_secondary
                                         })
+                                        .whitespace_nowrap()
                                         .truncate()
                                         .child(tab_label),
-                                ),
-                        )
-                        .when_some(badge.clone(), |inner, b| {
-                            inner.child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(if active { p.accent_soft } else { p.bg_control })
-                                    .border_1()
-                                    .border_color(if active {
-                                        p.accent_border
-                                    } else {
-                                        p.border_subtle
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { p.accent } else { p.text_tertiary })
-                                    .child(b),
-                            )
-                        })
-                    })
-                    .when(!expanded, |d| {
-                        d.child(icons::tab_icon(tab, icon_color))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if active {
-                                        p.text_primary
-                                    } else {
-                                        p.text_tertiary
-                                    })
-                                    .child(tab.short_label()),
-                            )
-                            .when_some(badge, |inner, b| {
-                                inner.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(3.0))
-                                        .right(px(4.0))
-                                        .px(px(4.0))
-                                        .rounded_full()
-                                        .bg(p.bg_control)
-                                        .border_1()
-                                        .border_color(p.border_subtle)
-                                        .text_xs()
-                                        .text_color(if active { p.accent } else { p.text_tertiary })
-                                        .child(b),
                                 )
-                            })
+                            }),
+                    )
+                    .when_some(badge, |d, b| {
+                        d.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(p.bg_control)
+                                .font_family(tokens::FONT_MONO)
+                                .text_xs()
+                                .text_color(if active { p.accent } else { p.text_tertiary })
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(b),
+                        )
                     }),
             );
         }
 
-        let reset_title = "Reset defaults";
-        let reset_body = "Opens a confirmation dialog before restoring OLEDProtect's recommended OLED defaults (5-minute timer, Auto-hide taskbar ON, Discord in Never Block). Reversible with Ctrl+Z.";
+        // Footer: Settings menu entry (Reset Defaults, Debug mode, Windows integration live there).
+        let settings_title = "Settings";
+        let settings_body = "Open the Settings menu: Windows integration, tray icon, opt-in Debug mode, and Reset Defaults.";
+        let settings_open = self.settings_menu_open;
+        let settings_color = if settings_open {
+            p.accent
+        } else {
+            p.text_secondary
+        };
 
-        let reset_btn = div()
-            .id("rail-reset-defaults")
-            .w_full()
-            .h(px(36.0))
-            .px(px(8.0))
-            .rounded(tokens::RADIUS_CONTROL)
-            .bg(p.bg_control)
-            .border_1()
-            .border_color(p.border_subtle)
+        let settings_btn = div()
+            .id("rail-settings-btn")
             .flex()
             .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text_secondary)
+            .rounded(tokens::RADIUS_CONTROL)
             .cursor_pointer()
-            .hover(move |s| {
-                s.bg(p.bg_control_hover)
-                    .border_color(p.border_strong)
-                    .text_color(p.text_primary)
+            .when(expanded, |d| {
+                d.w_full()
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .gap(px(12.0))
+                    .justify_start()
             })
-            .tooltip(build_tooltip(reset_title, reset_body, p))
+            .when(!expanded, |d| {
+                d.w(tokens::RAIL_ICON_BTN)
+                    .h(tokens::RAIL_ICON_BTN)
+                    .justify_center()
+            })
+            .when(settings_open, |d| d.bg(p.accent_soft))
+            .when(!settings_open, |d| d.hover(move |s| s.bg(p.bg_row_hover)))
+            .tooltip(build_tooltip(settings_title, settings_body, p))
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 if *hovered {
-                    this.set_hover(reset_title.to_uppercase(), reset_body, cx);
+                    this.set_hover(settings_title.to_uppercase(), settings_body, cx);
                 }
             }))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.active_modal = Some(ModalKind::ResetDefaults);
-                cx.notify();
+                this.toggle_settings_menu(cx);
             }))
-            .child("↺")
-            .when(expanded, |d| d.child("Reset defaults"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icons::icon(
+                        icons::IconKind::Settings,
+                        icon_size,
+                        settings_color,
+                    )),
+            )
+            .when(expanded, |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if settings_open {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child("Settings"),
+                )
+            });
 
         div()
             .w(if expanded {
@@ -1846,9 +1949,537 @@ impl OLEDProtectShell {
             .flex()
             .flex_col()
             .justify_between()
+            .when(!expanded, |d| d.items_center())
             .flex_shrink_0()
             .child(nav_col)
-            .child(reset_btn)
+            .child(settings_btn)
+            .into_any_element()
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings Menu: Windows integration, Debug mode (opt-in), Maintenance.
+    // Rendered as a SIBLING overlay (scrim + drawer) so the page behind never scroll-traps.
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_settings_button(
+        &self,
+        id: &'static str,
+        label: String,
+        enabled: bool,
+        tip_title: &'static str,
+        tip_body: String,
+        palette: &ThemePalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *palette;
+        let hover_body = tip_body.clone();
+        div()
+            .id(id)
+            .h(px(32.0))
+            .px(px(13.0))
+            .rounded(tokens::RADIUS_CONTROL)
+            .border_1()
+            .flex()
+            .items_center()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(enabled, |d| {
+                d.bg(p.bg_control)
+                    .border_color(p.border_hairline)
+                    .text_color(p.text_primary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+            })
+            .when(!enabled, |d| {
+                d.bg(p.bg_control_disabled)
+                    .border_color(p.border_hairline)
+                    .text_color(p.text_disabled)
+            })
+            .tooltip(build_tooltip_owned(tip_title.to_string(), tip_body, p))
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                if *hovered {
+                    this.set_hover(tip_title.to_uppercase(), hover_body.clone(), cx);
+                }
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if enabled {
+                    on_click(this, window, cx);
+                }
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_settings_menu(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let p = *palette;
+        let installed_mode = self.profile.allow_os_integration();
+
+        // ── Runtime / Windows integration ──────────────────────────────────
+        let tray_row = self.render_toggle_row(
+            "settings-tray-icon",
+            "Show tray icon",
+            "Keep OLEDProtect's monitor icon visible in the system tray.",
+            "Displays OLEDProtect's 0 MB GPU VRAM tray icon for quick pause, sweep, and Settings access (showTrayIcon).",
+            self.config.show_tray_icon,
+            palette,
+            |this, _win, cx| {
+                let next = !this.config.show_tray_icon;
+                this.commit_config_change(
+                    if next {
+                        "Show tray icon ON"
+                    } else {
+                        "Show tray icon OFF"
+                    },
+                    move |cfg| cfg.show_tray_icon = next,
+                    cx,
+                );
+            },
+            cx,
+        );
+
+        let runtime_section = if installed_mode {
+            let startup_sub = if self.startup_busy {
+                "Updating Windows logon task..."
+            } else {
+                "Launch OLEDProtect automatically when you sign in."
+            };
+            glass_section(
+                "Windows integration",
+                palette,
+                vec![
+                    self.render_toggle_row(
+                        "settings-startup-toggle",
+                        "Start with Windows",
+                        startup_sub,
+                        "Registers a clean per-user Windows Task Scheduler logon task (OLEDProtect_AutoStart) via native COM ITaskService — zero admin rights and zero HKLM or HKCU\\Run registry writes.",
+                        self.startup_enabled,
+                        palette,
+                        |this, _win, cx| {
+                            this.toggle_startup(cx);
+                        },
+                        cx,
+                    ),
+                    tray_row,
+                    self.render_action_row(
+                        "settings-uninstall-action",
+                        "Uninstall OLEDProtect",
+                        "Stop protection, restore taskbar auto-hide, and remove installed files.",
+                        "Uninstall…",
+                        "Opens a confirmation dialog before launching clean uninstall: removes OLEDProtect_AutoStart, restores your original taskbar auto-hide from backup_state.json, and deletes all installed files.",
+                        false,
+                        true,
+                        palette,
+                        |this, _win, cx| {
+                            this.settings_menu_open = false;
+                            this.active_modal = Some(ModalKind::Uninstall);
+                            cx.notify();
+                        },
+                        cx,
+                    ),
+                ],
+            )
+        } else {
+            let portable_tip = "OLEDProtect Portable stores optional config next to the executable in an isolated namespace and never writes to the Windows Registry, Task Scheduler, or Start Menu.";
+            let portable_row = div()
+                .id("settings-portable-row")
+                .mx(px(6.0))
+                .my(px(2.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(tokens::RADIUS_CONTROL)
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .hover(move |s| s.bg(p.bg_row_hover))
+                .tooltip(build_tooltip("Portable mode", portable_tip, p))
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    if *hovered {
+                        this.set_hover("PORTABLE MODE", portable_tip, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(p.text_tertiary)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .whitespace_nowrap()
+                        .child("Portable mode · Zero OS writes"),
+                )
+                .into_any_element();
+            glass_section("Runtime", palette, vec![portable_row, tray_row])
+        };
+
+        // ── Diagnostics & Debug (strictly opt-in, zero-log by default) ──────
+        let mut best_log = 2usize;
+        let mut best_diff = i64::MAX;
+        for (i, &kb) in LOG_SIZE_KB.iter().enumerate() {
+            let diff = (i64::from(self.config.max_log_size_kb) - i64::from(kb)).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_log = i;
+            }
+        }
+        let debug_on = self.config.log_enabled || self.profile.debug_cli;
+
+        let debug_sub: &'static str = if self.profile.debug_cli {
+            "Active for this session via --debug. Toggle to keep logging on next launch."
+        } else {
+            "Off by default. Record bounded rotating logs to oledprotect-debug.log."
+        };
+        let mut debug_rows: Vec<AnyElement> = vec![self.render_toggle_row(
+            "settings-debug-toggle",
+            "Debug mode",
+            debug_sub,
+            "Zero logs are written by default. Enable Debug mode here or pass --debug on the command line to record bounded rotating diagnostic logs to oledprotect-debug.log on a non-blocking background thread.",
+            self.config.log_enabled,
+            palette,
+            |this, _win, cx| {
+                let next = !this.config.log_enabled;
+                this.commit_config_change(
+                    if next {
+                        "Debug mode ON"
+                    } else {
+                        "Debug mode OFF"
+                    },
+                    move |cfg| cfg.log_enabled = next,
+                    cx,
+                );
+            },
+            cx,
+        )];
+
+        if debug_on {
+            let size_title = "Max log size";
+            let size_tip = "Maximum size of oledprotect-debug.log (maxLogSizeKB) before automatically rotating to .old. Default: 512 KB.";
+            let dec_idx = best_log.saturating_sub(1);
+            let inc_idx = (best_log + 1).min(LOG_SIZE_KB.len() - 1);
+            let build_step_btn = |id: &'static str,
+                                  tip_title: &'static str,
+                                  glyph: &'static str,
+                                  target: usize,
+                                  disabled: bool,
+                                  cx: &mut Context<Self>| {
+                let kb = LOG_SIZE_KB[target];
+                let lbl = LOG_SIZE_LABELS[target];
+                div()
+                    .id(id)
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(tokens::RADIUS_CONTROL)
+                    .bg(p.bg_control)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .when(disabled, |d| d.text_color(p.text_disabled))
+                    .when(!disabled, |d| {
+                        d.text_color(p.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+                    })
+                    .tooltip(build_tooltip(tip_title, size_tip, p))
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        if *hovered {
+                            this.set_hover(tip_title.to_uppercase(), size_tip, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !disabled {
+                            this.commit_config_change(
+                                format!("Max log size -> {lbl}"),
+                                move |cfg| cfg.max_log_size_kb = kb,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(glyph)
+            };
+            let dec_btn = build_step_btn(
+                "settings-log-dec",
+                "Decrease max log size",
+                "−",
+                dec_idx,
+                best_log == 0,
+                cx,
+            );
+            let inc_btn = build_step_btn(
+                "settings-log-inc",
+                "Increase max log size",
+                "+",
+                inc_idx,
+                best_log + 1 >= LOG_SIZE_KB.len(),
+                cx,
+            );
+            debug_rows.push(
+                div()
+                    .id("settings-log-size-row")
+                    .mx(px(6.0))
+                    .my(px(2.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(tokens::RADIUS_CONTROL)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .hover(move |s| s.bg(p.bg_row_hover))
+                    .tooltip(build_tooltip(size_title, size_tip, p))
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        if *hovered {
+                            this.set_hover(size_title.to_uppercase(), size_tip, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(size_title),
+                            )
+                            .child(info_badge(p)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .child(dec_btn)
+                            .child(
+                                div()
+                                    .min_w(px(54.0))
+                                    .flex()
+                                    .justify_center()
+                                    .font_family(tokens::FONT_MONO)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(LOG_SIZE_LABELS[best_log]),
+                            )
+                            .child(inc_btn),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let log_exists = self.telemetry.debug_log_exists;
+        let dir_exists = self.telemetry.data_dir_exists;
+        let open_log_label = if log_exists {
+            format!(
+                "Open Debug Log ({})",
+                format_log_bytes(self.telemetry.debug_log_bytes)
+            )
+        } else {
+            "Open Debug Log".to_string()
+        };
+        let open_log_tip = if log_exists {
+            format!(
+                "Opens {} in Notepad.",
+                self.profile.debug_log_path.display()
+            )
+        } else {
+            "No debug log file exists yet. Turn on Debug mode or launch with --debug to create one — OLEDProtect never creates empty log files.".to_string()
+        };
+        let open_dir_tip = if dir_exists {
+            format!(
+                "Opens {} in Windows File Explorer.",
+                self.profile.data_dir.display()
+            )
+        } else {
+            "The OLEDProtect data folder does not exist yet — nothing has been written to disk."
+                .to_string()
+        };
+
+        let open_log_btn = self.render_settings_button(
+            "settings-open-debug-log",
+            open_log_label,
+            log_exists,
+            "Open Debug Log",
+            open_log_tip,
+            palette,
+            |this, _win, cx| {
+                if !this.telemetry.debug_log_exists {
+                    return;
+                }
+                let path = this.profile.debug_log_path.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        // Strict zero-create guard: only open if the file actually exists.
+                        if path.exists() {
+                            platform::open_file_in_notepad(&path);
+                        }
+                    })
+                    .detach();
+            },
+            cx,
+        );
+        let open_dir_btn = self.render_settings_button(
+            "settings-open-folder",
+            "Open folder".to_string(),
+            dir_exists,
+            "Open folder",
+            open_dir_tip,
+            palette,
+            |this, _win, cx| {
+                let dir = this.profile.data_dir.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if dir.exists() {
+                            platform::open_folder_in_explorer(&dir);
+                        }
+                    })
+                    .detach();
+            },
+            cx,
+        );
+        debug_rows.push(
+            div()
+                .id("settings-debug-actions")
+                .mx(px(6.0))
+                .my(px(2.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(open_log_btn)
+                .child(open_dir_btn)
+                .into_any_element(),
+        );
+        let debug_section = glass_section("Diagnostics & debug", palette, debug_rows);
+
+        // ── Maintenance ─────────────────────────────────────────────────────
+        let maintenance_section = glass_section(
+            "Maintenance",
+            palette,
+            vec![self.render_action_row(
+                "settings-reset-defaults",
+                "Reset defaults",
+                "Restore the recommended 5-minute timer, exemptions, and app rules.",
+                "Reset Defaults…",
+                "Opens a confirmation dialog before restoring OLEDProtect's recommended OLED defaults (5-minute timer, Auto-hide taskbar ON, Discord in Never Block). Reversible with Ctrl+Z.",
+                false,
+                true,
+                palette,
+                |this, _win, cx| {
+                    this.settings_menu_open = false;
+                    this.active_modal = Some(ModalKind::ResetDefaults);
+                    cx.notify();
+                },
+                cx,
+            )],
+        );
+
+        let close_title = "Close Settings menu";
+        let close_body = "Dismiss the Settings menu (Esc).";
+        let drawer = div()
+            .id("settings-menu-drawer")
+            .absolute()
+            .top(px(10.0))
+            .right(px(10.0))
+            .bottom(px(10.0))
+            .w(tokens::SETTINGS_MENU_W)
+            .rounded(tokens::RADIUS_PANE)
+            .bg(p.bg_menu)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow(p.menu_shadows())
+            .occlude()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(52.0))
+                    .px(px(18.0))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .font_family(tokens::FONT_DISPLAY)
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Settings"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-menu-close")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(tokens::RADIUS_CONTROL)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_row_hover))
+                            .tooltip(build_tooltip(close_title, close_body, p))
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                if *hovered {
+                                    this.set_hover(close_title.to_uppercase(), close_body, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_settings_menu(cx);
+                            }))
+                            .child(icons::icon_close(p.text_secondary)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-menu-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(runtime_section)
+                    .child(debug_section)
+                    .child(maintenance_section),
+            );
+
+        div()
+            .absolute()
+            .top(tokens::TITLEBAR_H)
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(
+                div()
+                    .id("settings-menu-scrim")
+                    .absolute()
+                    .inset_0()
+                    .bg(p.bg_modal_scrim)
+                    .occlude()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_settings_menu(cx);
+                    })),
+            )
+            .child(drawer)
             .into_any_element()
     }
 
@@ -1959,11 +2590,8 @@ impl OLEDProtectShell {
                         div()
                             .id("header-autosaved-pill")
                             .h(px(28.0))
-                            .px(px(10.0))
+                            .px(px(8.0))
                             .rounded_full()
-                            .bg(p.accent_soft)
-                            .border_1()
-                            .border_color(p.accent_border)
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -1973,12 +2601,12 @@ impl OLEDProtectShell {
                                     this.set_hover("AUTO-SAVED", auto_tip, cx);
                                 }
                             }))
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.accent))
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(p.accent))
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.accent)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_tertiary)
                                     .child("Auto-saved"),
                             ),
                     ),
@@ -2265,6 +2893,13 @@ impl OLEDProtectShell {
                     ),
             );
 
+        // Live Diagnostics already shows the same countdown in its status hero, so the floating
+        // telemetry pill stays hidden there (toasts above still appear).
+        let hide_pill =
+            self.active_tab == TabId::Diagnostics && self.global_search.trim().is_empty();
+        if hide_pill {
+            return stack.into_any_element();
+        }
         stack.child(dock_pill).into_any_element()
     }
 }
@@ -2297,14 +2932,21 @@ impl Render for OLEDProtectShell {
             self.active_input == ActiveInput::GlobalSearch,
             self.input_cursor,
             self.input_selected_all,
+            self.settings_menu_open,
             |_win, cx| {
                 Self::with_shell(cx, |this, cx| {
                     this.rail_expanded = !this.rail_expanded;
                     cx.notify();
                 });
             },
+            |_win, cx| {
+                Self::with_shell(cx, |this, cx| {
+                    this.toggle_settings_menu(cx);
+                });
+            },
             |win, cx| {
                 Self::with_shell(cx, |this, cx| {
+                    this.settings_menu_open = false;
                     this.active_input = ActiveInput::GlobalSearch;
                     this.input_cursor = this.global_search.len();
                     this.input_selected_all = false;
@@ -2323,6 +2965,10 @@ impl Render for OLEDProtectShell {
             },
             Self::on_component_hover,
         );
+
+        let settings_overlay = self
+            .settings_menu_open
+            .then(|| self.render_settings_menu(&palette, cx));
 
         let modal_overlay = self.active_modal.map(|kind| match kind {
             ModalKind::ResetDefaults => render_confirm_modal(
@@ -2419,6 +3065,7 @@ impl Render for OLEDProtectShell {
                             .child(render_inspector_dock(&self.hover, &palette)),
                     ),
             )
+            .when_some(settings_overlay, |d, menu| d.child(menu))
             .when_some(modal_overlay, |d, modal| d.child(modal))
     }
 }
@@ -2471,6 +3118,7 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
         false
     };
     let (debug_log_exists, debug_log_bytes) = inspect_debug_log(&profile.debug_log_path);
+    let data_dir_exists = profile.data_dir.exists();
     let running_tasks = platform::enumerate_running_tasks(&report.active_audio_sessions);
 
     TelemetrySnapshot {
@@ -2482,9 +3130,20 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
         is_installed,
         debug_log_exists,
         debug_log_bytes,
+        data_dir_exists,
         daemon_state,
         daemon_connected,
         running_tasks,
+    }
+}
+
+fn format_log_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
     }
 }
 
