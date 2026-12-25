@@ -157,16 +157,11 @@ impl AppRuleKind {
             return None;
         }
         let def = AppConfig::default();
-        for kind in Self::ALL {
-            if kind
-                .list(&def)
+        Self::ALL.into_iter().find(|kind| {
+            kind.list(&def)
                 .iter()
                 .any(|v| clean_process_name(v).eq_ignore_ascii_case(&needle))
-            {
-                return Some(kind);
-            }
-        }
-        None
+        })
     }
 
     /// Primary shipped apps surfaced in `My rules` by default; additional built-ins remain editable under `All`.
@@ -184,16 +179,11 @@ impl AppRuleKind {
         if needle.is_empty() {
             return None;
         }
-        for kind in Self::ALL {
-            if kind
-                .list(cfg)
+        Self::ALL.into_iter().find(|kind| {
+            kind.list(cfg)
                 .iter()
                 .any(|v| clean_process_name(v).eq_ignore_ascii_case(&needle))
-            {
-                return Some(kind);
-            }
-        }
-        None
+        })
     }
 
     /// Cleanly assigns `raw_exe` to `self`, removing it from the other 4 per-app lists so every app
