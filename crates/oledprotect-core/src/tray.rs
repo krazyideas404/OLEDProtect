@@ -144,96 +144,104 @@ mod win_tray {
         }
     }
 
+    const TRAY_LOGO_DIM: usize = 32;
+    const TRAY_LOGO_RGBA: &[u8] = include_bytes!("../../../assets/tray_icon_32.rgba");
+
+    fn sample_logo_rgba(u: f32, v: f32) -> (u8, u8, u8, u8) {
+        let max_idx = (TRAY_LOGO_DIM - 1) as f32;
+        let fx = (u * max_idx).clamp(0.0, max_idx);
+        let fy = (v * max_idx).clamp(0.0, max_idx);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(TRAY_LOGO_DIM - 1);
+        let y1 = (y0 + 1).min(TRAY_LOGO_DIM - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let fetch = |x: usize, y: usize| -> [f32; 4] {
+            let idx = (y * TRAY_LOGO_DIM + x) * 4;
+            if idx + 3 < TRAY_LOGO_RGBA.len() {
+                [
+                    f32::from(TRAY_LOGO_RGBA[idx]),
+                    f32::from(TRAY_LOGO_RGBA[idx + 1]),
+                    f32::from(TRAY_LOGO_RGBA[idx + 2]),
+                    f32::from(TRAY_LOGO_RGBA[idx + 3]),
+                ]
+            } else {
+                [0.0; 4]
+            }
+        };
+
+        let c00 = fetch(x0, y0);
+        let c10 = fetch(x1, y0);
+        let c01 = fetch(x0, y1);
+        let c11 = fetch(x1, y1);
+        let mut out = [0u8; 4];
+        for i in 0..4 {
+            let top = c00[i] + (c10[i] - c00[i]) * tx;
+            let bot = c01[i] + (c11[i] - c01[i]) * tx;
+            out[i] = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+        }
+        (out[0], out[1], out[2], out[3])
+    }
+
     fn create_monitor_tray_icon(width: usize, height: usize, paused: bool) -> HICON {
         let w = width.clamp(16, 128);
         let h = height.clamp(16, 128);
         let mut bgra = vec![0u8; w * h * 4];
-        let mut set_px = |x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
-            if x < w && y < h {
+        let mask_stride = w.div_ceil(16) * 2;
+        let mut mask_bits = vec![0u8; mask_stride * h];
+
+        for y in 0..h {
+            let v = if h > 1 {
+                y as f32 / (h - 1) as f32
+            } else {
+                0.0
+            };
+            for x in 0..w {
+                let u = if w > 1 {
+                    x as f32 / (w - 1) as f32
+                } else {
+                    0.0
+                };
+                let (mut r, mut g, mut b, mut a) = sample_logo_rgba(u, v);
+
+                if paused {
+                    // Gently dim active logo and overlay a crisp amber pause badge bottom-right.
+                    r = ((u16::from(r) * 145) >> 8) as u8;
+                    g = ((u16::from(g) * 145) >> 8) as u8;
+                    b = ((u16::from(b) * 145) >> 8) as u8;
+
+                    let bx = (w as f32) * 0.74;
+                    let by = (h as f32) * 0.74;
+                    let rad = ((w.min(h) as f32) * 0.24).max(3.0);
+                    let dx = x as f32 - bx;
+                    let dy = y as f32 - by;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= rad {
+                        r = 245;
+                        g = 158;
+                        b = 11;
+                        a = 255;
+                    } else if dist <= rad + 1.1 {
+                        r = 12;
+                        g = 12;
+                        b = 16;
+                        a = 255;
+                    }
+                }
+
                 let idx = (y * w + x) * 4;
                 bgra[idx] = b;
                 bgra[idx + 1] = g;
                 bgra[idx + 2] = r;
                 bgra[idx + 3] = a;
-            }
-        };
 
-        let (bg_r, bg_g, bg_b) = if paused { (18, 14, 8) } else { (10, 14, 18) };
-        let (bz_r, bz_g, bz_b) = if paused {
-            (245, 158, 11)
-        } else {
-            (29, 216, 156)
-        };
-        let (gl_r, gl_g, gl_b) = if paused {
-            (251, 191, 36)
-        } else {
-            (52, 232, 174)
-        };
-
-        let border = (w / 16).max(1);
-        let bx0 = (w / 16).max(1);
-        let bx1 = w - 1 - bx0;
-        let by0 = (h * 2) / 16;
-        let by1 = (h * 11) / 16;
-
-        for y in by0..=by1 {
-            for x in bx0..=bx1 {
-                set_px(x, y, bg_r, bg_g, bg_b, 255);
-            }
-        }
-        for t in 0..border {
-            for x in bx0..=bx1 {
-                set_px(x, by0 + t, bz_r, bz_g, bz_b, 255);
-                set_px(x, by1.saturating_sub(t), bz_r, bz_g, bz_b, 255);
-            }
-            for y in by0..=by1 {
-                set_px(bx0 + t, y, bz_r, bz_g, bz_b, 255);
-                set_px(bx1.saturating_sub(t), y, bz_r, bz_g, bz_b, 255);
-            }
-        }
-        let cy0 = (h * 5) / 16;
-        let cy1 = (h * 9) / 16;
-        if paused {
-            let l0 = (w * 5) / 16;
-            let l1 = (w * 7) / 16;
-            let r0 = (w * 9) / 16;
-            let r1 = (w * 11) / 16;
-            for y in cy0..cy1 {
-                for x in l0..l1 {
-                    set_px(x, y, gl_r, gl_g, gl_b, 255);
-                }
-                for x in r0..r1 {
-                    set_px(x, y, gl_r, gl_g, gl_b, 255);
-                }
-            }
-        } else {
-            let cx0 = (w * 6) / 16;
-            let cx1 = (w * 10) / 16;
-            for y in cy0..cy1 {
-                for x in cx0..cx1 {
-                    set_px(x, y, gl_r, gl_g, gl_b, 255);
+                if a < 16 {
+                    mask_bits[y * mask_stride + (x >> 3)] |= 0x80 >> (x & 7);
                 }
             }
         }
-        let stem_x0 = (w * 7) / 16;
-        let stem_x1 = (w * 9) / 16;
-        let stand_y0 = (h * 13) / 16;
-        let stand_y1 = (stand_y0 + border).min(h);
-        for y in (by1 + 1)..stand_y0 {
-            for x in stem_x0..stem_x1 {
-                set_px(x, y, bz_r, bz_g, bz_b, 255);
-            }
-        }
-        let base_x0 = (w * 5) / 16;
-        let base_x1 = (w * 11) / 16;
-        for y in stand_y0..stand_y1 {
-            for x in base_x0..base_x1 {
-                set_px(x, y, bz_r, bz_g, bz_b, 255);
-            }
-        }
-
-        let mask_stride = w.div_ceil(16) * 2;
-        let mask_bits = vec![0u8; mask_stride * h];
 
         // SAFETY: `bgra` has `w * h * 4` bytes (32 bpp) and `mask_bits` has `mask_stride * h` bytes
         // (1 bpp WORD-aligned rows); both GDI bitmaps are deleted after CreateIconIndirect copies them.

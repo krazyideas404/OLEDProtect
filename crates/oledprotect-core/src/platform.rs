@@ -1140,6 +1140,47 @@ mod win_impl {
         }
     }
 
+    /// Pure in-memory Win32 geometry probe returning `true` when the auto-hidden Windows taskbar
+    /// (`Shell_TrayWnd`) is currently popped up (extending more than 6 px into its monitor, e.g.,
+    /// forced open by an orange flashing Discord/Steam notification). Zero disk or registry writes.
+    pub fn is_taskbar_popped_up() -> bool {
+        let class = to_wide("Shell_TrayWnd");
+        // SAFETY: `class` is NUL-terminated UTF-16; reads Shell_TrayWnd and monitor bounds in-memory.
+        unsafe {
+            let Ok(tray_hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else {
+                return false;
+            };
+            if tray_hwnd.0.is_null() || !IsWindowVisible(tray_hwnd).as_bool() {
+                return false;
+            }
+            let mut tb = RECT::default();
+            if GetWindowRect(tray_hwnd, &mut tb).is_err() {
+                return false;
+            }
+            let monitor = MonitorFromWindow(tray_hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.0.is_null() {
+                return false;
+            }
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                return false;
+            }
+            super::is_taskbar_rect_popped_up(
+                tb.left,
+                tb.top,
+                tb.right,
+                tb.bottom,
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right,
+                mi.rcMonitor.bottom,
+            )
+        }
+    }
+
     pub(crate) fn flush_taskbar_worker(timeout: Duration) {
         if let Some(worker) = TASKBAR_WORKER.get() {
             let deadline = Instant::now() + timeout;
@@ -2348,6 +2389,9 @@ mod win_impl {
     }
     pub fn set_taskbar_auto_hide(_: bool) {}
     pub fn ensure_taskbar_autohide_hidden() {}
+    pub fn is_taskbar_popped_up() -> bool {
+        false
+    }
     #[allow(dead_code)]
     pub(crate) fn flush_taskbar_worker(_: Duration) {}
     pub fn get_active_audio_sessions() -> Vec<ActiveAudioSessionInfo> {
@@ -2410,11 +2454,65 @@ mod win_impl {
     pub fn open_folder_in_explorer(_: &Path) {}
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_taskbar_rect_popped_up(
+    tb_left: i32,
+    tb_top: i32,
+    tb_right: i32,
+    tb_bottom: i32,
+    mon_left: i32,
+    mon_top: i32,
+    mon_right: i32,
+    mon_bottom: i32,
+) -> bool {
+    let tb_w = tb_right.saturating_sub(tb_left);
+    let tb_h = tb_bottom.saturating_sub(tb_top);
+    if tb_w <= 0 || tb_h <= 0 {
+        return false;
+    }
+    let overlap_w = tb_right
+        .min(mon_right)
+        .saturating_sub(tb_left.max(mon_left));
+    let overlap_h = tb_bottom
+        .min(mon_bottom)
+        .saturating_sub(tb_top.max(mon_top));
+    if overlap_w <= 0 || overlap_h <= 0 {
+        return false;
+    }
+    if tb_w >= tb_h {
+        overlap_h > 6
+    } else {
+        overlap_w > 6
+    }
+}
+
 pub use win_impl::*;
 
 #[cfg(test)]
 mod tests {
-    use super::RawInputFilter;
+    use super::{RawInputFilter, is_taskbar_rect_popped_up};
+
+    #[test]
+    fn taskbar_rect_detects_popped_up_vs_tucked_sliver() {
+        // Bottom-docked 1920x1080 monitor: tucked 2px sliver -> NOT popped up
+        assert!(!is_taskbar_rect_popped_up(
+            0, 1078, 1920, 1126, 0, 0, 1920, 1080
+        ));
+        // Bottom-docked: popped up 48px (e.g. orange flashing Discord/Steam notification)
+        assert!(is_taskbar_rect_popped_up(
+            0, 1032, 1920, 1080, 0, 0, 1920, 1080
+        ));
+        // Top-docked: tucked 2px vs popped up 40px
+        assert!(!is_taskbar_rect_popped_up(
+            0, -38, 1920, 2, 0, 0, 1920, 1080
+        ));
+        assert!(is_taskbar_rect_popped_up(0, 0, 1920, 40, 0, 0, 1920, 1080));
+        // Left-docked vertical taskbar: tucked 2px vs popped up 60px
+        assert!(!is_taskbar_rect_popped_up(
+            -58, 0, 2, 1080, 0, 0, 1920, 1080
+        ));
+        assert!(is_taskbar_rect_popped_up(0, 0, 60, 1080, 0, 0, 1920, 1080));
+    }
 
     #[test]
     fn mouse_filter_ignores_zero_pixel_and_micro_jitter() {

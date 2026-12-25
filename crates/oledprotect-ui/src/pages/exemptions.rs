@@ -414,6 +414,14 @@ pub fn render_exemptions_page(
         .flex()
         .flex_col()
         .gap(px(16.0))
+        .child(
+            div()
+                .font_family(tokens::FONT_DISPLAY)
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child("Exemptions"),
+        )
         .child(gaming_card)
         .child(media_card)
         .child(calls_recording_card)

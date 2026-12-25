@@ -110,17 +110,17 @@ pub fn render_titlebar(
                         .child(icons::icon_sidebar_toggle(rail_expanded, p.text_secondary)),
                 ),
         )
-        // Left sibling 2: brand shield + OLEDProtect title (draggable, non-interactive)
+        // Left sibling 2: brand logo + OLEDProtect title + version (draggable, non-interactive)
         .child(
             div()
                 .h_full()
                 .pr(px(8.0))
                 .flex()
                 .items_center()
-                .gap(px(9.0))
+                .gap(px(8.0))
                 .flex_shrink_0()
                 .window_control_area(WindowControlArea::Drag)
-                .child(icons::icon(IconKind::Brand, 16.0, p.accent))
+                .child(icons::brand_logo(20.0))
                 .child(
                     div()
                         .text_xs()
@@ -128,6 +128,14 @@ pub fn render_titlebar(
                         .text_color(p.text_primary)
                         .whitespace_nowrap()
                         .child(window_title),
+                )
+                .child(
+                    div()
+                        .font_family(crate::tokens::FONT_MONO)
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .whitespace_nowrap()
+                        .child(format!("v{}", oledprotect_core::profile::APP_VERSION)),
                 ),
         )
         // Left sibling 3 (optional): single quiet mode label, strictly OUTSIDE Drag

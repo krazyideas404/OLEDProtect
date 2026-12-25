@@ -5,10 +5,28 @@
 use crate::state::TabId;
 use crate::tokens;
 use gpui::{
-    AnyElement, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, Rgba,
-    StrokeOptions, Window, canvas, div, point, prelude::*, px,
+    AnyElement, Hsla, Image, ImageFormat, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point,
+    Rgba, StrokeOptions, Window, canvas, div, img, point, prelude::*, px,
 };
 use std::f32::consts::PI;
+use std::sync::{Arc, OnceLock};
+
+static BRAND_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+
+/// Renders the embedded Cobalt Black Hole transparent PNG logo at the requested logical pixel size.
+pub fn brand_logo(size: f32) -> AnyElement {
+    let image = Arc::clone(BRAND_LOGO_IMAGE.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/logo_48.png").to_vec(),
+        ))
+    }));
+    img(image)
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .into_any_element()
+}
 
 /// Catalog of all bespoke OLEDProtect vector icons designed on a 24x24 viewBox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +35,10 @@ pub enum IconKind {
     Shield,
     Exemptions,
     AppsRules,
+    Filters,
+    Presets,
     Activity,
+    Tag,
     Settings,
     Plus,
     Minus,
@@ -196,6 +217,46 @@ fn paint_icon(kind: IconKind, grid: &IconGrid, color: Hsla, window: &mut Window)
             grid.add_rounded_rect(&mut pb, 13.4, 3.6, 7.0, 7.0, 2.0);
             grid.add_rounded_rect(&mut pb, 3.6, 13.4, 7.0, 7.0, 2.0);
             grid.add_rounded_rect(&mut pb, 13.4, 13.4, 7.0, 7.0, 2.0);
+            paint_pb(window, pb, color);
+        }
+        IconKind::Filters => {
+            // Crisp minimal funnel silhouette matching 24x24 optical stroke weight
+            let mut pb = grid.stroke_builder(1.8);
+            pb.move_to(grid.pt(3.5, 4.5));
+            pb.line_to(grid.pt(20.5, 4.5));
+            pb.line_to(grid.pt(14.0, 12.2));
+            pb.line_to(grid.pt(14.0, 18.8));
+            pb.line_to(grid.pt(10.0, 20.4));
+            pb.line_to(grid.pt(10.0, 12.2));
+            pb.close();
+            paint_pb(window, pb, color);
+        }
+        IconKind::Presets => {
+            // Crisp stacked diamond layers icon
+            let mut pb = grid.stroke_builder(1.8);
+            pb.move_to(grid.pt(12.0, 3.4));
+            pb.line_to(grid.pt(20.6, 7.8));
+            pb.line_to(grid.pt(12.0, 12.2));
+            pb.line_to(grid.pt(3.4, 7.8));
+            pb.close();
+            pb.move_to(grid.pt(3.4, 12.2));
+            pb.line_to(grid.pt(12.0, 16.6));
+            pb.line_to(grid.pt(20.6, 12.2));
+            pb.move_to(grid.pt(3.4, 16.2));
+            pb.line_to(grid.pt(12.0, 20.6));
+            pb.line_to(grid.pt(20.6, 16.2));
+            paint_pb(window, pb, color);
+        }
+        IconKind::Tag => {
+            // Minimal category tag glyph
+            let mut pb = grid.stroke_builder(1.8);
+            pb.move_to(grid.pt(4.0, 4.0));
+            pb.line_to(grid.pt(11.6, 4.0));
+            pb.line_to(grid.pt(20.0, 12.4));
+            pb.line_to(grid.pt(12.4, 20.0));
+            pb.line_to(grid.pt(4.0, 11.6));
+            pb.close();
+            grid.add_circle(&mut pb, 8.2, 8.2, 1.3);
             paint_pb(window, pb, color);
         }
         IconKind::Activity => {
@@ -478,11 +539,13 @@ fn tab_icon_kind(tab: TabId) -> IconKind {
         TabId::Protection => IconKind::Shield,
         TabId::Exemptions => IconKind::Exemptions,
         TabId::AppsRules => IconKind::AppsRules,
-        TabId::Diagnostics => IconKind::Activity,
+        TabId::Filters => IconKind::Filters,
+        TabId::Presets => IconKind::Presets,
+        TabId::LiveActivity => IconKind::Activity,
     }
 }
 
-/// Crisp vector icon for each of the 4 consolidated Settings tabs (default 18px).
+/// Crisp vector icon for each of the 6 Settings tabs (default 18px).
 pub fn tab_icon(tab: TabId, color: Rgba) -> AnyElement {
     tab_icon_sized(tab, tokens::ICON_MD, color)
 }
@@ -498,7 +561,9 @@ pub fn nav_icon(idx: usize, color: Rgba) -> AnyElement {
         0 => TabId::Protection,
         1 => TabId::Exemptions,
         2 => TabId::AppsRules,
-        _ => TabId::Diagnostics,
+        3 => TabId::Filters,
+        4 => TabId::Presets,
+        _ => TabId::LiveActivity,
     };
     tab_icon(tab, color)
 }

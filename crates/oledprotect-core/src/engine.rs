@@ -312,6 +312,10 @@ impl MonitorEngine {
                 self.status_text = "Protected (desktop clear)".to_string();
                 return self.status_text.clone();
             }
+            if platform::get_taskbar_auto_hide() && platform::is_taskbar_popped_up() {
+                platform::clear_taskbar_flashes_and_dismiss();
+                self.log("INFO Taskbar popped up while idle; cleared flashes and re-hid taskbar.");
+            }
             self.status_text = "Protected (apps minimized)".to_string();
             return self.status_text.clone();
         }

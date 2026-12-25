@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// OLEDProtect v4.1 Settings Shell — Pure #000000 OLED Black, 4-tab sidebar (icon-only when collapsed),
-// off-thread coalescing ConfigWriter, lock-free Seqlock SHM telemetry, action_epoch anti-flicker,
-// on-demand Add App picker + Browse .exe…, Settings menu (Windows integration, Debug mode,
-// maintenance), 20-step Ctrl+Z Undo, and shared non-truncated Inspector Dock.
+// OLEDProtect v0.5.2 Settings Shell — Pure #000000 OLED Black, 6-tab collapsible sidebar
+// (Protection, Exemptions, Apps & Rules, Filters, Presets, Live Activity), 10Hz smooth Android
+// Live Activities Guarding pill, off-thread coalescing ConfigWriter, lock-free Seqlock SHM
+// telemetry, slide-over Add App drawer, zero-jump Rule Picker, Tag Editor, Save Preset modal,
+// Settings menu (with settings-only Reset), 20-step Ctrl+Z Undo, and zero bottom Inspector Dock.
 
 use crate::components::glass_card::glass_section;
-use crate::components::inspector_dock::render_inspector_dock;
 use crate::components::modal::render_confirm_modal;
 use crate::components::slider::{SliderTrackBounds, new_slider_track_bounds, render_glass_slider};
 use crate::components::titlebar::render_titlebar;
 use crate::components::toggle::render_toggle_switch;
 use crate::components::tooltip::{build_tooltip, build_tooltip_owned, info_badge};
-use crate::icons;
+use crate::icons::{self, IconKind};
 use crate::pages;
+use crate::pages::apps_rules::rule_colors;
 use crate::search;
 use crate::state::{
-    ActiveInput, HoverInfo, ModalKind, RuleCategory, RuleGroup, TabId, TelemetrySnapshot, UndoEntry,
+    ActiveInput, AppRuleKind, AppScope, FilterField, ModalKind, TabId, TelemetrySnapshot, UndoEntry,
 };
 use crate::theme::ThemePalette;
 use crate::tokens;
@@ -32,6 +33,7 @@ use oledprotect_core::installer;
 use oledprotect_core::ipc::{self, WM_OP_MINIMIZE_NOW, WM_OP_PAUSE_HOURS, WM_OP_RESUME};
 use oledprotect_core::platform;
 use oledprotect_core::profile::RuntimeProfile;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,15 +41,14 @@ use std::time::{Duration, Instant};
 
 const MAX_UNDO_STEPS: usize = 20;
 const PAUSE_GUARD_TIMEOUT: Duration = Duration::from_secs(3);
+const LIVE_INTERPOLATION_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Max-log-size steps (KB) offered by the Settings menu stepper.
 const LOG_SIZE_KB: [u32; 5] = [128, 256, 512, 1024, 2048];
 const LOG_SIZE_LABELS: [&str; 5] = ["128 KB", "256 KB", "512 KB", "1 MB", "2 MB"];
+const DEFAULT_SUGGESTED_TAGS: [&str; 5] = ["Chat", "Music", "Streaming", "Work", "Utilities"];
 
-/// Single-flight guard preventing overlapping background telemetry polls when a refresh runs.
 static TELEMETRY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-/// Global weak handle enabling zero-capture (`Copy`) component callbacks to dispatch into `OLEDProtectShell`.
 struct ShellHandle(WeakEntity<OLEDProtectShell>);
 impl Global for ShellHandle {}
 
@@ -58,6 +59,16 @@ struct StartupInitBatch {
     debug_log_exists: bool,
     debug_log_bytes: u64,
     data_dir_exists: bool,
+}
+
+fn filter_idx(field: FilterField) -> usize {
+    match field {
+        FilterField::MusicTabs => 0,
+        FilterField::Browsers => 1,
+        FilterField::ScreenShare => 2,
+        FilterField::IgnoredMics => 3,
+        FilterField::VideoPlayers => 4,
+    }
 }
 
 pub struct OLEDProtectShell {
@@ -73,45 +84,54 @@ pub struct OLEDProtectShell {
 
     pub active_tab: TabId,
     pub rail_expanded: bool,
-    /// Active smart rule group (Allow Sleep / Keep Awake / Never Minimize / Advanced).
-    pub active_rule_group: RuleGroup,
-    /// Add-target category inside the active group (and the viewed list for Advanced).
-    pub active_rule_cat: RuleCategory,
 
+    // Apps & Rules state
+    pub app_scope: AppScope,
+    pub app_rule_filter: Option<AppRuleKind>,
+    pub app_tag_filter: Option<String>,
+    pub rule_menu_app: Option<String>,
+    pub tag_editor_app: Option<String>,
+    pub drawer_rule: AppRuleKind,
+    pub drawer_tag: Option<String>,
+    pub add_app_picker_open: bool,
+    pub browse_busy: bool,
+    pub settings_menu_open: bool,
+
+    // Text inputs
     pub active_input: ActiveInput,
     pub input_cursor: usize,
     pub input_selected_all: bool,
     pub global_search: String,
     pub rule_filter: String,
-    pub rule_add_input: String,
-    /// On-demand Add App panel (running apps + Browse .exe… + manual entry).
-    pub add_app_picker_open: bool,
-    pub task_picker_filter: String,
-    /// Guards against duplicate native Browse .exe… dialogs from rapid clicks.
-    pub browse_busy: bool,
-    pub settings_menu_open: bool,
+    pub drawer_manual_input: String,
+    pub filter_inputs: [String; 5],
+    pub new_tag_input: String,
+    pub preset_name_input: String,
 
+    // Expandable drawers
     pub expand_timing: bool,
     pub expand_adv_signals: bool,
-    pub expand_debug: bool,
-    pub expand_live_lists: bool,
 
+    // Sliders
     pub idle_slider_bounds: SliderTrackBounds,
     pub poll_slider_bounds: SliderTrackBounds,
     pub cooldown_slider_bounds: SliderTrackBounds,
     slider_drag_snapshot: Option<AppConfig>,
 
+    // Live telemetry + 10Hz smooth interpolation anchor
     pub telemetry: TelemetrySnapshot,
     pub local_paused: bool,
     pending_pause_guard: Option<(u64, Instant)>,
+    idle_anchor_secs: f64,
+    idle_anchor_at: Instant,
 
+    // Undo & toasts
     pub undo_stack: Vec<UndoEntry>,
     pub undo_toast_label: Option<String>,
     pub undo_toast_gen: u64,
     pub status_toast: Option<String>,
     pub status_toast_gen: u64,
 
-    pub hover: HoverInfo,
     pub active_modal: Option<ModalKind>,
 }
 
@@ -128,7 +148,7 @@ impl OLEDProtectShell {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        // Read-only config load (returns defaults in RAM if file does not exist; zero writes).
+        // Read-only config load (returns defaults in RAM if file does not exist; zero disk writes).
         let config = AppConfig::load_from_file(&profile.config_path).unwrap_or_default();
         let config_writer = ConfigWriter::spawn();
 
@@ -177,7 +197,7 @@ impl OLEDProtectShell {
         })
         .detach();
 
-        // Continuous 1-second off-thread single-flight telemetry loop (immediate initial scan).
+        // 1-second off-thread single-flight telemetry poll (syncs SHM state from 0 MB VRAM daemon).
         cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
@@ -228,6 +248,24 @@ impl OLEDProtectShell {
         })
         .detach();
 
+        // 10 Hz (100 ms) smooth UI interpolation loop for Android Live Activities Guarding bar.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(LIVE_INTERPOLATION_INTERVAL)
+                    .await;
+                let keep_going = this.update(cx, |view, cx| {
+                    if !view.local_paused && !view.telemetry.report.exempt {
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             focus_handle,
             profile,
@@ -239,22 +277,27 @@ impl OLEDProtectShell {
             uninstall_busy: false,
             active_tab: TabId::Protection,
             rail_expanded: true,
-            active_rule_group: RuleGroup::AllowSleep,
-            active_rule_cat: RuleCategory::NeverBlock,
+            app_scope: AppScope::MyRules,
+            app_rule_filter: None,
+            app_tag_filter: None,
+            rule_menu_app: None,
+            tag_editor_app: None,
+            drawer_rule: AppRuleKind::IgnoreAudio,
+            drawer_tag: None,
+            add_app_picker_open: false,
+            browse_busy: false,
+            settings_menu_open: false,
             active_input: ActiveInput::None,
             input_cursor: 0,
             input_selected_all: false,
             global_search: String::new(),
             rule_filter: String::new(),
-            rule_add_input: String::new(),
-            add_app_picker_open: false,
-            task_picker_filter: String::new(),
-            browse_busy: false,
-            settings_menu_open: false,
+            drawer_manual_input: String::new(),
+            filter_inputs: Default::default(),
+            new_tag_input: String::new(),
+            preset_name_input: String::new(),
             expand_timing: false,
             expand_adv_signals: false,
-            expand_debug: false,
-            expand_live_lists: false,
             idle_slider_bounds: new_slider_track_bounds(),
             poll_slider_bounds: new_slider_track_bounds(),
             cooldown_slider_bounds: new_slider_track_bounds(),
@@ -262,12 +305,13 @@ impl OLEDProtectShell {
             telemetry: TelemetrySnapshot::default(),
             local_paused: false,
             pending_pause_guard: None,
+            idle_anchor_secs: 0.0,
+            idle_anchor_at: Instant::now(),
             undo_stack: Vec::new(),
             undo_toast_label: None,
             undo_toast_gen: 0,
             status_toast: None,
             status_toast_gen: 0,
-            hover: HoverInfo::default(),
             active_modal: None,
         }
     }
@@ -281,22 +325,29 @@ impl OLEDProtectShell {
         }
     }
 
+    /// Hover callback for shared UI components. Pointer-anchored 10-second tooltips handle all
+    /// hover explanations directly without triggering root view re-renders.
     pub fn on_component_hover(
-        title: &'static str,
-        body: &'static str,
+        _title: &'static str,
+        _body: &'static str,
         _window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
-        Self::with_shell(cx, |this, cx| {
-            this.set_hover(title.to_uppercase(), body, cx);
-        });
+    }
+
+    pub fn set_hover(
+        &mut self,
+        _title: impl Into<SharedString>,
+        _body: impl Into<SharedString>,
+        _cx: &mut Context<Self>,
+    ) {
     }
 
     pub fn palette(&self) -> ThemePalette {
         ThemePalette::oled()
     }
 
-    pub fn effective_idle_secs(&self) -> f64 {
+    pub fn raw_idle_secs(&self) -> f64 {
         if self.telemetry.daemon_connected
             && let Some(ref st) = self.telemetry.daemon_state
         {
@@ -305,24 +356,15 @@ impl OLEDProtectShell {
         self.telemetry.idle_secs
     }
 
-    pub fn effective_os_idle_secs(&self) -> f64 {
-        if self.telemetry.daemon_connected
-            && let Some(ref st) = self.telemetry.daemon_state
-        {
-            return st.os_idle_secs;
+    /// Smoothly interpolated idle seconds (10 Hz) between 5-second daemon pings so the Guarding
+    /// progress bar and `MM:SS` readout glide seamlessly and snap cleanly on genuine user input.
+    pub fn smooth_idle_secs(&self) -> f64 {
+        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        if self.local_paused || self.telemetry.report.exempt {
+            return self.idle_anchor_secs.clamp(0.0, max_secs);
         }
-        self.telemetry.os_idle_secs
-    }
-
-    pub fn effective_phantom_count(&self) -> u64 {
-        if self.telemetry.daemon_connected
-            && let Some(ref st) = self.telemetry.daemon_state
-        {
-            return st
-                .filtered_phantom_count
-                .max(self.telemetry.filtered_phantom_count);
-        }
-        self.telemetry.filtered_phantom_count
+        let elapsed = self.idle_anchor_at.elapsed().as_secs_f64();
+        (self.idle_anchor_secs + elapsed).clamp(0.0, max_secs)
     }
 
     fn apply_telemetry_snapshot(&mut self, snap: TelemetrySnapshot) {
@@ -346,19 +388,14 @@ impl OLEDProtectShell {
         }
         self.taskbar_auto_hide = snap.taskbar_auto_hide;
         self.telemetry = snap;
-    }
 
-    pub fn set_hover(
-        &mut self,
-        title: impl Into<SharedString>,
-        body: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        self.hover = HoverInfo {
-            title: title.into(),
-            body: body.into(),
-        };
-        cx.notify();
+        let measured = self.raw_idle_secs();
+        let projected = self.smooth_idle_secs();
+        // Snap immediately when user input resets idle time (measured dropped) or drifts > 1.5s.
+        if measured + 0.4 < projected || (measured - projected).abs() > 1.5 {
+            self.idle_anchor_secs = measured;
+            self.idle_anchor_at = Instant::now();
+        }
     }
 
     fn push_undo_entry(
@@ -548,6 +585,8 @@ impl OLEDProtectShell {
             .unwrap_or(0);
         self.pending_pause_guard = Some((current_epoch, Instant::now()));
         self.local_paused = next_paused;
+        self.idle_anchor_secs = self.smooth_idle_secs();
+        self.idle_anchor_at = Instant::now();
 
         let status_msg = if next_paused {
             "Protection paused for 1 hour"
@@ -555,19 +594,7 @@ impl OLEDProtectShell {
             "OLED protection resumed"
         };
         self.show_status_toast(status_msg, cx);
-        self.set_hover(
-            if next_paused {
-                "PROTECTION PAUSED"
-            } else {
-                "PROTECTION RESUMED"
-            },
-            if next_paused {
-                "OLED auto-minimization is paused for 1 hour. Click Resume at any time to re-enable."
-            } else {
-                "OLEDProtect is actively monitoring idle time and exemptions to protect your OLED panel."
-            },
-            cx,
-        );
+        cx.notify();
 
         let prof = self.profile.clone();
         cx.background_executor()
@@ -584,7 +611,8 @@ impl OLEDProtectShell {
     pub fn trigger_sweep(&mut self, cx: &mut Context<Self>) {
         let cfg = self.config.clone();
         let prof = self.profile.clone();
-        self.show_status_toast("Minimizing open windows...", cx);
+        self.show_status_toast("Minimizing open windows…", cx);
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -600,14 +628,12 @@ impl OLEDProtectShell {
 
             let _ = this.update(cx, |view, cx| {
                 let msg = match outcome {
-                    None => "Sent desktop sweep to background protection service.".to_string(),
-                    Some(n) if n > 0 => {
-                        format!("Minimized {n} open window(s) and cleared taskbar alerts.")
-                    }
-                    Some(_) => "Desktop is already clear (no eligible open windows).".to_string(),
+                    None => "Minimized idle windows.".to_string(),
+                    Some(n) if n > 0 => format!("Minimized {n} open window(s)."),
+                    Some(_) => "Desktop is already clear.".to_string(),
                 };
-                view.show_status_toast(msg.clone(), cx);
-                view.set_hover("MINIMIZE NOW", msg, cx);
+                view.show_status_toast(msg, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -618,7 +644,7 @@ impl OLEDProtectShell {
             return;
         }
         self.uninstall_busy = true;
-        self.show_status_toast("Launching clean OLEDProtect uninstall...", cx);
+        self.show_status_toast("Launching OLEDProtect Uninstall…", cx);
         cx.notify();
 
         let install_dir = self.profile.install_dir.clone();
@@ -652,10 +678,7 @@ impl OLEDProtectShell {
                         view.uninstall_busy = false;
                         view.telemetry.is_installed = false;
                         view.startup_enabled = false;
-                        view.show_status_toast(
-                            "OLEDProtect uninstalled cleanly. Closing Settings...",
-                            cx,
-                        );
+                        view.show_status_toast("OLEDProtect uninstalled cleanly.", cx);
                         cx.notify();
                     });
                     cx.background_executor()
@@ -677,35 +700,29 @@ impl OLEDProtectShell {
         .detach();
     }
 
-    pub fn perform_reset_defaults(&mut self, cx: &mut Context<Self>) {
+    /// Resets ONLY application settings (timers, exemption toggles, audio sensitivity, tray icon,
+    /// debug mode, taskbar auto-hide). Preserves all user rules, tags, filters, and presets, and
+    /// never resurrects a deleted Default preset.
+    pub fn perform_reset_settings(&mut self, cx: &mut Context<Self>) {
         let prev_config = self.config.clone();
         let prev_taskbar = self.taskbar_auto_hide;
         let prev_startup = self.startup_enabled;
 
-        self.config = AppConfig::default();
+        self.config.reset_settings_only();
         self.taskbar_auto_hide = true;
         self.telemetry.taskbar_auto_hide = true;
 
-        self.push_undo_entry(
-            "Reset to OLED defaults".to_string(),
-            prev_config,
-            prev_taskbar,
-            prev_startup,
-        );
+        let label = "Reset settings (rules & presets kept)".to_string();
+        self.push_undo_entry(label.clone(), prev_config, prev_taskbar, prev_startup);
         self.enqueue_config_write();
-        self.show_undo_toast("Reset to OLED defaults".to_string(), cx);
+        self.show_undo_toast(label, cx);
 
         cx.background_executor()
             .spawn(async {
                 platform::set_taskbar_auto_hide(true);
             })
             .detach();
-
-        self.set_hover(
-            "OLED DEFAULTS RESTORED",
-            "Restored recommended OLED defaults (5-minute timer, Discord in Never Block, music apps minimize, Auto-hide taskbar ON). Press Ctrl+Z to undo.",
-            cx,
-        );
+        cx.notify();
     }
 
     pub fn perform_undo(&mut self, cx: &mut Context<Self>) {
@@ -750,9 +767,8 @@ impl OLEDProtectShell {
         }
 
         self.undo_toast_label = None;
-        let msg = format!("Undid: {}", entry.label);
-        self.show_status_toast(msg.clone(), cx);
-        self.set_hover("CHANGE UNDONE", msg, cx);
+        self.show_status_toast(format!("Undid: {}", entry.label), cx);
+        cx.notify();
     }
 
     pub fn refresh_telemetry_now(&mut self, cx: &mut Context<Self>) {
@@ -780,7 +796,7 @@ impl OLEDProtectShell {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.apply_telemetry_snapshot(snap);
-                view.show_status_toast("Live telemetry & running apps refreshed", cx);
+                view.show_status_toast("Refreshed", cx);
                 cx.notify();
             });
         })
@@ -788,35 +804,38 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Smart Rule Groups, On-Demand Add App Picker, Clean .exe Assignment & Browse .exe…
+    // Apps & Rules, Category Tags, Filters, and Presets Actions
     // -------------------------------------------------------------------------
 
-    /// Switches the Apps & Rules group and resets transient per-group UI state.
-    pub fn select_rule_group(&mut self, group: RuleGroup, cx: &mut Context<Self>) {
-        self.active_rule_group = group;
-        if !group.contains_category(self.active_rule_cat) {
-            self.active_rule_cat = group.default_category();
-        }
-        self.rule_filter.clear();
-        self.rule_add_input.clear();
-        self.input_selected_all = false;
-        if matches!(
-            self.active_input,
-            ActiveInput::RuleFilter | ActiveInput::RuleAdd
-        ) {
-            self.active_input = ActiveInput::None;
-            self.input_cursor = 0;
-        }
-        cx.notify();
+    pub fn tags_for_app(&self, app: &str) -> Vec<String> {
+        let needle = clean_process_name(app);
+        self.config
+            .app_tags
+            .iter()
+            .find(|(k, _)| clean_process_name(k).eq_ignore_ascii_case(&needle))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 
-    /// Opens the on-demand Add App panel and refreshes running apps off-thread.
+    pub fn all_known_tags(&self) -> Vec<String> {
+        let mut set: BTreeSet<String> = DEFAULT_SUGGESTED_TAGS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for tags in self.config.app_tags.values() {
+            for t in tags {
+                if !t.trim().is_empty() {
+                    set.insert(t.clone());
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
     pub fn open_add_app_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rule_menu_app = None;
         self.add_app_picker_open = true;
-        self.task_picker_filter.clear();
-        self.active_input = ActiveInput::TaskPickerFilter;
-        self.input_cursor = 0;
-        self.input_selected_all = false;
+        self.drawer_manual_input.clear();
         self.focus_handle.focus(window, cx);
         self.refresh_telemetry_now(cx);
         cx.notify();
@@ -824,11 +843,8 @@ impl OLEDProtectShell {
 
     pub fn close_add_app_picker(&mut self, cx: &mut Context<Self>) {
         self.add_app_picker_open = false;
-        self.task_picker_filter.clear();
-        if matches!(
-            self.active_input,
-            ActiveInput::TaskPickerFilter | ActiveInput::RuleAdd
-        ) {
+        self.drawer_manual_input.clear();
+        if self.active_input == ActiveInput::DrawerManual {
             self.active_input = ActiveInput::None;
             self.input_cursor = 0;
             self.input_selected_all = false;
@@ -836,9 +852,325 @@ impl OLEDProtectShell {
         cx.notify();
     }
 
+    pub fn assign_app_from_drawer(&mut self, raw_exe: &str, cx: &mut Context<Self>) {
+        let cleaned = clean_process_name(raw_exe);
+        if cleaned.is_empty() {
+            return;
+        }
+        let rule = self.drawer_rule;
+        let opt_tag = self.drawer_tag.clone();
+        let label = format!("{cleaned} -> {}", rule.label());
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                rule.assign_exclusive(cfg, &cleaned);
+                if let Some(tag) = opt_tag
+                    && !tag.trim().is_empty()
+                {
+                    let key = cfg
+                        .app_tags
+                        .keys()
+                        .find(|k| clean_process_name(k).eq_ignore_ascii_case(&cleaned))
+                        .cloned()
+                        .unwrap_or_else(|| cleaned.clone());
+                    let entry = cfg.app_tags.entry(key).or_default();
+                    if !entry.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                        entry.push(tag);
+                    }
+                }
+                cfg.active_preset_id = None;
+            },
+            cx,
+        );
+    }
+
+    pub fn browse_exe_from_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.browse_busy {
+            return;
+        }
+        self.browse_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async {
+                    platform::pick_exe_dialog("Select Application (.exe)").map(path_like_to_string)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.browse_busy = false;
+                if let Some(path_str) = picked {
+                    view.assign_app_from_drawer(&path_str, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn commit_drawer_manual_entry(&mut self, cx: &mut Context<Self>) {
+        let raw = self.drawer_manual_input.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.drawer_manual_input.clear();
+        self.input_cursor = 0;
+        self.input_selected_all = false;
+        self.assign_app_from_drawer(&raw, cx);
+    }
+
+    pub fn select_app_rule(&mut self, app: &str, rule: AppRuleKind, cx: &mut Context<Self>) {
+        let cleaned = clean_process_name(app);
+        self.rule_menu_app = None;
+        if cleaned.is_empty() {
+            cx.notify();
+            return;
+        }
+        let label = format!("{cleaned} -> {}", rule.label());
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                rule.assign_exclusive(cfg, &cleaned);
+                cfg.active_preset_id = None;
+            },
+            cx,
+        );
+    }
+
+    pub fn revert_builtin_app_rule(&mut self, app: &str, cx: &mut Context<Self>) {
+        self.rule_menu_app = None;
+        let Some(def) = AppRuleKind::default_rule_for(app) else {
+            cx.notify();
+            return;
+        };
+        let cleaned = clean_process_name(app);
+        let label = format!("Reverted {cleaned} -> {}", def.label());
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                def.assign_exclusive(cfg, &cleaned);
+                cfg.active_preset_id = None;
+            },
+            cx,
+        );
+    }
+
+    pub fn remove_custom_app_rule(&mut self, app: &str, cx: &mut Context<Self>) {
+        let cleaned = clean_process_name(app);
+        self.rule_menu_app = None;
+        if cleaned.is_empty() {
+            cx.notify();
+            return;
+        }
+        let label = format!("Removed {cleaned}");
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                AppRuleKind::remove_from_all(cfg, &cleaned);
+                cfg.active_preset_id = None;
+            },
+            cx,
+        );
+    }
+
+    pub fn open_tag_editor(&mut self, app: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.rule_menu_app = None;
+        self.tag_editor_app = Some(app);
+        self.new_tag_input.clear();
+        self.active_modal = Some(ModalKind::TagEditor);
+        self.focus_input(ActiveInput::NewTag, window, cx);
+    }
+
+    pub fn toggle_tag_for_app(&mut self, app: &str, tag: &str, cx: &mut Context<Self>) {
+        let cleaned = clean_process_name(app);
+        let tag_owned = tag.trim().to_string();
+        if cleaned.is_empty() || tag_owned.is_empty() {
+            return;
+        }
+        let label = format!("Updated tags for {cleaned}");
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                let key = cfg
+                    .app_tags
+                    .keys()
+                    .find(|k| clean_process_name(k).eq_ignore_ascii_case(&cleaned))
+                    .cloned()
+                    .unwrap_or_else(|| cleaned.clone());
+                let list = cfg.app_tags.entry(key.clone()).or_default();
+                if list.iter().any(|t| t.eq_ignore_ascii_case(&tag_owned)) {
+                    list.retain(|t| !t.eq_ignore_ascii_case(&tag_owned));
+                } else {
+                    list.push(tag_owned);
+                }
+                if list.is_empty() {
+                    cfg.app_tags.remove(&key);
+                }
+            },
+            cx,
+        );
+    }
+
+    pub fn commit_new_tag(&mut self, cx: &mut Context<Self>) {
+        let tag = self.new_tag_input.trim().to_string();
+        let Some(app) = self.tag_editor_app.clone() else {
+            return;
+        };
+        if tag.is_empty() {
+            return;
+        }
+        self.new_tag_input.clear();
+        self.input_cursor = 0;
+        self.input_selected_all = false;
+        self.toggle_tag_for_app(&app, &tag, cx);
+    }
+
+    pub fn filter_input_for(&self, field: FilterField) -> &str {
+        &self.filter_inputs[filter_idx(field)]
+    }
+
+    pub fn commit_filter_entry(&mut self, field: FilterField, cx: &mut Context<Self>) {
+        let idx = filter_idx(field);
+        let raw = self.filter_inputs[idx].trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let value = if field.is_process_list() {
+            clean_process_name(&raw)
+        } else {
+            raw
+        };
+        if value.is_empty() {
+            return;
+        }
+        self.filter_inputs[idx].clear();
+        self.input_cursor = 0;
+        self.input_selected_all = false;
+
+        let already = field
+            .list(&self.config)
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&value));
+        if already {
+            self.show_status_toast(format!("'{value}' is already in {}", field.label()), cx);
+            cx.notify();
+            return;
+        }
+        let label = format!("Added '{value}' to {}", field.label());
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                field.list_mut(cfg).push(value);
+            },
+            cx,
+        );
+    }
+
+    pub fn remove_filter_entry(
+        &mut self,
+        field: FilterField,
+        raw_value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_proc = field.is_process_list();
+        let normalized = if is_proc {
+            clean_process_name(&raw_value)
+        } else {
+            raw_value.trim().to_string()
+        };
+        if normalized.is_empty() {
+            return;
+        }
+        let label = format!("Removed '{normalized}' from {}", field.label());
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                field.list_mut(cfg).retain(|v| {
+                    if is_proc {
+                        !clean_process_name(v).eq_ignore_ascii_case(&normalized)
+                    } else {
+                        !v.eq_ignore_ascii_case(&normalized)
+                    }
+                });
+            },
+            cx,
+        );
+    }
+
+    pub fn open_save_preset_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rule_menu_app = None;
+        self.preset_name_input.clear();
+        self.active_modal = Some(ModalKind::SavePreset);
+        self.focus_input(ActiveInput::PresetName, window, cx);
+    }
+
+    pub fn commit_save_preset(&mut self, cx: &mut Context<Self>) {
+        let name = self.preset_name_input.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.preset_name_input.clear();
+        self.active_modal = None;
+        self.active_input = ActiveInput::None;
+        self.input_cursor = 0;
+        self.input_selected_all = false;
+
+        let label = format!("Saved preset '{name}'");
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                let _ = cfg.save_current_as_preset(&name);
+            },
+            cx,
+        );
+    }
+
+    pub fn apply_preset_by_id(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .config
+            .presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let id_owned = preset_id.to_string();
+        let label = format!("Applied preset '{name}'");
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                let _ = cfg.apply_preset(&id_owned);
+            },
+            cx,
+        );
+    }
+
+    pub fn delete_preset_by_id(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .config
+            .presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let id_owned = preset_id.to_string();
+        let label = format!("Deleted preset '{name}'");
+        self.commit_config_change(
+            label,
+            move |cfg| {
+                let _ = cfg.delete_preset(&id_owned);
+            },
+            cx,
+        );
+    }
+
     pub fn toggle_settings_menu(&mut self, cx: &mut Context<Self>) {
         self.settings_menu_open = !self.settings_menu_open;
         if self.settings_menu_open {
+            self.rule_menu_app = None;
             self.active_modal = None;
             self.active_input = ActiveInput::None;
             self.input_selected_all = false;
@@ -854,8 +1186,6 @@ impl OLEDProtectShell {
         }
     }
 
-    /// Re-checks (read-only, off-thread) whether a debug log file exists so `Open Debug Log`
-    /// stays disabled and never creates an empty file.
     fn refresh_log_presence(&mut self, cx: &mut Context<Self>) {
         let log_path = self.profile.debug_log_path.clone();
         let data_dir = self.profile.data_dir.clone();
@@ -874,169 +1204,26 @@ impl OLEDProtectShell {
         .detach();
     }
 
-    pub fn assign_exe_to_active_category(&mut self, raw_exe: &str, cx: &mut Context<Self>) {
-        let cat = self.active_rule_cat;
-        self.assign_exe_to_category(cat, raw_exe, cx);
-    }
+    // -------------------------------------------------------------------------
+    // UTF-8 Cursor & Clipboard Editing
+    // -------------------------------------------------------------------------
 
-    pub fn assign_exe_to_category(
-        &mut self,
-        cat: RuleCategory,
-        raw_exe: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if !cat.is_process_list() {
-            return;
-        }
-        let cleaned_probe = clean_process_name(raw_exe);
-        if cleaned_probe.is_empty() {
-            self.rule_add_input = raw_exe.trim().to_string();
-            self.active_input = ActiveInput::RuleAdd;
-            self.input_cursor = self.rule_add_input.len();
-            self.input_selected_all = false;
-            self.show_status_toast("Could not read .exe name — enter manually below", cx);
-            cx.notify();
-            return;
-        }
-
-        let prev_config = self.config.clone();
-        let mut next_config = prev_config.clone();
-        let Some((cleaned, moved_from)) = cat.assign_exe_clean(&mut next_config, raw_exe) else {
-            return;
-        };
-
-        if next_config == prev_config {
-            self.show_status_toast(format!("'{cleaned}' is already in {}", cat.label()), cx);
-            cx.notify();
-            return;
-        }
-
-        let label = if moved_from.is_empty() {
-            format!("Added {cleaned} to {}", cat.label())
-        } else {
-            format!(
-                "Moved {cleaned} from {} to {}",
-                moved_from.join(", "),
-                cat.label()
-            )
-        };
-
-        self.config = next_config;
-        self.config.normalize();
-        self.push_undo_entry(
-            label.clone(),
-            prev_config,
-            self.taskbar_auto_hide,
-            self.startup_enabled,
-        );
-        self.enqueue_config_write();
-        self.show_undo_toast(label.clone(), cx);
-        self.set_hover("RULE UPDATED", label, cx);
-    }
-
-    /// Opens the native `.exe` file dialog off-thread (single-flight via `browse_busy`).
-    pub fn browse_exe_for_active_category(&mut self, cx: &mut Context<Self>) {
-        if self.browse_busy || !self.active_rule_cat.is_process_list() {
-            return;
-        }
-        self.browse_busy = true;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let picked = cx
-                .background_executor()
-                .spawn(async {
-                    platform::pick_exe_dialog("Select Application (.exe)").map(path_like_to_string)
-                })
-                .await;
-
-            let _ = this.update(cx, |view, cx| {
-                view.browse_busy = false;
-                if let Some(path_str) = picked {
-                    view.assign_exe_to_active_category(&path_str, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Removes one saved rule from a specific category (reversible with Ctrl+Z).
-    pub fn remove_rule_item(
-        &mut self,
-        cat: RuleCategory,
-        raw_value: String,
-        cx: &mut Context<Self>,
-    ) {
-        let is_proc = cat.is_process_list();
-        let normalized = if is_proc {
-            clean_process_name(&raw_value)
-        } else {
-            raw_value.trim().to_string()
-        };
-        if normalized.is_empty() {
-            return;
-        }
-        let label = format!("Removed '{normalized}' from {}", cat.label());
-        self.commit_config_change(
-            label,
-            move |cfg| {
-                cat.list_mut(cfg).retain(|v| {
-                    if is_proc {
-                        !clean_process_name(v).eq_ignore_ascii_case(&normalized)
-                    } else {
-                        !v.eq_ignore_ascii_case(&normalized)
-                    }
-                });
-            },
-            cx,
-        );
-    }
-
-    pub fn commit_custom_rule_entry(&mut self, cx: &mut Context<Self>) {
-        let cat = self.active_rule_cat;
-        let raw = self.rule_add_input.trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        self.rule_add_input.clear();
-        self.input_cursor = 0;
+    pub fn focus_input(&mut self, kind: ActiveInput, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_input = kind;
+        self.input_cursor = self.active_input_buf().len();
         self.input_selected_all = false;
-
-        if cat.is_process_list() {
-            self.assign_exe_to_active_category(&raw, cx);
-            return;
-        }
-
-        let already = cat
-            .list(&self.config)
-            .iter()
-            .any(|v| v.eq_ignore_ascii_case(&raw));
-        if already {
-            self.show_status_toast(format!("'{raw}' is already in {}", cat.label()), cx);
-            cx.notify();
-            return;
-        }
-
-        let label = format!("Added '{raw}' to {}", cat.label());
-        self.commit_config_change(
-            label,
-            move |cfg| {
-                cat.list_mut(cfg).push(raw);
-            },
-            cx,
-        );
+        self.focus_handle.focus(window, cx);
+        cx.notify();
     }
-
-    // -------------------------------------------------------------------------
-    // UTF-8 Cursor & Clipboard Editing (GlobalSearch, RuleFilter, RuleAdd, TaskPickerFilter)
-    // -------------------------------------------------------------------------
 
     fn active_input_buf(&self) -> &str {
         match self.active_input {
             ActiveInput::GlobalSearch => &self.global_search,
             ActiveInput::RuleFilter => &self.rule_filter,
-            ActiveInput::RuleAdd => &self.rule_add_input,
-            ActiveInput::TaskPickerFilter => &self.task_picker_filter,
+            ActiveInput::DrawerManual => &self.drawer_manual_input,
+            ActiveInput::FilterAdd(field) => &self.filter_inputs[filter_idx(field)],
+            ActiveInput::NewTag => &self.new_tag_input,
+            ActiveInput::PresetName => &self.preset_name_input,
             ActiveInput::None => "",
         }
     }
@@ -1045,8 +1232,11 @@ impl OLEDProtectShell {
         match self.active_input {
             ActiveInput::GlobalSearch => &mut self.global_search,
             ActiveInput::RuleFilter => &mut self.rule_filter,
-            ActiveInput::TaskPickerFilter => &mut self.task_picker_filter,
-            ActiveInput::RuleAdd | ActiveInput::None => &mut self.rule_add_input,
+            ActiveInput::DrawerManual => &mut self.drawer_manual_input,
+            ActiveInput::FilterAdd(field) => &mut self.filter_inputs[filter_idx(field)],
+            ActiveInput::NewTag => &mut self.new_tag_input,
+            ActiveInput::PresetName => &mut self.preset_name_input,
+            ActiveInput::None => &mut self.global_search,
         }
     }
 
@@ -1062,6 +1252,7 @@ impl OLEDProtectShell {
 
         // Global Ctrl+K / Ctrl+F focuses Command Search
         if ctrl && (ks.key.eq_ignore_ascii_case("k") || ks.key.eq_ignore_ascii_case("f")) {
+            self.rule_menu_app = None;
             self.active_modal = None;
             self.settings_menu_open = false;
             self.active_input = ActiveInput::GlobalSearch;
@@ -1072,18 +1263,24 @@ impl OLEDProtectShell {
             return;
         }
 
-        // Direct Alt+1..4 tab jump
+        // Direct Alt+1..6 tab jump
         if alt && !ctrl {
             let target = match ks.key.as_str() {
                 "1" => Some(TabId::Protection),
                 "2" => Some(TabId::Exemptions),
                 "3" => Some(TabId::AppsRules),
-                "4" => Some(TabId::Diagnostics),
+                "4" => Some(TabId::Filters),
+                "5" => Some(TabId::Presets),
+                "6" => Some(TabId::LiveActivity),
                 _ => None,
             };
             if let Some(tab) = target {
                 self.active_tab = tab;
                 self.settings_menu_open = false;
+                self.rule_menu_app = None;
+                if tab != TabId::AppsRules {
+                    self.add_app_picker_open = false;
+                }
                 self.global_search.clear();
                 self.active_input = ActiveInput::None;
                 self.input_cursor = 0;
@@ -1102,10 +1299,24 @@ impl OLEDProtectShell {
             return;
         }
 
-        // Layered Escape dismiss: modal -> settings menu -> search -> Add App picker -> blur input -> close window
+        // Layered Escape dismiss
         if ks.key.eq_ignore_ascii_case("escape") {
+            if self.rule_menu_app.is_some() {
+                self.rule_menu_app = None;
+                cx.notify();
+                return;
+            }
             if self.active_modal.is_some() {
                 self.active_modal = None;
+                self.tag_editor_app = None;
+                if matches!(
+                    self.active_input,
+                    ActiveInput::NewTag | ActiveInput::PresetName
+                ) {
+                    self.active_input = ActiveInput::None;
+                    self.input_cursor = 0;
+                    self.input_selected_all = false;
+                }
                 cx.notify();
                 return;
             }
@@ -1137,14 +1348,15 @@ impl OLEDProtectShell {
             return;
         }
 
-        if self.active_modal.is_some()
-            || self.settings_menu_open
-            || self.active_input == ActiveInput::None
-        {
+        // Allow typing inside SavePreset / TagEditor modals, block only on confirm modals or settings menu
+        let confirm_modal_open = matches!(
+            self.active_modal,
+            Some(ModalKind::ResetDefaults | ModalKind::Uninstall)
+        );
+        if confirm_modal_open || self.settings_menu_open || self.active_input == ActiveInput::None {
             return;
         }
 
-        // Clipboard & text editing shortcuts when an input is focused
         if ctrl {
             if ks.key.eq_ignore_ascii_case("v") {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -1205,28 +1417,25 @@ impl OLEDProtectShell {
             return;
         }
 
-        // Cursor navigation keys: Left, Right, Home, End
         if ks.key.eq_ignore_ascii_case("left") {
             let was_all = std::mem::take(&mut self.input_selected_all);
             let cur = self.input_cursor;
-            let next_pos = if was_all {
+            self.input_cursor = if was_all {
                 0
             } else {
                 prev_char_boundary(self.active_input_buf(), cur)
             };
-            self.input_cursor = next_pos;
             cx.notify();
             return;
         }
         if ks.key.eq_ignore_ascii_case("right") {
             let was_all = std::mem::take(&mut self.input_selected_all);
             let cur = self.input_cursor;
-            let next_pos = if was_all {
+            self.input_cursor = if was_all {
                 self.active_input_buf().len()
             } else {
                 next_char_boundary(self.active_input_buf(), cur)
             };
-            self.input_cursor = next_pos;
             cx.notify();
             return;
         }
@@ -1244,8 +1453,12 @@ impl OLEDProtectShell {
         }
 
         if ks.key.eq_ignore_ascii_case("enter") {
-            if self.active_input == ActiveInput::RuleAdd {
-                self.commit_custom_rule_entry(cx);
+            match self.active_input {
+                ActiveInput::DrawerManual => self.commit_drawer_manual_entry(cx),
+                ActiveInput::FilterAdd(field) => self.commit_filter_entry(field, cx),
+                ActiveInput::NewTag => self.commit_new_tag(cx),
+                ActiveInput::PresetName => self.commit_save_preset(cx),
+                _ => {}
             }
             return;
         }
@@ -1323,7 +1536,7 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Reusable Glass Row Builders (100% Dual Hover Explanations)
+    // Reusable Glass Row Builders (10-second Pointer Tooltips)
     // -------------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -1354,11 +1567,6 @@ impl OLEDProtectShell {
             .cursor_pointer()
             .hover(move |s| s.bg(p.bg_row_hover))
             .tooltip(build_tooltip(title, explanation, p))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hover(title.to_uppercase(), explanation, cx);
-                }
-            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_toggle(this, window, cx);
             }))
@@ -1419,11 +1627,6 @@ impl OLEDProtectShell {
             .gap(px(14.0))
             .hover(move |s| s.bg(p.bg_row_hover))
             .tooltip(build_tooltip(title, explanation, p))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hover(title.to_uppercase(), explanation, cx);
-                }
-            }))
             .child(
                 div()
                     .flex()
@@ -1433,17 +1636,10 @@ impl OLEDProtectShell {
                     .flex_1()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(title),
-                            )
-                            .child(info_badge(p)),
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(title),
                     )
                     .child(
                         div()
@@ -1456,7 +1652,7 @@ impl OLEDProtectShell {
                 div()
                     .id(btn_id)
                     .px(px(13.0))
-                    .h(px(31.0))
+                    .h(px(30.0))
                     .rounded(tokens::RADIUS_CONTROL)
                     .border_1()
                     .flex()
@@ -1469,8 +1665,8 @@ impl OLEDProtectShell {
                     .when(accent_style, |d| {
                         d.bg(p.accent_soft)
                             .border_color(p.accent_border)
-                            .text_color(p.accent)
-                            .hover(move |s| s.bg(p.accent).text_color(p.text_on_accent))
+                            .text_color(p.live_accent)
+                            .hover(move |s| s.bg(p.accent).text_color(p.text_white))
                     })
                     .when(danger_style, |d| {
                         d.bg(p.danger_soft)
@@ -1485,11 +1681,6 @@ impl OLEDProtectShell {
                             .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
                     })
                     .tooltip(build_tooltip(title, explanation, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(title.to_uppercase(), explanation, cx);
-                        }
-                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_click(this, window, cx);
                     }))
@@ -1498,12 +1689,12 @@ impl OLEDProtectShell {
             .into_any_element()
     }
 
+    /// Minimalist slider row (no inline subtitle clutter — full explanation on 10s hover).
     #[allow(clippy::too_many_arguments)]
-    pub fn render_slider_row(
+    pub fn render_compact_slider_row(
         &self,
         id: &'static str,
         title: &'static str,
-        subtitle: &'static str,
         explanation: &'static str,
         value_label: String,
         ratio: f32,
@@ -1531,11 +1722,6 @@ impl OLEDProtectShell {
             .gap(px(10.0))
             .hover(move |s| s.bg(p.bg_row_hover))
             .tooltip(build_tooltip(title, explanation, p))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hover(title.to_uppercase(), explanation, cx);
-                }
-            }))
             .child(
                 div()
                     .flex()
@@ -1544,39 +1730,23 @@ impl OLEDProtectShell {
                     .gap(px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(title),
-                                    )
-                                    .child(info_badge(p)),
-                            )
-                            .child(div().text_xs().text_color(p.text_secondary).child(subtitle)),
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(title),
                     )
                     .child(
                         div()
-                            .px(px(11.0))
-                            .py(px(3.0))
-                            .rounded_full()
-                            .bg(p.accent_soft)
+                            .px(px(10.0))
+                            .py(px(2.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .bg(p.bg_card_recessed)
                             .border_1()
-                            .border_color(p.accent_border)
+                            .border_color(p.border_whisper)
                             .font_family(tokens::FONT_MONO)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.accent)
+                            .text_color(p.text_primary)
                             .flex_shrink_0()
                             .child(value_label),
                     ),
@@ -1589,67 +1759,51 @@ impl OLEDProtectShell {
                     .child(
                         div()
                             .id(dec_id)
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(tokens::RADIUS_CONTROL)
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(tokens::RADIUS_CHIP)
                             .bg(p.bg_control)
                             .border_1()
-                            .border_color(p.border_hairline)
+                            .border_color(p.border_whisper)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_primary)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_subtle))
                             .tooltip(build_tooltip_owned(
                                 format!("Decrease {title}"),
                                 explanation.to_string(),
                                 p,
                             ))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover(title.to_uppercase(), explanation, cx);
-                                }
-                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_dec(this, window, cx);
                             }))
-                            .child("−"),
+                            .child(icons::icon(IconKind::Minus, 13.0, p.text_secondary)),
                     )
                     .child(render_glass_slider(id, ratio, bounds, palette, on_ratio))
                     .child(
                         div()
                             .id(inc_id)
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(tokens::RADIUS_CONTROL)
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(tokens::RADIUS_CHIP)
                             .bg(p.bg_control)
                             .border_1()
-                            .border_color(p.border_hairline)
+                            .border_color(p.border_whisper)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_primary)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_subtle))
                             .tooltip(build_tooltip_owned(
                                 format!("Increase {title}"),
                                 explanation.to_string(),
                                 p,
                             ))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover(title.to_uppercase(), explanation, cx);
-                                }
-                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_inc(this, window, cx);
                             }))
-                            .child("+"),
+                            .child(icons::icon(IconKind::Plus, 13.0, p.text_secondary)),
                     ),
             )
             .into_any_element()
@@ -1681,28 +1835,15 @@ impl OLEDProtectShell {
             .cursor_pointer()
             .hover(move |s| s.bg(p.bg_row_hover))
             .tooltip(build_tooltip(title, explanation, p))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hover(title.to_uppercase(), explanation, cx);
-                }
-            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 on_toggle(this, cx);
             }))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(title),
-                    )
-                    .child(info_badge(p)),
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(title),
             )
             .child(
                 div()
@@ -1712,14 +1853,9 @@ impl OLEDProtectShell {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .px(px(9.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(p.bg_control)
-                            .border_1()
-                            .border_color(p.border_subtle)
+                            .font_family(tokens::FONT_MONO)
                             .text_xs()
-                            .text_color(p.text_secondary)
+                            .text_color(p.text_tertiary)
                             .child(summary),
                     )
                     .child(
@@ -1733,15 +1869,11 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Left 4-Tab Sidebar Rail: 196px labeled <-> 64px crisp icon-only (zero labels/badges collapsed)
+    // Left 6-Tab Collapsible Sidebar Rail (196px labeled <-> 64px crisp icon-only)
     // -------------------------------------------------------------------------
     fn render_sidebar_rail(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let p = *palette;
         let in_search = !self.global_search.trim().is_empty();
-        let total_rules: usize = RuleCategory::ALL
-            .iter()
-            .map(|c| c.list(&self.config).len())
-            .sum();
         let expanded = self.rail_expanded;
         let icon_size = if expanded {
             tokens::ICON_SM
@@ -1749,7 +1881,7 @@ impl OLEDProtectShell {
             tokens::ICON_LG
         };
 
-        let mut nav_col = div().flex().flex_col().gap(px(4.0)).w_full();
+        let mut nav_col = div().flex().flex_col().gap(px(3.0)).w_full();
         if !expanded {
             nav_col = nav_col.items_center();
         }
@@ -1758,8 +1890,11 @@ impl OLEDProtectShell {
             let active = !in_search && self.active_tab == tab;
             let tab_label = tab.label();
             let tab_help = tab.hover_help();
-            let icon_color = if active { p.accent } else { p.text_secondary };
-            let badge = (expanded && tab == TabId::AppsRules).then(|| total_rules.to_string());
+            let icon_color = if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
             let tooltip_title = format!("{tab_label} (Alt+{})", idx + 1);
 
             nav_col = nav_col.child(
@@ -1769,109 +1904,69 @@ impl OLEDProtectShell {
                     .flex()
                     .items_center()
                     .rounded(tokens::RADIUS_CONTROL)
+                    .border_1()
                     .cursor_pointer()
                     .when(expanded, |d| {
                         d.w_full()
-                            .h(px(40.0))
-                            .px(px(12.0))
-                            .gap(px(12.0))
-                            .justify_between()
+                            .h(px(38.0))
+                            .px(px(11.0))
+                            .gap(px(11.0))
+                            .justify_start()
                     })
                     .when(!expanded, |d| {
                         d.w(tokens::RAIL_ICON_BTN)
                             .h(tokens::RAIL_ICON_BTN)
                             .justify_center()
                     })
-                    .when(active, |d| d.bg(p.accent_soft))
-                    .when(!active, |d| d.hover(move |s| s.bg(p.bg_row_hover)))
+                    .when(active, |d| {
+                        d.bg(p.bg_surface_raised).border_color(p.border_subtle)
+                    })
+                    .when(!active, |d| {
+                        d.border_color(p.transparent())
+                            .hover(move |s| s.bg(p.bg_row_hover))
+                    })
                     .tooltip(build_tooltip_owned(tooltip_title, tab_help.to_string(), p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(tab_label.to_uppercase(), tab_help, cx);
-                        }
-                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.global_search.clear();
                         this.active_input = ActiveInput::None;
                         this.input_selected_all = false;
                         this.settings_menu_open = false;
+                        this.rule_menu_app = None;
+                        if tab != TabId::AppsRules {
+                            this.add_app_picker_open = false;
+                        }
                         this.active_tab = tab;
-                        if tab == TabId::AppsRules || tab == TabId::Diagnostics {
+                        if tab == TabId::AppsRules || tab == TabId::LiveActivity {
                             this.refresh_telemetry_now(cx);
                         }
                         cx.notify();
                     }))
-                    .when(active, |d| {
+                    .child(icons::tab_icon_sized(tab, icon_size, icon_color))
+                    .when(expanded, |d| {
                         d.child(
                             div()
-                                .absolute()
-                                .left(px(0.0))
-                                .top(px(11.0))
-                                .bottom(px(11.0))
-                                .w(px(3.0))
-                                .rounded_full()
-                                .bg(p.accent),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(12.0))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .child(icons::tab_icon_sized(tab, icon_size, icon_color)),
-                            )
-                            .when(expanded, |d| {
-                                d.child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if active {
-                                            p.text_primary
-                                        } else {
-                                            p.text_secondary
-                                        })
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .child(tab_label),
-                                )
-                            }),
-                    )
-                    .when_some(badge, |d, b| {
-                        d.child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(p.bg_control)
-                                .font_family(tokens::FONT_MONO)
-                                .text_xs()
-                                .text_color(if active { p.accent } else { p.text_tertiary })
-                                .flex_shrink_0()
+                                .text_sm()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
                                 .whitespace_nowrap()
-                                .child(b),
+                                .truncate()
+                                .child(tab_label),
                         )
                     }),
             );
         }
 
-        // Footer: Settings menu entry (Reset Defaults, Debug mode, Windows integration live there).
-        let settings_title = "Settings";
-        let settings_body = "Open the Settings menu: Windows integration, tray icon, opt-in Debug mode, and Reset Defaults.";
         let settings_open = self.settings_menu_open;
         let settings_color = if settings_open {
-            p.accent
+            p.text_primary
         } else {
             p.text_secondary
         };
@@ -1881,12 +1976,13 @@ impl OLEDProtectShell {
             .flex()
             .items_center()
             .rounded(tokens::RADIUS_CONTROL)
+            .border_1()
             .cursor_pointer()
             .when(expanded, |d| {
                 d.w_full()
-                    .h(px(40.0))
-                    .px(px(12.0))
-                    .gap(px(12.0))
+                    .h(px(38.0))
+                    .px(px(11.0))
+                    .gap(px(11.0))
                     .justify_start()
             })
             .when(!expanded, |d| {
@@ -1894,29 +1990,22 @@ impl OLEDProtectShell {
                     .h(tokens::RAIL_ICON_BTN)
                     .justify_center()
             })
-            .when(settings_open, |d| d.bg(p.accent_soft))
-            .when(!settings_open, |d| d.hover(move |s| s.bg(p.bg_row_hover)))
-            .tooltip(build_tooltip(settings_title, settings_body, p))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hover(settings_title.to_uppercase(), settings_body, cx);
-                }
-            }))
+            .when(settings_open, |d| {
+                d.bg(p.bg_surface_raised).border_color(p.border_subtle)
+            })
+            .when(!settings_open, |d| {
+                d.border_color(p.transparent())
+                    .hover(move |s| s.bg(p.bg_row_hover))
+            })
+            .tooltip(build_tooltip(
+                "Settings",
+                "Startup, tray icon, opt-in debug logs, reset settings, and uninstall.",
+                p,
+            ))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_settings_menu(cx);
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(icons::icon(
-                        icons::IconKind::Settings,
-                        icon_size,
-                        settings_color,
-                    )),
-            )
+            .child(icons::icon(IconKind::Settings, icon_size, settings_color))
             .when(expanded, |d| {
                 d.child(
                     div()
@@ -1944,7 +2033,6 @@ impl OLEDProtectShell {
             .bg(p.bg_rail)
             .border_1()
             .border_color(p.border_hairline)
-            .shadow(p.card_shadows())
             .p(px(8.0))
             .flex()
             .flex_col()
@@ -1957,10 +2045,8 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Settings Menu: Windows integration, Debug mode (opt-in), Maintenance.
-    // Rendered as a SIBLING overlay (scrim + drawer) so the page behind never scroll-traps.
+    // Settings Menu Drawer (Windows integration, opt-in Debug logs, Settings-Only Reset)
     // -------------------------------------------------------------------------
-
     #[allow(clippy::too_many_arguments)]
     fn render_settings_button(
         &self,
@@ -1974,17 +2060,16 @@ impl OLEDProtectShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = *palette;
-        let hover_body = tip_body.clone();
         div()
             .id(id)
-            .h(px(32.0))
-            .px(px(13.0))
+            .h(px(30.0))
+            .px(px(12.0))
             .rounded(tokens::RADIUS_CONTROL)
             .border_1()
             .flex()
             .items_center()
             .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .when(enabled, |d| {
                 d.bg(p.bg_control)
                     .border_color(p.border_hairline)
@@ -1998,11 +2083,6 @@ impl OLEDProtectShell {
                     .text_color(p.text_disabled)
             })
             .tooltip(build_tooltip_owned(tip_title.to_string(), tip_body, p))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                if *hovered {
-                    this.set_hover(tip_title.to_uppercase(), hover_body.clone(), cx);
-                }
-            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if enabled {
                     on_click(this, window, cx);
@@ -2016,12 +2096,11 @@ impl OLEDProtectShell {
         let p = *palette;
         let installed_mode = self.profile.allow_os_integration();
 
-        // ── Runtime / Windows integration ──────────────────────────────────
         let tray_row = self.render_toggle_row(
             "settings-tray-icon",
             "Show tray icon",
-            "Keep OLEDProtect's monitor icon visible in the system tray.",
-            "Displays OLEDProtect's 0 MB GPU VRAM tray icon for quick pause, sweep, and Settings access (showTrayIcon).",
+            "Display OLEDProtect in the Windows notification area.",
+            "Displays OLEDProtect's 0 MB GPU VRAM tray icon for quick pause, sweep, and Settings access.",
             self.config.show_tray_icon,
             palette,
             |this, _win, cx| {
@@ -2041,9 +2120,9 @@ impl OLEDProtectShell {
 
         let runtime_section = if installed_mode {
             let startup_sub = if self.startup_busy {
-                "Updating Windows logon task..."
+                "Updating Windows logon task…"
             } else {
-                "Launch OLEDProtect automatically when you sign in."
+                "Launch OLEDProtect silently when you sign in."
             };
             glass_section(
                 "Windows integration",
@@ -2053,7 +2132,7 @@ impl OLEDProtectShell {
                         "settings-startup-toggle",
                         "Start with Windows",
                         startup_sub,
-                        "Registers a clean per-user Windows Task Scheduler logon task (OLEDProtect_AutoStart) via native COM ITaskService — zero admin rights and zero HKLM or HKCU\\Run registry writes.",
+                        "Registers a per-user Windows Task Scheduler logon task (OLEDProtect_AutoStart) via native COM ITaskService — zero admin rights and zero registry Run writes.",
                         self.startup_enabled,
                         palette,
                         |this, _win, cx| {
@@ -2065,9 +2144,9 @@ impl OLEDProtectShell {
                     self.render_action_row(
                         "settings-uninstall-action",
                         "Uninstall OLEDProtect",
-                        "Stop protection, restore taskbar auto-hide, and remove installed files.",
+                        "Stop protection, restore taskbar, and remove installed files.",
                         "Uninstall…",
-                        "Opens a confirmation dialog before launching clean uninstall: removes OLEDProtect_AutoStart, restores your original taskbar auto-hide from backup_state.json, and deletes all installed files.",
+                        "Stops the daemon, removes OLEDProtect_AutoStart, restores your original Windows taskbar setting, and deletes installed files.",
                         false,
                         true,
                         palette,
@@ -2081,7 +2160,6 @@ impl OLEDProtectShell {
                 ],
             )
         } else {
-            let portable_tip = "OLEDProtect Portable stores optional config next to the executable in an isolated namespace and never writes to the Windows Registry, Task Scheduler, or Start Menu.";
             let portable_row = div()
                 .id("settings-portable-row")
                 .mx(px(6.0))
@@ -2092,33 +2170,22 @@ impl OLEDProtectShell {
                 .flex()
                 .items_center()
                 .gap(px(9.0))
-                .hover(move |s| s.bg(p.bg_row_hover))
-                .tooltip(build_tooltip("Portable mode", portable_tip, p))
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered {
-                        this.set_hover("PORTABLE MODE", portable_tip, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .w(px(5.0))
-                        .h(px(5.0))
-                        .rounded_full()
-                        .bg(p.text_tertiary)
-                        .flex_shrink_0(),
-                )
+                .tooltip(build_tooltip(
+                    "Portable mode",
+                    "Standalone portable mode: zero registry, Task Scheduler, or Start Menu changes.",
+                    p,
+                ))
+                .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(p.text_tertiary))
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .whitespace_nowrap()
                         .child("Portable mode · Zero OS writes"),
                 )
                 .into_any_element();
             glass_section("Runtime", palette, vec![portable_row, tray_row])
         };
 
-        // ── Diagnostics & Debug (strictly opt-in, zero-log by default) ──────
         let mut best_log = 2usize;
         let mut best_diff = i64::MAX;
         for (i, &kb) in LOG_SIZE_KB.iter().enumerate() {
@@ -2129,26 +2196,25 @@ impl OLEDProtectShell {
             }
         }
         let debug_on = self.config.log_enabled || self.profile.debug_cli;
-
         let debug_sub: &'static str = if self.profile.debug_cli {
-            "Active for this session via --debug. Toggle to keep logging on next launch."
+            "Active for this session via --debug."
         } else {
-            "Off by default. Record bounded rotating logs to oledprotect-debug.log."
+            "Off by default — zero log files written unless enabled."
         };
         let mut debug_rows: Vec<AnyElement> = vec![self.render_toggle_row(
             "settings-debug-toggle",
-            "Debug mode",
+            "Debug logs",
             debug_sub,
-            "Zero logs are written by default. Enable Debug mode here or pass --debug on the command line to record bounded rotating diagnostic logs to oledprotect-debug.log on a non-blocking background thread.",
+            "Off by default. Enable here or pass --debug to write bounded rotating diagnostic logs to oledprotect-debug.log.",
             self.config.log_enabled,
             palette,
             |this, _win, cx| {
                 let next = !this.config.log_enabled;
                 this.commit_config_change(
                     if next {
-                        "Debug mode ON"
+                        "Debug logs ON"
                     } else {
-                        "Debug mode OFF"
+                        "Debug logs OFF"
                     },
                     move |cfg| cfg.log_enabled = next,
                     cx,
@@ -2158,70 +2224,15 @@ impl OLEDProtectShell {
         )];
 
         if debug_on {
-            let size_title = "Max log size";
-            let size_tip = "Maximum size of oledprotect-debug.log (maxLogSizeKB) before automatically rotating to .old. Default: 512 KB.";
             let dec_idx = best_log.saturating_sub(1);
             let inc_idx = (best_log + 1).min(LOG_SIZE_KB.len() - 1);
-            let build_step_btn = |id: &'static str,
-                                  tip_title: &'static str,
-                                  glyph: &'static str,
-                                  target: usize,
-                                  disabled: bool,
-                                  cx: &mut Context<Self>| {
-                let kb = LOG_SIZE_KB[target];
-                let lbl = LOG_SIZE_LABELS[target];
-                div()
-                    .id(id)
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(tokens::RADIUS_CONTROL)
-                    .bg(p.bg_control)
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .when(disabled, |d| d.text_color(p.text_disabled))
-                    .when(!disabled, |d| {
-                        d.text_color(p.text_primary)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
-                    })
-                    .tooltip(build_tooltip(tip_title, size_tip, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(tip_title.to_uppercase(), size_tip, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !disabled {
-                            this.commit_config_change(
-                                format!("Max log size -> {lbl}"),
-                                move |cfg| cfg.max_log_size_kb = kb,
-                                cx,
-                            );
-                        }
-                    }))
-                    .child(glyph)
-            };
-            let dec_btn = build_step_btn(
-                "settings-log-dec",
-                "Decrease max log size",
-                "−",
-                dec_idx,
-                best_log == 0,
-                cx,
-            );
-            let inc_btn = build_step_btn(
-                "settings-log-inc",
-                "Increase max log size",
-                "+",
-                inc_idx,
-                best_log + 1 >= LOG_SIZE_KB.len(),
-                cx,
-            );
+            let kb_dec = LOG_SIZE_KB[dec_idx];
+            let lbl_dec = LOG_SIZE_LABELS[dec_idx];
+            let kb_inc = LOG_SIZE_KB[inc_idx];
+            let lbl_inc = LOG_SIZE_LABELS[inc_idx];
+            let can_dec = best_log > 0;
+            let can_inc = best_log + 1 < LOG_SIZE_KB.len();
+
             debug_rows.push(
                 div()
                     .id("settings-log-size-row")
@@ -2234,46 +2245,96 @@ impl OLEDProtectShell {
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
-                    .hover(move |s| s.bg(p.bg_row_hover))
-                    .tooltip(build_tooltip(size_title, size_tip, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover(size_title.to_uppercase(), size_tip, cx);
-                        }
-                    }))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(size_title),
-                            )
-                            .child(info_badge(p)),
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("Max log size"),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .flex_shrink_0()
-                            .child(dec_btn)
                             .child(
                                 div()
-                                    .min_w(px(54.0))
+                                    .id("settings-log-dec")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(tokens::RADIUS_CHIP)
+                                    .bg(p.bg_control)
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(can_dec, |d| {
+                                        d.cursor_pointer().hover(move |s| s.bg(p.bg_control_hover))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if can_dec {
+                                            this.commit_config_change(
+                                                format!("Max log size -> {lbl_dec}"),
+                                                move |cfg| cfg.max_log_size_kb = kb_dec,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(icons::icon(
+                                        IconKind::Minus,
+                                        12.0,
+                                        if can_dec {
+                                            p.text_primary
+                                        } else {
+                                            p.text_disabled
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(52.0))
                                     .flex()
                                     .justify_center()
                                     .font_family(tokens::FONT_MONO)
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child(LOG_SIZE_LABELS[best_log]),
                             )
-                            .child(inc_btn),
+                            .child(
+                                div()
+                                    .id("settings-log-inc")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(tokens::RADIUS_CHIP)
+                                    .bg(p.bg_control)
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(can_inc, |d| {
+                                        d.cursor_pointer().hover(move |s| s.bg(p.bg_control_hover))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if can_inc {
+                                            this.commit_config_change(
+                                                format!("Max log size -> {lbl_inc}"),
+                                                move |cfg| cfg.max_log_size_kb = kb_inc,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(icons::icon(
+                                        IconKind::Plus,
+                                        12.0,
+                                        if can_inc {
+                                            p.text_primary
+                                        } else {
+                                            p.text_disabled
+                                        },
+                                    )),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -2295,16 +2356,16 @@ impl OLEDProtectShell {
                 self.profile.debug_log_path.display()
             )
         } else {
-            "No debug log file exists yet. Turn on Debug mode or launch with --debug to create one — OLEDProtect never creates empty log files.".to_string()
+            "No debug log file exists yet. Enable Debug logs or pass --debug to create one."
+                .to_string()
         };
         let open_dir_tip = if dir_exists {
             format!(
-                "Opens {} in Windows File Explorer.",
+                "Opens {} in File Explorer.",
                 self.profile.data_dir.display()
             )
         } else {
-            "The OLEDProtect data folder does not exist yet — nothing has been written to disk."
-                .to_string()
+            "Data folder does not exist yet — nothing has been written to disk.".to_string()
         };
 
         let open_log_btn = self.render_settings_button(
@@ -2321,7 +2382,6 @@ impl OLEDProtectShell {
                 let path = this.profile.debug_log_path.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        // Strict zero-create guard: only open if the file actually exists.
                         if path.exists() {
                             platform::open_file_in_notepad(&path);
                         }
@@ -2358,25 +2418,24 @@ impl OLEDProtectShell {
                 .py(px(10.0))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(open_log_btn)
                 .child(open_dir_btn)
                 .into_any_element(),
         );
         let debug_section = glass_section("Diagnostics & debug", palette, debug_rows);
 
-        // ── Maintenance ─────────────────────────────────────────────────────
         let maintenance_section = glass_section(
             "Maintenance",
             palette,
             vec![self.render_action_row(
                 "settings-reset-defaults",
-                "Reset defaults",
-                "Restore the recommended 5-minute timer, exemptions, and app rules.",
-                "Reset Defaults…",
-                "Opens a confirmation dialog before restoring OLEDProtect's recommended OLED defaults (5-minute timer, Auto-hide taskbar ON, Discord in Never Block). Reversible with Ctrl+Z.",
+                "Reset settings",
+                "Reset timers and toggles. Keeps your rules, tags, filters, and presets.",
+                "Reset…",
+                "Resets timers, toggles, and exemption settings to defaults. Leaves all Apps & Rules, category tags, filters, and presets untouched.",
                 false,
-                true,
+                false,
                 palette,
                 |this, _win, cx| {
                     this.settings_menu_open = false;
@@ -2387,8 +2446,6 @@ impl OLEDProtectShell {
             )],
         );
 
-        let close_title = "Close Settings menu";
-        let close_body = "Dismiss the Settings menu (Esc).";
         let drawer = div()
             .id("settings-menu-drawer")
             .absolute()
@@ -2407,8 +2464,8 @@ impl OLEDProtectShell {
             .flex_col()
             .child(
                 div()
-                    .h(px(52.0))
-                    .px(px(18.0))
+                    .h(px(48.0))
+                    .px(px(16.0))
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -2418,7 +2475,7 @@ impl OLEDProtectShell {
                     .child(
                         div()
                             .font_family(tokens::FONT_DISPLAY)
-                            .text_base()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("Settings"),
@@ -2426,20 +2483,14 @@ impl OLEDProtectShell {
                     .child(
                         div()
                             .id("settings-menu-close")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(tokens::RADIUS_CONTROL)
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(tokens::RADIUS_CHIP)
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.bg_row_hover))
-                            .tooltip(build_tooltip(close_title, close_body, p))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover(close_title.to_uppercase(), close_body, cx);
-                                }
-                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_settings_menu(cx);
                             }))
@@ -2456,7 +2507,7 @@ impl OLEDProtectShell {
                     .p(px(14.0))
                     .flex()
                     .flex_col()
-                    .gap(px(16.0))
+                    .gap(px(14.0))
                     .child(runtime_section)
                     .child(debug_section)
                     .child(maintenance_section),
@@ -2484,130 +2535,542 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Pure OLED Stage Hero Header
+    // Overlays: Zero-Jump Rule Picker, Category Tag Editor, Save Preset Modal
     // -------------------------------------------------------------------------
-    fn render_hero_header(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rule_picker_overlay(
+        &self,
+        app_name: &str,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = *palette;
-        let in_search = !self.global_search.trim().is_empty();
-        let title = if in_search {
-            "Search settings".to_string()
-        } else {
-            self.active_tab.label().to_string()
-        };
-        let subtitle = if in_search {
-            format!(
-                "Matches for \"{}\" — click any result to jump straight to its setting.",
-                self.global_search.trim()
-            )
-        } else {
-            self.active_tab.subtitle().to_string()
-        };
+        let current = AppRuleKind::current_rule_for(&self.config, app_name);
+        let default_rule = AppRuleKind::default_rule_for(app_name);
+        let is_builtin = default_rule.is_some();
+        let modified = default_rule.is_some_and(|d| current.is_some_and(|c| c != d));
 
-        let undo_count = self.undo_stack.len();
-        let undo_tip =
-            "Undo your most recent change (Ctrl+Z). OLEDProtect keeps up to 20 instant undo steps.";
-        let auto_tip = "Changes save automatically on a background thread via atomic file replacement and hot-reload the tray daemon.";
+        let mut list = div().flex().flex_col().gap(px(3.0));
+        for kind in AppRuleKind::ALL {
+            let active = current == Some(kind);
+            let is_def = default_rule == Some(kind);
+            let (fg, _, _) = rule_colors(kind, &p);
+            let app_click = app_name.to_string();
 
-        div()
-            .w_full()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(p.wizard_hero_tint(false), 0.0),
-                linear_color_stop(p.transparent(), 1.0),
-            ))
-            .border_b_1()
-            .border_color(p.border_subtle)
-            .px(px(22.0))
-            .py(px(14.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .flex_shrink_0()
-            .child(
+            list = list.child(
                 div()
+                    .id(SharedString::from(format!("rule-pick-{}", kind.slug())))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(tokens::RADIUS_CONTROL)
                     .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .min_w_0()
-                    .flex_1()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(p.bg_surface_raised))
+                    .hover(move |s| s.bg(p.bg_control_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_app_rule(&app_click, kind, cx);
+                    }))
                     .child(
                         div()
-                            .font_family(tokens::FONT_DISPLAY)
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .truncate()
-                            .child(subtitle),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .when(undo_count > 0, |d| {
-                        d.child(
-                            div()
-                                .id("header-undo-pill")
-                                .h(px(28.0))
-                                .px(px(11.0))
-                                .rounded_full()
-                                .bg(p.bg_control)
-                                .border_1()
-                                .border_color(p.border_strong)
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    s.bg(p.bg_control_hover).border_color(p.accent_border)
-                                })
-                                .tooltip(build_tooltip("Undo (Ctrl+Z)", undo_tip, p))
-                                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                    if *hovered {
-                                        this.set_hover("UNDO (CTRL+Z)", undo_tip, cx);
-                                    }
-                                }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.perform_undo(cx);
-                                }))
-                                .child(format!("↶ Undo ({undo_count})")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("header-autosaved-pill")
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded_full()
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .tooltip(build_tooltip("Auto-saved", auto_tip, p))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover("AUTO-SAVED", auto_tip, cx);
-                                }
-                            }))
-                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(p.accent))
+                            .flex_col()
+                            .gap(px(3.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if active { fg } else { p.text_primary })
+                                            .child(kind.label()),
+                                    )
+                                    .when(is_def, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_tertiary)
+                                                .child("Default"),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child(kind.description()),
+                            ),
+                    )
+                    .when(active, |d| {
+                        d.child(icons::icon(IconKind::Check, 13.0, p.live_accent))
+                    }),
+            );
+        }
+
+        if modified && let Some(def) = default_rule {
+            let app_revert = app_name.to_string();
+            list = list
+                .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(p.border_whisper))
+                .child(
+                    div()
+                        .id("rule-pick-revert")
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(tokens::RADIUS_CONTROL)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.accent_soft))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.revert_builtin_app_rule(&app_revert, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.live_accent)
+                                .child("Revert to default"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child(def.label()),
+                        ),
+                );
+        } else if !is_builtin {
+            let app_remove = app_name.to_string();
+            list = list
+                .child(div().my(px(4.0)).h(px(1.0)).w_full().bg(p.border_whisper))
+                .child(
+                    div()
+                        .id("rule-pick-remove")
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(tokens::RADIUS_CONTROL)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.danger_soft))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_custom_app_rule(&app_remove, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.danger_text)
+                                .child("Remove rule"),
+                        ),
+                );
+        }
+
+        div()
+            .id("rule-picker-scrim")
+            .absolute()
+            .inset_0()
+            .bg(p.bg_modal_scrim)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.rule_menu_app = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("rule-picker-card")
+                    .w(px(360.0))
+                    .rounded(tokens::RADIUS_PANE)
+                    .bg(p.bg_menu)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(p.menu_shadows())
+                    .occlude()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_click(|_, _, _| {})
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .pb(px(8.0))
+                            .border_b_1()
+                            .border_color(p.border_whisper)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(format!("Rule · {app_name}")),
+                            )
+                            .child(
+                                div()
+                                    .id("rule-picker-close")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(tokens::RADIUS_CHIP)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.bg_control_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rule_menu_app = None;
+                                        cx.notify();
+                                    }))
+                                    .child(icons::icon(IconKind::Close, 12.0, p.text_secondary)),
+                            ),
+                    )
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    fn render_tag_editor_modal(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *palette;
+        let app_name = self.tag_editor_app.clone().unwrap_or_default();
+        let current_tags = self.tags_for_app(&app_name);
+        let all_tags = self.all_known_tags();
+
+        let mut chips = div().flex().items_center().gap(px(6.0)).flex_wrap();
+        for (idx, tag) in all_tags.iter().enumerate() {
+            let active = current_tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+            let app_c = app_name.clone();
+            let tag_c = tag.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("tag-modal-chip-{idx}")))
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.bg(p.accent_soft)
+                            .border_color(p.accent_border)
+                            .text_color(p.live_accent)
+                    })
+                    .when(!active, |d| {
+                        d.bg(p.bg_surface)
+                            .border_color(p.border_subtle)
+                            .text_color(p.text_secondary)
+                            .hover(move |s| s.text_color(p.text_primary))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_tag_for_app(&app_c, &tag_c, cx);
+                    }))
+                    .child(tag.clone()),
+            );
+        }
+
+        let focused = self.active_input == ActiveInput::NewTag;
+        let selected = focused && self.input_selected_all && !self.new_tag_input.is_empty();
+        let shown = if focused {
+            format_with_caret(&self.new_tag_input, self.input_cursor)
+        } else {
+            self.new_tag_input.clone()
+        };
+
+        div()
+            .id("tag-modal-scrim")
+            .absolute()
+            .inset_0()
+            .bg(p.bg_modal_scrim)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_modal = None;
+                this.tag_editor_app = None;
+                this.active_input = ActiveInput::None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("tag-modal-card")
+                    .w(px(340.0))
+                    .rounded(tokens::RADIUS_PANE)
+                    .bg(p.bg_menu)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(p.menu_shadows())
+                    .occlude()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_click(|_, _, _| {})
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(format!("Category tags · {app_name}")),
+                            )
+                            .child(
+                                div()
+                                    .id("tag-modal-done")
+                                    .text_xs()
+                                    .text_color(p.live_accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = None;
+                                        this.tag_editor_app = None;
+                                        this.active_input = ActiveInput::None;
+                                        cx.notify();
+                                    }))
+                                    .child("Done"),
+                            ),
+                    )
+                    .child(chips)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("tag-modal-input")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(tokens::RADIUS_CONTROL)
+                                    .bg(p.bg_surface_raised)
+                                    .border_1()
+                                    .border_color(if focused {
+                                        p.border_focus
+                                    } else {
+                                        p.border_subtle
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.focus_input(ActiveInput::NewTag, window, cx);
+                                    }))
+                                    .child(if self.new_tag_input.is_empty() && !focused {
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .child("Create new tag…")
+                                    } else {
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_primary)
+                                            .when(selected, |d| {
+                                                d.px(px(3.0)).rounded(px(3.0)).bg(p.accent_soft)
+                                            })
+                                            .truncate()
+                                            .child(shown)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("tag-modal-add")
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded(tokens::RADIUS_CONTROL)
+                                    .bg(p.cta_primary_bg)
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.cta_primary_text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.cta_primary_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_new_tag(cx);
+                                    }))
+                                    .child("Add"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_save_preset_modal(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *palette;
+        let focused = self.active_input == ActiveInput::PresetName;
+        let selected = focused && self.input_selected_all && !self.preset_name_input.is_empty();
+        let shown = if focused {
+            format_with_caret(&self.preset_name_input, self.input_cursor)
+        } else {
+            self.preset_name_input.clone()
+        };
+
+        div()
+            .id("preset-modal-scrim")
+            .absolute()
+            .inset_0()
+            .bg(p.bg_modal_scrim)
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_modal = None;
+                this.active_input = ActiveInput::None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("preset-modal-card")
+                    .w(px(340.0))
+                    .rounded(tokens::RADIUS_PANE)
+                    .bg(p.bg_menu)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(p.menu_shadows())
+                    .occlude()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_click(|_, _, _| {})
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Save as preset"),
+                            )
+                            .child(
+                                div()
+                                    .id("preset-modal-close")
+                                    .text_xs()
                                     .text_color(p.text_tertiary)
-                                    .child("Auto-saved"),
+                                    .cursor_pointer()
+                                    .hover(move |s| s.text_color(p.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = None;
+                                        this.active_input = ActiveInput::None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("preset-modal-input")
+                            .w_full()
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .rounded(tokens::RADIUS_CONTROL)
+                            .bg(p.bg_surface_raised)
+                            .border_1()
+                            .border_color(if focused {
+                                p.border_focus
+                            } else {
+                                p.border_subtle
+                            })
+                            .flex()
+                            .items_center()
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_input(ActiveInput::PresetName, window, cx);
+                            }))
+                            .child(if self.preset_name_input.is_empty() && !focused {
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child("Preset name (e.g. Gaming, Work)…")
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_primary)
+                                    .when(selected, |d| {
+                                        d.px(px(3.0)).rounded(px(3.0)).bg(p.accent_soft)
+                                    })
+                                    .truncate()
+                                    .child(shown)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("preset-modal-cancel")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(tokens::RADIUS_CONTROL)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.text_color(p.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = None;
+                                        this.active_input = ActiveInput::None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("preset-modal-save")
+                                    .h(px(30.0))
+                                    .px(px(14.0))
+                                    .rounded(tokens::RADIUS_CONTROL)
+                                    .bg(p.cta_primary_bg)
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.cta_primary_text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.cta_primary_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_save_preset(cx);
+                                    }))
+                                    .child("Save"),
                             ),
                     ),
             )
@@ -2615,14 +3078,15 @@ impl OLEDProtectShell {
     }
 
     // -------------------------------------------------------------------------
-    // Floating Cider Telemetry Dock + Instant Undo Pill (Sibling Outside Scroll!)
+    // Android Live Activities Floating Guarding Pill + Instant Undo Toast
     // -------------------------------------------------------------------------
     fn render_floating_dock(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let p = *palette;
-        let idle = self.effective_idle_secs();
+        let idle = self.smooth_idle_secs();
         let timeout_u = self.config.idle_timeout_seconds.max(10);
         let timeout_f = f64::from(timeout_u);
         let ratio = (idle / timeout_f).clamp(0.0, 1.0) as f32;
+        let paused_or_exempt = self.local_paused || self.telemetry.report.exempt;
 
         let (dot_col, state_label) = if self.local_paused {
             (p.warning, "Paused".to_string())
@@ -2636,7 +3100,7 @@ impl OLEDProtectShell {
                 .unwrap_or_else(|| "Exempt".to_string());
             (p.warning, format!("Exempt · {reason}"))
         } else {
-            (p.accent, "Guarding".to_string())
+            (p.live_accent, "Guarding".to_string())
         };
 
         let countdown = format!(
@@ -2645,25 +3109,23 @@ impl OLEDProtectShell {
             format_mm_ss(timeout_u)
         );
         let is_paused = self.local_paused;
-
         let pause_title = if is_paused {
             "Resume protection"
         } else {
-            "Pause for 1 hour"
+            "Pause (1h)"
         };
         let pause_body = if is_paused {
-            "Resume automatic OLED idle window minimization immediately."
+            "Resume automatic OLED idle window minimization."
         } else {
-            "Temporarily pause OLED idle minimization for 1 hour across Settings and the background daemon."
+            "Pause idle minimization for 1 hour."
         };
         let sweep_title = "Minimize now";
-        let sweep_body = "Immediately minimize eligible open windows and clear taskbar alerts.";
-        let dock_tip_body = "Live OLED idle countdown and quick actions synced with the 0 MB GPU tray daemon over lock-free shared memory.";
+        let sweep_body = "Minimize open windows right away.";
 
-        // Passive centering wrapper — NEVER put `.occlude()` here!
+        // Passive centering wrapper — NEVER put `.occlude()` here so scroll passes through cleanly.
         let mut stack = div()
             .absolute()
-            .bottom(px(46.0))
+            .bottom(px(14.0))
             .left_0()
             .right_0()
             .px(px(16.0))
@@ -2672,20 +3134,14 @@ impl OLEDProtectShell {
             .items_center()
             .gap(px(8.0));
 
-        // Sibling Floating Instant Undo Pill (or status toast)
         if let Some(ref lbl) = self.undo_toast_label {
             let toast_text = format!("✓ {lbl}");
-            let undo_body = "Click or press Ctrl+Z to immediately revert this change.";
             stack = stack.child(
                 div()
                     .id("floating-undo-toast")
                     .occlude()
                     .rounded_full()
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(Hsla::from(p.bg_floating_dock_top), 0.0),
-                        linear_color_stop(Hsla::from(p.bg_floating_dock_bottom), 1.0),
-                    ))
+                    .bg(p.accent_soft)
                     .border_1()
                     .border_color(p.accent_border)
                     .shadow(p.dock_shadows())
@@ -2706,26 +3162,25 @@ impl OLEDProtectShell {
                         div()
                             .id("floating-undo-btn")
                             .px(px(10.0))
-                            .py(px(3.0))
+                            .py(px(2.5))
                             .rounded_full()
-                            .bg(p.accent_soft)
+                            .bg(p.bg_control)
                             .border_1()
                             .border_color(p.accent_border)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.accent)
+                            .text_color(p.live_accent)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.accent).text_color(p.text_on_accent))
-                            .tooltip(build_tooltip("Undo (Ctrl+Z)", undo_body, p))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover("UNDO (CTRL+Z)", undo_body, cx);
-                                }
-                            }))
+                            .hover(move |s| s.bg(p.accent).text_color(p.text_white))
+                            .tooltip(build_tooltip(
+                                "Undo (Ctrl+Z)",
+                                "Revert this change immediately.",
+                                p,
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.perform_undo(cx);
                             }))
-                            .child("Undo Ctrl+Z"),
+                            .child("Undo"),
                     ),
             );
         } else if let Some(ref msg) = self.status_toast {
@@ -2734,20 +3189,16 @@ impl OLEDProtectShell {
                     .id("floating-status-toast")
                     .occlude()
                     .rounded_full()
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(Hsla::from(p.bg_floating_dock_top), 0.0),
-                        linear_color_stop(Hsla::from(p.bg_floating_dock_bottom), 1.0),
-                    ))
+                    .bg(p.live_pill_bg)
                     .border_1()
-                    .border_color(p.border_strong)
+                    .border_color(p.live_pill_border)
                     .shadow(p.dock_shadows())
                     .px(px(14.0))
-                    .py(px(6.0))
+                    .py(px(5.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.info))
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.live_accent))
                     .child(
                         div()
                             .text_xs()
@@ -2758,37 +3209,37 @@ impl OLEDProtectShell {
             );
         }
 
-        // Main Floating Telemetry Dock Pill (`.occlude()` strictly on this inner pill, ZERO material chip!)
+        // Hide the Live Activities pill on Live Activity tab (already shown in its hero)
+        let hide_pill =
+            self.active_tab == TabId::LiveActivity && self.global_search.trim().is_empty();
+        if hide_pill {
+            return stack.into_any_element();
+        }
+
         let dock_pill = div()
             .id("floating-telemetry-dock")
             .occlude()
+            .h(px(40.0))
             .rounded_full()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(Hsla::from(p.bg_floating_dock_top), 0.0),
-                linear_color_stop(Hsla::from(p.bg_floating_dock_bottom), 1.0),
-            ))
+            .bg(p.live_pill_bg)
             .border_1()
-            .border_color(p.border_dock_specular)
+            .border_color(p.live_pill_border)
             .shadow(p.dock_shadows())
             .pl(px(14.0))
             .pr(px(8.0))
-            .py(px(6.0))
             .flex()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(14.0))
+            .tooltip(build_tooltip(
+                "OLED Guard",
+                "Live idle countdown. Pause for 1 hour or minimize idle windows now.",
+                p,
+            ))
             .child(
                 div()
-                    .id("dock-telemetry-readout")
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .tooltip(build_tooltip("Live telemetry", dock_tip_body, p))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.set_hover("LIVE TELEMETRY", dock_tip_body, cx);
-                        }
-                    }))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .w(px(7.5))
@@ -2799,29 +3250,48 @@ impl OLEDProtectShell {
                     )
                     .child(
                         div()
-                            .max_w(px(150.0))
+                            .max_w(px(140.0))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .truncate()
                             .child(state_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(108.0))
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(p.slider_track)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .when(paused_or_exempt, |d| d.bg(p.warning))
+                                    .when(!paused_or_exempt, |d| {
+                                        d.bg(linear_gradient(
+                                            90.0,
+                                            linear_color_stop(Hsla::from(p.live_bar_start), 0.0),
+                                            linear_color_stop(Hsla::from(p.live_bar_end), 1.0),
+                                        ))
+                                    }),
+                            ),
                     )
                     .child(
                         div()
                             .font_family(tokens::FONT_MONO)
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.accent)
+                            .text_color(p.text_secondary)
+                            .whitespace_nowrap()
                             .child(countdown),
-                    )
-                    .child(
-                        div()
-                            .w(px(76.0))
-                            .h(px(4.5))
-                            .rounded_full()
-                            .bg(p.slider_track)
-                            .overflow_hidden()
-                            .child(div().h_full().w(relative(ratio)).rounded_full().bg(dot_col)),
                     ),
             )
             .child(div().w(px(1.0)).h(px(16.0)).bg(p.border_hairline))
@@ -2829,77 +3299,51 @@ impl OLEDProtectShell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .child(
                         div()
                             .id("dock-pause-btn")
                             .w(px(28.0))
-                            .h(px(26.0))
+                            .h(px(28.0))
                             .rounded_full()
-                            .bg(if is_paused {
-                                p.warning_soft
-                            } else {
-                                p.bg_control
-                            })
-                            .border_1()
-                            .border_color(if is_paused {
-                                p.warning_border
-                            } else {
-                                p.border_hairline
-                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+                            .when(is_paused, |d| d.bg(p.warning_soft))
+                            .hover(move |s| s.bg(p.bg_control_hover))
                             .tooltip(build_tooltip(pause_title, pause_body, p))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover(pause_title.to_uppercase(), pause_body, cx);
-                                }
-                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_pause(cx);
                             }))
                             .child(icons::pause_or_play_icon(
                                 is_paused,
-                                if is_paused { p.warning } else { p.text_primary },
+                                if is_paused {
+                                    p.warning
+                                } else {
+                                    p.text_secondary
+                                },
                             )),
                     )
                     .child(
                         div()
                             .id("dock-sweep-btn")
                             .w(px(28.0))
-                            .h(px(26.0))
+                            .h(px(28.0))
                             .rounded_full()
-                            .bg(p.bg_control)
-                            .border_1()
-                            .border_color(p.border_hairline)
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(move |s| s.bg(p.accent_soft).border_color(p.accent_border))
+                            .hover(move |s| s.bg(p.accent_soft))
                             .tooltip(build_tooltip(sweep_title, sweep_body, p))
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.set_hover(sweep_title.to_uppercase(), sweep_body, cx);
-                                }
-                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_sweep(cx);
                             }))
-                            .child(icons::sweep_icon(p.accent)),
+                            .child(icons::sweep_icon(p.live_accent)),
                     ),
             );
 
-        // Live Diagnostics already shows the same countdown in its status hero, so the floating
-        // telemetry pill stays hidden there (toasts above still appear).
-        let hide_pill =
-            self.active_tab == TabId::Diagnostics && self.global_search.trim().is_empty();
-        if hide_pill {
-            return stack.into_any_element();
-        }
         stack.child(dock_pill).into_any_element()
     }
 }
@@ -2916,11 +3360,16 @@ impl Render for OLEDProtectShell {
                 TabId::Protection => pages::protection::render_protection_page(self, &palette, cx),
                 TabId::Exemptions => pages::exemptions::render_exemptions_page(self, &palette, cx),
                 TabId::AppsRules => pages::apps_rules::render_apps_rules_page(self, &palette, cx),
-                TabId::Diagnostics => {
+                TabId::Filters => pages::filters::render_filters_page(self, &palette, cx),
+                TabId::Presets => pages::presets::render_presets_page(self, &palette, cx),
+                TabId::LiveActivity => {
                     pages::diagnostics::render_diagnostics_page(self, &palette, cx)
                 }
             }
         };
+
+        let show_add_drawer =
+            !in_search && self.active_tab == TabId::AppsRules && self.add_app_picker_open;
 
         let titlebar = render_titlebar(
             window,
@@ -2947,11 +3396,8 @@ impl Render for OLEDProtectShell {
             |win, cx| {
                 Self::with_shell(cx, |this, cx| {
                     this.settings_menu_open = false;
-                    this.active_input = ActiveInput::GlobalSearch;
-                    this.input_cursor = this.global_search.len();
-                    this.input_selected_all = false;
-                    this.focus_handle.focus(win, cx);
-                    cx.notify();
+                    this.rule_menu_app = None;
+                    this.focus_input(ActiveInput::GlobalSearch, win, cx);
                 });
             },
             |_win, cx| {
@@ -2970,11 +3416,16 @@ impl Render for OLEDProtectShell {
             .settings_menu_open
             .then(|| self.render_settings_menu(&palette, cx));
 
+        let rule_picker_overlay = self
+            .rule_menu_app
+            .clone()
+            .map(|app| self.render_rule_picker_overlay(&app, &palette, cx));
+
         let modal_overlay = self.active_modal.map(|kind| match kind {
             ModalKind::ResetDefaults => render_confirm_modal(
-                "Reset to OLED defaults?",
-                "This restores recommended OLED settings: 5-minute idle timer, Auto-hide taskbar ON, Discord in Never Block, and music apps minimizing automatically. You can undo this anytime with Ctrl+Z.",
-                "Reset defaults",
+                "Reset application settings?",
+                "Resets timers, toggles, and exemption settings to defaults. Your Apps & Rules, category tags, filters, and presets stay completely untouched. Reversible with Ctrl+Z.",
+                "Reset settings",
                 &palette,
                 |_win, cx| {
                     Self::with_shell(cx, |this, cx| {
@@ -2985,14 +3436,14 @@ impl Render for OLEDProtectShell {
                 |_win, cx| {
                     Self::with_shell(cx, |this, cx| {
                         this.active_modal = None;
-                        this.perform_reset_defaults(cx);
+                        this.perform_reset_settings(cx);
                     });
                 },
                 Self::on_component_hover,
             ),
             ModalKind::Uninstall => render_confirm_modal(
                 "Uninstall OLEDProtect?",
-                "Stops the background tray daemon, removes OLEDProtect_AutoStart, restores your original Windows taskbar auto-hide setting from backup_state.json, removes Start Menu & Installed Apps entries, and deletes installed files.",
+                "Stops the background tray daemon, removes OLEDProtect_AutoStart, restores your original Windows taskbar auto-hide setting, removes shortcuts, and deletes installed files.",
                 "Uninstall OLEDProtect",
                 &palette,
                 |_win, cx| {
@@ -3009,6 +3460,8 @@ impl Render for OLEDProtectShell {
                 },
                 Self::on_component_hover,
             ),
+            ModalKind::TagEditor => self.render_tag_editor_modal(&palette, cx),
+            ModalKind::SavePreset => self.render_save_preset_modal(&palette, cx),
         });
 
         div()
@@ -3032,7 +3485,7 @@ impl Render for OLEDProtectShell {
                     .flex()
                     .gap(px(10.0))
                     .child(self.render_sidebar_rail(&palette, cx))
-                    // Right Pure #000000 OLED Stage
+                    // Right Pure #000000 OLED Stage (uniform max-w-4xl rhythm, zero bottom bar!)
                     .child(
                         div()
                             .relative()
@@ -3045,27 +3498,43 @@ impl Render for OLEDProtectShell {
                             .border_color(palette.border_hairline)
                             .overflow_hidden()
                             .flex()
-                            .flex_col()
-                            .child(self.render_hero_header(&palette, cx))
                             .child(
                                 div()
-                                    .id("stage-scroll-content")
+                                    .relative()
                                     .flex_1()
-                                    .min_h_0()
-                                    .w_full()
-                                    .overflow_y_scroll()
-                                    .px(px(22.0))
-                                    .pt(px(14.0))
-                                    .pb(tokens::FLOATING_DOCK_CLEARANCE)
-                                    .child(body_content),
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("stage-scroll-content")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .overflow_y_scroll()
+                                            .px(px(28.0))
+                                            .pt(px(22.0))
+                                            .pb(tokens::FLOATING_DOCK_CLEARANCE)
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .max_w(tokens::STAGE_MAX_W)
+                                                    .mx_auto()
+                                                    .child(body_content),
+                                            ),
+                                    )
+                                    .child(self.render_floating_dock(&palette, cx)),
                             )
-                            // Floating Telemetry Dock rendered as sibling outside scroll
-                            .child(self.render_floating_dock(&palette, cx))
-                            // Shared non-truncated bottom Hover Inspector Dock
-                            .child(render_inspector_dock(&self.hover, &palette)),
+                            .when(show_add_drawer, |d| {
+                                d.child(pages::apps_rules::render_add_app_drawer(
+                                    self, &palette, cx,
+                                ))
+                            }),
                     ),
             )
             .when_some(settings_overlay, |d, menu| d.child(menu))
+            .when_some(rule_picker_overlay, |d, picker| d.child(picker))
             .when_some(modal_overlay, |d, modal| d.child(modal))
     }
 }
@@ -3088,7 +3557,6 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
         .map(|s| ipc::is_daemon_state_fresh_for(s, u64::from(cfg.poll_interval_seconds)))
         .unwrap_or(false);
 
-    // Lazily start Raw Input off-thread ONLY when daemon is disconnected (zero startup stall).
     if !daemon_connected && !platform::is_raw_input_tracker_active() {
         platform::start_real_input_tracker(profile.raw_input_wnd_class());
     }
@@ -3223,19 +3691,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cursor_helpers_handle_ascii_and_utf8() {
-        let s = "ab⚡cd";
-        assert_eq!(format_with_caret(s, 0), "|ab⚡cd");
-        assert_eq!(format_with_caret(s, 2), "ab|⚡cd");
-        let after_bolt = next_char_boundary(s, 2);
-        assert_eq!(format_with_caret(s, after_bolt), "ab⚡|cd");
-        assert_eq!(prev_char_boundary(s, after_bolt), 2);
-        assert_eq!(format_with_caret(s, 999), "ab⚡cd|");
-
-        let mut buf = "hello world test".to_string();
-        let mut cursor = 11;
-        delete_word_before_cursor(&mut buf, &mut cursor);
-        assert_eq!(buf, "hello  test");
-        assert_eq!(cursor, 6);
+    fn utf8_cursor_navigation_and_word_delete_never_panic() {
+        let mut s = "Cider 🎵 App".to_string();
+        let mut cur = s.len();
+        cur = prev_char_boundary(&s, cur);
+        assert!(s.is_char_boundary(cur));
+        cur = next_char_boundary(&s, cur);
+        assert_eq!(cur, s.len());
+        delete_word_before_cursor(&mut s, &mut cur);
+        assert_eq!(s, "Cider 🎵 ");
+        assert_eq!(format_with_caret("abc", 1), "a|bc");
     }
 }

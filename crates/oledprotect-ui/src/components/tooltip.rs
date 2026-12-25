@@ -7,12 +7,16 @@ use gpui::{
     AnyElement, AnyView, App, Context, FontWeight, Hsla, SharedString, Window, div,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
+use std::time::Duration;
 
-/// Smoked-obsidian floating tooltip rendered on hover over any interactive control.
+const TOOLTIP_AUTO_DISMISS: Duration = Duration::from_secs(10);
+
+/// Smoked-obsidian floating tooltip rendered near the pointer on hover and auto-dismissed after 10s.
 pub struct HoverTooltipView {
     title: SharedString,
     body: SharedString,
     palette: ThemePalette,
+    expired: bool,
 }
 
 impl HoverTooltipView {
@@ -20,21 +24,36 @@ impl HoverTooltipView {
         title: impl Into<SharedString>,
         body: impl Into<SharedString>,
         palette: ThemePalette,
+        cx: &mut Context<Self>,
     ) -> Self {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOOLTIP_AUTO_DISMISS).await;
+            let _ = this.update(cx, |view, cx| {
+                view.expired = true;
+                cx.notify();
+            });
+        })
+        .detach();
+
         Self {
             title: title.into(),
             body: body.into(),
             palette,
+            expired: false,
         }
     }
 }
 
 impl Render for HoverTooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if self.expired {
+            return div().w(px(0.0)).h(px(0.0));
+        }
+
         let p = self.palette;
 
         div()
-            .max_w(px(340.0))
+            .w(px(296.0))
             .bg(linear_gradient(
                 180.0,
                 linear_color_stop(Hsla::from(p.bg_tooltip_top), 0.0),
@@ -44,44 +63,43 @@ impl Render for HoverTooltipView {
             .border_color(p.border_strong)
             .rounded(RADIUS_CARD)
             .shadow(p.tooltip_shadows())
-            .overflow_hidden()
+            .px(px(14.0))
+            .py(px(10.0))
             .flex()
             .flex_col()
-            .child(div().h(px(2.0)).w_full().bg(p.accent))
+            .gap(px(5.0))
             .child(
                 div()
-                    .px(px(13.0))
-                    .py(px(10.0))
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap(px(5.0))
+                    .items_center()
+                    .gap(px(7.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(p.accent)
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(self.title.clone()),
-                            ),
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(p.live_accent)
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(self.body.clone()),
+                            .line_height(px(17.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(self.title.clone()),
                     ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .line_height(px(17.0))
+                    .text_color(p.text_secondary)
+                    .child(self.body.clone()),
             )
     }
 }
@@ -92,7 +110,7 @@ pub fn build_tooltip(
     palette: ThemePalette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_window, cx| {
-        cx.new(|_| HoverTooltipView::new(title, body, palette))
+        cx.new(|cx| HoverTooltipView::new(title, body, palette, cx))
             .into()
     }
 }
@@ -103,7 +121,7 @@ pub fn build_tooltip_owned(
     palette: ThemePalette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_window, cx| {
-        cx.new(|_| HoverTooltipView::new(title.clone(), body.clone(), palette))
+        cx.new(|cx| HoverTooltipView::new(title.clone(), body.clone(), palette, cx))
             .into()
     }
 }

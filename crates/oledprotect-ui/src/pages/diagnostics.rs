@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Tab 4: Live Telemetry — Calm editorial Pure #000000 OLED live monitor with unified Status Hero
-// (countdown + 2px hairline progress + quiet inline signal metrics) and hairline-divided Activity
-// Breakdown for active WASAPI audio streams and visible desktop windows.
-// System preferences (Debug mode, Start with Windows, Tray icon, Uninstall) live in Settings Menu.
+// Tab 6: Live Activity — Clean Pure #000000 OLED live monitor with smooth 10Hz interpolated
+// Guarding hero (zero unnecessary explanation under Guarding), 3-column summary strip,
+// active audio streams, and single-line visible windows (zero double naming; .exe on hover only).
 
 use crate::components::glass_card::{glass_card, hairline_divider, quiet_tag};
 use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
@@ -10,7 +9,10 @@ use crate::icons::{self, IconKind};
 use crate::shell::{OLEDProtectShell, format_mm_ss};
 use crate::theme::ThemePalette;
 use crate::tokens;
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, px, relative};
+use gpui::{
+    AnyElement, Context, FontWeight, Hsla, SharedString, div, linear_color_stop, linear_gradient,
+    prelude::*, px, relative,
+};
 
 fn parse_audio_summary(summary: &str) -> Vec<(String, String)> {
     summary
@@ -39,7 +41,7 @@ pub fn render_diagnostics_page(
 ) -> AnyElement {
     let p = *palette;
 
-    // ── 1. Quiet Protection Service Bar + Refresh ───────────────────────────
+    // ── 1. Top Heading + Quiet Service Status + Refresh ─────────────────────
     let daemon_connected = shell.telemetry.daemon_connected;
     let daemon_pid = shell
         .telemetry
@@ -55,120 +57,104 @@ pub fn render_diagnostics_page(
         .unwrap_or(false)
         || shell.telemetry.report.audio_degraded;
 
-    let service_tip_title = "Protection service";
     let service_tip_body = if daemon_connected {
         format!(
-            "Background Win32 tray daemon is active (PID {daemon_pid}) using 0 MB GPU VRAM. Live monitor reads shared memory ({}) lock-free in < 1 µs.",
-            shell.profile.shm_mapping_name()
+            "Background Win32 tray daemon is active (PID {daemon_pid}) using 0 MB GPU VRAM over lock-free shared memory."
         )
     } else {
-        format!(
-            "Background tray daemon is not connected on {}. Live monitor is sampling locally until the tray daemon starts.",
-            shell.profile.shm_mapping_name()
-        )
-    };
-    let service_tip_hover = service_tip_body.clone();
-
-    let service_status_label = if daemon_connected {
-        "Service active · 0 MB GPU VRAM"
-    } else {
-        "Local monitor · Tray daemon offline"
+        "Background tray daemon is offline. Live monitor is sampling locally.".to_string()
     };
 
-    let service_bar = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .id("diag-service-status")
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .tooltip(build_tooltip_owned(
-                    service_tip_title.to_string(),
-                    service_tip_body,
-                    p,
-                ))
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered {
-                        this.set_hover(
-                            service_tip_title.to_uppercase(),
-                            service_tip_hover.clone(),
-                            cx,
-                        );
-                    }
-                }))
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(if daemon_connected {
-                            p.accent
-                        } else {
-                            p.text_tertiary
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_secondary)
-                        .child(service_status_label),
-                ),
-        )
-        .child(
-            div()
-                .id("diag-refresh-btn")
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(tokens::RADIUS_CHIP)
-                .bg(p.bg_control)
-                .border_1()
-                .border_color(p.border_whisper)
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_secondary)
-                .cursor_pointer()
-                .hover(move |s| {
-                    s.bg(p.bg_control_hover)
-                        .border_color(p.border_subtle)
-                        .text_color(p.text_primary)
-                })
-                .tooltip(build_tooltip(
-                    "Refresh telemetry",
-                    "Re-scan live idle timer, visible windows, and active WASAPI audio sessions off-thread.",
-                    p,
-                ))
-                .on_hover(cx.listener(|this, hovered, _, cx| {
-                    if *hovered {
-                        this.set_hover(
-                            "REFRESH TELEMETRY",
-                            "Re-scan live idle timer, visible windows, and active WASAPI audio sessions off-thread.",
-                            cx,
-                        );
-                    }
-                }))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_telemetry_now(cx);
-                }))
-                .child(icons::icon(IconKind::Refresh, 13.0, p.text_secondary))
-                .child("Refresh"),
-        );
+    let top_header =
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .font_family(tokens::FONT_DISPLAY)
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Live Activity"),
+                    )
+                    .child(
+                        div()
+                            .id("diag-service-status")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .tooltip(build_tooltip_owned(
+                                "Protection service".to_string(),
+                                service_tip_body,
+                                p,
+                            ))
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                                if daemon_connected {
+                                    p.live_accent
+                                } else {
+                                    p.text_tertiary
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child(if daemon_connected {
+                                        "Service active"
+                                    } else {
+                                        "Local monitor"
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("diag-refresh-btn")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(tokens::RADIUS_CHIP)
+                    .bg(p.bg_control)
+                    .border_1()
+                    .border_color(p.border_whisper)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(p.bg_control_hover)
+                            .border_color(p.border_subtle)
+                            .text_color(p.text_primary)
+                    })
+                    .tooltip(build_tooltip(
+                        "Refresh",
+                        "Re-scan live idle timer, visible windows, and active audio streams.",
+                        p,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_telemetry_now(cx);
+                    }))
+                    .child(icons::icon(IconKind::Refresh, 13.0, p.text_secondary))
+                    .child("Refresh"),
+            );
 
-    // ── 2. Editorial Status Hero Panel ──────────────────────────────────────
-    let idle = shell.effective_idle_secs();
-    let os_idle = shell.effective_os_idle_secs();
-    let phantoms = shell.effective_phantom_count();
+    // ── 2. Clean Status Hero Panel (Zero extra explanation under Guarding) ──
+    let idle = shell.smooth_idle_secs();
     let timeout_u = shell.config.idle_timeout_seconds.max(10);
     let timeout_f = f64::from(timeout_u);
     let ratio = (idle / timeout_f).clamp(0.0, 1.0) as f32;
+    let paused_or_exempt = shell.local_paused || shell.telemetry.report.exempt;
 
     let audio_entries: Vec<(String, String)> = if daemon_connected {
         shell
@@ -187,13 +173,12 @@ pub fn render_diagnostics_page(
             .collect()
     };
 
-    let (state_eyebrow, state_headline, state_sub, state_dot_col, state_headline_col, progress_col) =
+    let (state_eyebrow, state_headline, state_detail, state_dot_col, state_headline_col) =
         if shell.local_paused {
             (
                 "PROTECTION PAUSED",
                 "Paused",
-                "Manual 1-hour pause active — windows stay open until resumed.".to_string(),
-                p.warning,
+                Some("1-hour pause".to_string()),
                 p.warning,
                 p.warning,
             )
@@ -208,35 +193,20 @@ pub fn render_diagnostics_page(
             (
                 "EXEMPTION ACTIVE",
                 "Exempt",
-                first,
-                p.warning,
+                Some(first),
                 p.warning,
                 p.warning,
             )
         } else {
-            let sub = if audio_entries.len() == 1 {
-                format!(
-                    "Ready to protect · {} audio active (non-blocking)",
-                    audio_entries[0].0
-                )
-            } else {
-                "Watching for idle time · Ready to protect".to_string()
-            };
+            // Minimalist: zero unnecessary explanation text under Guarding.
             (
                 "LIVE STATUS",
                 "Guarding",
-                sub,
-                p.accent,
+                None,
+                p.live_accent,
                 p.text_primary,
-                p.accent,
             )
         };
-
-    let idle_footnote = if phantoms > 0 {
-        format!("OS idle {os_idle:.0}s · {phantoms} phantom filtered")
-    } else {
-        format!("OS idle {os_idle:.0}s · Raw input clean")
-    };
 
     let fg_proc = shell
         .telemetry
@@ -284,11 +254,6 @@ pub fn render_diagnostics_page(
         format!("{win_count} eligible")
     };
 
-    let hero_tip = "Tracks genuine human idle time via Win32 Raw Input (filtering 0-pixel USB/HID resets) and compares it against your Idle timer while respecting active exemptions.";
-    let fg_tip = "Current active foreground window inspected for fullscreen gaming, video playback, and app exemption rules.";
-    let audio_tip = "Active WASAPI render sessions reported by the background tray daemon over lock-free shared memory.";
-    let win_tip = "Visible desktop windows currently eligible to be minimized once the idle timer completes (excluding Never Minimize rules).";
-
     let status_hero = glass_card(
         palette,
         vec![
@@ -299,19 +264,12 @@ pub fn render_diagnostics_page(
                 .flex()
                 .flex_col()
                 .gap(px(16.0))
-                .tooltip(build_tooltip("Live status", hero_tip, p))
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered {
-                        this.set_hover("LIVE STATUS", hero_tip, cx);
-                    }
-                }))
                 .child(
                     div()
                         .flex()
                         .items_end()
                         .justify_between()
                         .gap(px(20.0))
-                        // Left: status dot + state headline + calm subtitle
                         .child(
                             div()
                                 .flex()
@@ -341,59 +299,51 @@ pub fn render_diagnostics_page(
                                 )
                                 .child(
                                     div()
-                                        .font_family(tokens::FONT_DISPLAY)
-                                        .text_xl()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(state_headline_col)
-                                        .child(state_headline),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .truncate()
-                                        .child(state_sub),
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .font_family(tokens::FONT_DISPLAY)
+                                                .text_xl()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(state_headline_col)
+                                                .child(state_headline),
+                                        )
+                                        .when_some(state_detail, |d, detail| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_secondary)
+                                                    .truncate()
+                                                    .child(detail),
+                                            )
+                                        }),
                                 ),
                         )
-                        // Right: crisp tabular countdown + whisper footnote
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .items_end()
-                                .gap(px(4.0))
+                                .items_baseline()
+                                .gap(px(5.0))
                                 .flex_shrink_0()
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_baseline()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .font_family(tokens::FONT_MONO)
-                                                .text_xl()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.text_primary)
-                                                .child(format_mm_ss(idle as u32)),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(tokens::FONT_MONO)
-                                                .text_xs()
-                                                .text_color(p.text_tertiary)
-                                                .child(format!("/ {}", format_mm_ss(timeout_u))),
-                                        ),
+                                        .font_family(tokens::FONT_MONO)
+                                        .text_xl()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(format_mm_ss(idle as u32)),
                                 )
                                 .child(
                                     div()
+                                        .font_family(tokens::FONT_MONO)
                                         .text_xs()
                                         .text_color(p.text_tertiary)
-                                        .whitespace_nowrap()
-                                        .child(idle_footnote),
+                                        .child(format!("/ {}", format_mm_ss(timeout_u))),
                                 ),
                         ),
                 )
-                // Delicate 2px hairline progress track
                 .child(
                     div()
                         .w_full()
@@ -406,12 +356,18 @@ pub fn render_diagnostics_page(
                                 .h_full()
                                 .w(relative(ratio))
                                 .rounded_full()
-                                .bg(progress_col),
+                                .when(paused_or_exempt, |d| d.bg(p.warning))
+                                .when(!paused_or_exempt, |d| {
+                                    d.bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(Hsla::from(p.live_bar_start), 0.0),
+                                        linear_color_stop(Hsla::from(p.live_bar_end), 1.0),
+                                    ))
+                                }),
                         ),
                 )
                 .into_any_element(),
             hairline_divider(palette),
-            // Quiet inline 3-column typographic summary strip (zero nested boxes)
             div()
                 .px(px(20.0))
                 .py(px(14.0))
@@ -426,12 +382,11 @@ pub fn render_diagnostics_page(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .tooltip(build_tooltip("Foreground window", fg_tip, p))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.set_hover("FOREGROUND WINDOW", fg_tip, cx);
-                            }
-                        }))
+                        .tooltip(build_tooltip(
+                            "Foreground window",
+                            "Current active front window.",
+                            p,
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -467,12 +422,11 @@ pub fn render_diagnostics_page(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .tooltip(build_tooltip("Active audio", audio_tip, p))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.set_hover("ACTIVE AUDIO", audio_tip, cx);
-                            }
-                        }))
+                        .tooltip(build_tooltip(
+                            "Active audio",
+                            "Active Windows audio sessions currently playing sound.",
+                            p,
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -498,12 +452,11 @@ pub fn render_diagnostics_page(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .tooltip(build_tooltip("Open windows", win_tip, p))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.set_hover("OPEN WINDOWS", win_tip, cx);
-                            }
-                        }))
+                        .tooltip(build_tooltip(
+                            "Open windows",
+                            "Visible desktop windows eligible to minimize on idle.",
+                            p,
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -524,7 +477,7 @@ pub fn render_diagnostics_page(
         ],
     );
 
-    // ── 3. Activity Breakdown: Active Audio Streams ─────────────────────────
+    // ── 3. Audio Streams ────────────────────────────────────────────────────
     let audio_section = {
         let mut rows: Vec<AnyElement> = Vec::new();
         if audio_degraded {
@@ -540,7 +493,7 @@ pub fn render_diagnostics_page(
                         div()
                             .text_xs()
                             .text_color(p.text_secondary)
-                            .child("WASAPI audio probe unavailable — fallback mode active."),
+                            .child("Audio probe unavailable — fallback mode active."),
                     )
                     .into_any_element(),
             );
@@ -551,7 +504,7 @@ pub fn render_diagnostics_page(
                     .py(px(12.0))
                     .text_xs()
                     .text_color(p.text_tertiary)
-                    .child("No active audio streams — idle countdown runs normally.")
+                    .child("No active audio streams.")
                     .into_any_element(),
             );
         } else {
@@ -563,9 +516,8 @@ pub fn render_diagnostics_page(
                 let peak_str = peak.clone();
                 let name_owned = name.clone();
                 let row_tip = format!(
-                    "{name_owned} currently has an active WASAPI audio render session. Configure whether it pauses or allows OLED sleep under Apps & Rules."
+                    "Process: {name_owned}.exe · Active Windows audio session. Configure its rule under Apps & Rules."
                 );
-                let row_tip_hover = row_tip.clone();
                 rows.push(
                     div()
                         .id(SharedString::from(format!("diag-audio-row-{idx}")))
@@ -577,15 +529,6 @@ pub fn render_diagnostics_page(
                         .gap(px(12.0))
                         .hover(move |s| s.bg(p.bg_row_hover))
                         .tooltip(build_tooltip_owned(name_owned.clone(), row_tip, p))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.set_hover(
-                                    name_owned.to_uppercase(),
-                                    row_tip_hover.clone(),
-                                    cx,
-                                );
-                            }
-                        }))
                         .child(
                             div()
                                 .flex()
@@ -636,7 +579,7 @@ pub fn render_diagnostics_page(
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .px(px(2.0))
@@ -660,7 +603,7 @@ pub fn render_diagnostics_page(
             .child(glass_card(palette, rows))
     };
 
-    // ── 4. Activity Breakdown: Visible Windows ──────────────────────────────
+    // ── 4. Visible Windows (Single-line only — ZERO double naming; .exe on hover!) ──
     let windows_section = {
         let mut rows: Vec<AnyElement> = Vec::new();
         if shell.telemetry.report.visible_windows.is_empty() {
@@ -689,16 +632,14 @@ pub fn render_diagnostics_page(
                 let is_fg = fg_proc.eq_ignore_ascii_case(&w.process_name)
                     && fg_title_opt.as_deref() == Some(w.title.as_str());
                 let proc_name = w.process_name.clone();
-                let title_str = if w.title.trim().is_empty() {
+                let display_name = if w.title.trim().is_empty() {
                     w.process_name.clone()
                 } else {
                     w.title.clone()
                 };
-                let tip_title = proc_name.clone();
                 let tip_body = format!(
-                    "Visible desktop window owned by {proc_name} (\"{title_str}\"). Eligible to minimize on idle unless listed under Never Minimize."
+                    "Process: {proc_name}.exe · Eligible to minimize on idle unless configured otherwise in Apps & Rules."
                 );
-                let tip_hover = tip_body.clone();
 
                 rows.push(
                     div()
@@ -710,35 +651,16 @@ pub fn render_diagnostics_page(
                         .justify_between()
                         .gap(px(12.0))
                         .hover(move |s| s.bg(p.bg_row_hover))
-                        .tooltip(build_tooltip_owned(tip_title.clone(), tip_body, p))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered {
-                                this.set_hover(tip_title.to_uppercase(), tip_hover.clone(), cx);
-                            }
-                        }))
+                        .tooltip(build_tooltip_owned(display_name.clone(), tip_body, p))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .min_w_0()
                                 .flex_1()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .truncate()
-                                        .child(title_str),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(tokens::FONT_MONO)
-                                        .text_xs()
-                                        .text_color(p.text_tertiary)
-                                        .truncate()
-                                        .child(proc_name),
-                                ),
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .truncate()
+                                .child(display_name),
                         )
                         .child(
                             div()
@@ -750,7 +672,7 @@ pub fn render_diagnostics_page(
                                     d.child(quiet_tag("Fullscreen", p.warning, palette))
                                 })
                                 .when(is_fg && !fg_fullscreen, |d| {
-                                    d.child(quiet_tag("Foreground", p.accent, palette))
+                                    d.child(quiet_tag("Foreground", p.live_accent, palette))
                                 })
                                 .when(!is_fg, |d| {
                                     d.child(quiet_tag("Visible", p.text_tertiary, palette))
@@ -778,7 +700,7 @@ pub fn render_diagnostics_page(
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .px(px(2.0))
@@ -804,8 +726,8 @@ pub fn render_diagnostics_page(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(18.0))
-        .child(service_bar)
+        .gap(px(16.0))
+        .child(top_header)
         .child(status_hero)
         .child(audio_section)
         .child(windows_section)
