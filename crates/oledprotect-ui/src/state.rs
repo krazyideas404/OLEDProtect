@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Shared UI state contracts for OLEDProtect v4.0 Settings (4-tab IA + Live Task Picker)
-// and the NVIDIA-inspired Setup / Uninstall GPUI wizard.
+// Shared UI state contracts for OLEDProtect v4.1 Settings (4-tab IA, 4 smart rule groups with
+// an on-demand Add App picker, and the Settings menu) and the Setup / Uninstall GPUI wizard.
 
 use gpui::SharedString;
 use oledprotect_core::config::{AppConfig, clean_process_name};
@@ -48,8 +48,8 @@ impl TabId {
             Self::Exemptions => {
                 "Pause auto-minimize automatically while gaming, watching, or in a call."
             }
-            Self::AppsRules => "Pick running apps or customize all 10 app and media rule lists.",
-            Self::Diagnostics => "Live activity monitor, Windows startup, and opt-in Debug mode.",
+            Self::AppsRules => "Choose which apps may sleep, stay awake, or never minimize.",
+            Self::Diagnostics => "Live view of what OLEDProtect sees right now.",
         }
     }
 
@@ -62,12 +62,120 @@ impl TabId {
                 "Control automatic exemptions for gaming, visible video & audio, calls, and screen recording."
             }
             Self::AppsRules => {
-                "Open the live Task Picker, browse any .exe, or manage all 10 app, browser, and media categories."
+                "Add apps from your running programs or any .exe, then choose whether they may sleep, keep the screen awake, or never minimize."
             }
             Self::Diagnostics => {
-                "Inspect live idle/audio/window telemetry, manage startup/uninstall (or Portable status), and toggle Debug mode."
+                "Inspect live idle, audio, and window telemetry. Debug mode and Windows startup live in the Settings menu."
             }
         }
+    }
+}
+
+/// Four plain-English groups that consolidate the 10 underlying `AppConfig` rule lists.
+/// Every group maps losslessly onto existing `RuleCategory` lists (zero config schema changes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleGroup {
+    AllowSleep,
+    KeepAwake,
+    NeverMinimize,
+    Advanced,
+}
+
+impl RuleGroup {
+    pub const ALL: [RuleGroup; 4] = [
+        RuleGroup::AllowSleep,
+        RuleGroup::KeepAwake,
+        RuleGroup::NeverMinimize,
+        RuleGroup::Advanced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllowSleep => "Allow Sleep",
+            Self::KeepAwake => "Keep Awake",
+            Self::NeverMinimize => "Never Minimize",
+            Self::Advanced => "Advanced",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::AllowSleep => "allow-sleep",
+            Self::KeepAwake => "keep-awake",
+            Self::NeverMinimize => "never-minimize",
+            Self::Advanced => "advanced",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::AllowSleep => {
+                "Apps that never stop your screen from protecting itself, like Discord or music players."
+            }
+            Self::KeepAwake => {
+                "Apps that pause protection while they play video, record, or are in focus."
+            }
+            Self::NeverMinimize => {
+                "Pinned apps that stay open when OLEDProtect minimizes idle windows."
+            }
+            Self::Advanced => "Microphone filters and keyword lists for power users.",
+        }
+    }
+
+    pub fn hover_help(self) -> &'static str {
+        match self {
+            Self::AllowSleep => {
+                "Background apps (Never Block) and music apps never prevent OLED protection. Music apps still minimize while audio keeps playing."
+            }
+            Self::KeepAwake => {
+                "Video players, recorders, focused apps, and browsers pause OLED protection while they are actively playing, recording, or in the foreground."
+            }
+            Self::NeverMinimize => {
+                "Apps listed here are skipped during idle sweeps - ideal for a reference window on a secondary non-OLED monitor."
+            }
+            Self::Advanced => {
+                "Mic-filter apps, music tab keywords, and screen-share title keywords. Everyday users rarely need these."
+            }
+        }
+    }
+
+    /// Underlying rule categories (in display order) that this group presents as one list.
+    pub fn members(self) -> &'static [RuleCategory] {
+        match self {
+            Self::AllowSleep => &[RuleCategory::NeverBlock, RuleCategory::MusicApps],
+            Self::KeepAwake => &[
+                RuleCategory::VideoPlayers,
+                RuleCategory::RecordingApps,
+                RuleCategory::ExemptForeground,
+                RuleCategory::Browsers,
+            ],
+            Self::NeverMinimize => &[RuleCategory::NeverMinimize],
+            Self::Advanced => &[
+                RuleCategory::IgnoreMicApps,
+                RuleCategory::MusicBrowserTitles,
+                RuleCategory::ScreenShareTitles,
+            ],
+        }
+    }
+
+    /// Category used as the Add App target when the group is first opened.
+    pub fn default_category(self) -> RuleCategory {
+        self.members()[0]
+    }
+
+    /// True when adding an app lets the user choose between several behaviors.
+    pub fn is_multi_type(self) -> bool {
+        self.members().len() > 1
+    }
+
+    /// True when `cat` is a member of this group.
+    pub fn contains_category(self, cat: RuleCategory) -> bool {
+        self.members().contains(&cat)
+    }
+
+    /// Total saved rules across every member list.
+    pub fn rule_count(self, cfg: &AppConfig) -> usize {
+        self.members().iter().map(|c| c.list(cfg).len()).sum()
     }
 }
 
@@ -86,22 +194,6 @@ pub enum RuleCategory {
 }
 
 impl RuleCategory {
-    pub const APP_GROUP: [RuleCategory; 6] = [
-        RuleCategory::NeverBlock,
-        RuleCategory::MusicApps,
-        RuleCategory::RecordingApps,
-        RuleCategory::NeverMinimize,
-        RuleCategory::IgnoreMicApps,
-        RuleCategory::ExemptForeground,
-    ];
-
-    pub const MEDIA_GROUP: [RuleCategory; 4] = [
-        RuleCategory::Browsers,
-        RuleCategory::MusicBrowserTitles,
-        RuleCategory::VideoPlayers,
-        RuleCategory::ScreenShareTitles,
-    ];
-
     pub const ALL: [RuleCategory; 10] = [
         RuleCategory::NeverBlock,
         RuleCategory::MusicApps,
@@ -142,6 +234,36 @@ impl RuleCategory {
             Self::MusicBrowserTitles => "Browser tab keywords treated as background music.",
             Self::VideoPlayers => "Dedicated video players exempt during playback.",
             Self::ScreenShareTitles => "Window title keywords indicating active screen sharing.",
+        }
+    }
+
+    /// Short behavior tag shown on rule rows and Add App target chips.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::NeverBlock => "Background",
+            Self::MusicApps => "Music",
+            Self::VideoPlayers => "Video",
+            Self::RecordingApps => "Recording",
+            Self::ExemptForeground => "Focused",
+            Self::Browsers => "Browser",
+            Self::NeverMinimize => "Pinned",
+            Self::IgnoreMicApps => "Mic filter",
+            Self::MusicBrowserTitles => "Tab keyword",
+            Self::ScreenShareTitles => "Share keyword",
+        }
+    }
+
+    /// The smart rule group this category belongs to.
+    pub fn group(self) -> RuleGroup {
+        match self {
+            Self::NeverBlock | Self::MusicApps => RuleGroup::AllowSleep,
+            Self::VideoPlayers | Self::RecordingApps | Self::ExemptForeground | Self::Browsers => {
+                RuleGroup::KeepAwake
+            }
+            Self::NeverMinimize => RuleGroup::NeverMinimize,
+            Self::IgnoreMicApps | Self::MusicBrowserTitles | Self::ScreenShareTitles => {
+                RuleGroup::Advanced
+            }
         }
     }
 
@@ -187,6 +309,7 @@ impl RuleCategory {
                 Self::ExemptForeground,
                 Self::RecordingApps,
                 Self::VideoPlayers,
+                Self::NeverMinimize,
             ],
             Self::MusicApps => &[Self::VideoPlayers, Self::ExemptForeground],
             Self::RecordingApps => &[Self::NeverBlock],
@@ -216,7 +339,7 @@ impl RuleCategory {
             .collect()
     }
 
-    /// Cleanly assigns an `.exe` (from the Task Picker or Browse `.exe…`) into `self`, removing
+    /// Cleanly assigns an `.exe` (from the Add App picker or Browse `.exe…`) into `self`, removing
     /// conflicting entries from mutually exclusive categories and returning moved-from labels.
     pub fn assign_exe_clean(
         self,
@@ -287,6 +410,7 @@ pub struct TelemetrySnapshot {
     pub is_installed: bool,
     pub debug_log_exists: bool,
     pub debug_log_bytes: u64,
+    pub data_dir_exists: bool,
     pub daemon_state: Option<RuntimeState>,
     pub daemon_connected: bool,
     pub running_tasks: Vec<RunningTaskInfo>,
@@ -303,6 +427,74 @@ pub struct UndoEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_groups_cover_every_category_exactly_once() {
+        let mut seen = Vec::new();
+        for group in RuleGroup::ALL {
+            assert!(!group.members().is_empty());
+            assert!(group.members().contains(&group.default_category()));
+            for cat in group.members() {
+                assert_eq!(cat.group(), group, "{cat:?} group mismatch");
+                assert!(!seen.contains(cat), "{cat:?} listed twice");
+                seen.push(*cat);
+            }
+        }
+        assert_eq!(seen.len(), RuleCategory::ALL.len());
+        for cat in RuleCategory::ALL {
+            assert!(seen.contains(&cat), "{cat:?} not in any RuleGroup");
+        }
+        assert!(RuleGroup::AllowSleep.is_multi_type());
+        assert!(RuleGroup::KeepAwake.is_multi_type());
+        assert!(!RuleGroup::NeverMinimize.is_multi_type());
+    }
+
+    #[test]
+    fn conflicting_categories_are_symmetric() {
+        for a in RuleCategory::ALL {
+            for b in a.conflicting_categories() {
+                assert!(
+                    b.conflicting_categories().contains(&a),
+                    "{a:?} conflicts with {b:?} but not vice versa"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn never_block_and_never_minimize_move_each_other() {
+        let mut cfg = AppConfig::default();
+        RuleCategory::NeverMinimize
+            .assign_exe_clean(&mut cfg, "Notes.exe")
+            .expect("assign");
+        let (_, moved) = RuleCategory::NeverBlock
+            .assign_exe_clean(&mut cfg, "Notes")
+            .expect("assign");
+        assert_eq!(moved, vec!["Never Minimize"]);
+        assert!(
+            !RuleCategory::NeverMinimize
+                .list(&cfg)
+                .iter()
+                .any(|v| v == "Notes")
+        );
+        assert!(
+            RuleCategory::NeverBlock
+                .list(&cfg)
+                .iter()
+                .any(|v| v == "Notes")
+        );
+
+        let (_, moved_back) = RuleCategory::NeverMinimize
+            .assign_exe_clean(&mut cfg, "Notes")
+            .expect("assign");
+        assert_eq!(moved_back, vec!["Never Block"]);
+        assert!(
+            !RuleCategory::NeverBlock
+                .list(&cfg)
+                .iter()
+                .any(|v| v == "Notes")
+        );
+    }
 
     #[test]
     fn assign_exe_clean_resolves_conflicts_and_normalizes_path() {

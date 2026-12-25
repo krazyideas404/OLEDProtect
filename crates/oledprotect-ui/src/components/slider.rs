@@ -3,8 +3,8 @@
 
 use crate::theme::ThemePalette;
 use gpui::{
-    AnyElement, App, Bounds, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    AnyElement, App, Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Window, canvas, div, prelude::*, px, relative,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -115,52 +115,45 @@ pub fn render_glass_slider(
             .absolute()
             .inset_0(),
         )
-        // 6px recessed groove with emerald-teal gradient fill.
+        // 4px precision groove with calm solid accent fill (no gradient, no glow).
         .child(
             div()
                 .absolute()
-                .top(px(11.0))
+                .top(px(12.0))
                 .left_0()
                 .right_0()
-                .h(px(6.0))
+                .h(px(4.0))
                 .rounded_full()
                 .bg(palette.slider_track)
-                .border_1()
-                .border_color(palette.border_subtle)
                 .overflow_hidden()
                 .child(
                     div()
                         .h_full()
                         .w(relative(clamped))
                         .rounded_full()
-                        .bg(linear_gradient(
-                            90.0,
-                            linear_color_stop(Hsla::from(palette.accent_teal), 0.0),
-                            linear_color_stop(Hsla::from(palette.accent), 1.0),
-                        )),
+                        .bg(palette.accent),
                 ),
         )
-        // WinUI 3 18x18px circular obsidian thumb with 8px emerald core.
+        // WinUI 3 16x16px obsidian thumb with hairline rim and 6px calm accent core.
         .child(
             div()
                 .absolute()
-                .top(px(5.0))
+                .top(px(6.0))
                 .left(relative(clamped))
-                .ml(px(-9.0))
-                .w(px(18.0))
-                .h(px(18.0))
+                .ml(px(-8.0))
+                .w(px(16.0))
+                .h(px(16.0))
                 .rounded_full()
                 .bg(palette.slider_thumb_ring)
                 .border_1()
                 .border_color(palette.border_strong)
-                .shadow(palette.accent_glow_shadow())
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .w(px(8.0))
-                        .h(px(8.0))
+                        .w(px(6.0))
+                        .h(px(6.0))
                         .rounded_full()
                         .bg(palette.accent),
                 ),

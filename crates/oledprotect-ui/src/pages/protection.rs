@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Tab 1: Protection — Live OLED Guard Hero, Idle Timer Slider + Quick Presets (2m / 5m / 10m),
-// Auto-Hide Taskbar toggle, and collapsed Timing advanced drawer.
+// Tab 1: Protection — Calm Live OLED Guard Hero, unified Idle Timer card with inline compact
+// presets (2m / 5m / 10m), Auto-Hide Taskbar toggle, and collapsed Timing advanced drawer.
 
-use crate::components::glass_card::{glass_card, glass_section, status_pill};
-use crate::components::segmented::render_segmented_bar;
-use crate::components::tooltip::{build_tooltip, info_badge};
-use crate::icons;
+use crate::components::glass_card::{glass_card, glass_section, hairline_divider, status_pill};
+use crate::components::segmented::render_preset_pills;
+use crate::components::slider::render_glass_slider;
+use crate::components::tooltip::{build_tooltip, build_tooltip_owned, info_badge};
+use crate::icons::{self, IconKind};
 use crate::shell::{OLEDProtectShell, format_mm_ss};
 use crate::theme::ThemePalette;
 use crate::tokens;
-use gpui::{
-    AnyElement, Context, FontWeight, Hsla, div, linear_color_stop, linear_gradient, prelude::*, px,
-    relative,
-};
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, relative};
 use oledprotect_core::platform;
 
 const IDLE_PRESET_MINS: [u32; 3] = [2, 5, 10];
@@ -24,7 +22,7 @@ pub fn render_protection_page(
 ) -> AnyElement {
     let p = *palette;
 
-    // ── 1. Live OLED Guard Hero Card ────────────────────────────────────────
+    // ── 1. Calm Live OLED Guard Hero Card ───────────────────────────────────
     let idle_secs = shell.effective_idle_secs();
     let timeout_u = shell.config.idle_timeout_seconds.max(10);
     let timeout_f = f64::from(timeout_u);
@@ -72,27 +70,12 @@ pub fn render_protection_page(
 
     let phantoms = shell.effective_phantom_count();
     let raw_active = shell.telemetry.daemon_connected || platform::is_raw_input_tracker_active();
-    let signal_pill = if !raw_active {
-        status_pill(
-            "OS idle timer",
-            p.text_secondary,
-            p.bg_control,
-            p.border_subtle,
-        )
+    let signal_note = if !raw_active {
+        "OS idle timer".to_string()
     } else if phantoms > 0 {
-        status_pill(
-            format!("{phantoms} jitter filtered"),
-            p.info,
-            p.info_soft,
-            p.info_border,
-        )
+        format!("{phantoms} jitter filtered")
     } else {
-        status_pill(
-            "Raw input clean",
-            p.success,
-            p.success_soft,
-            p.success_border,
-        )
+        "Raw input clean".to_string()
     };
 
     let hero_tip_title = "Live OLED Protection";
@@ -110,33 +93,18 @@ pub fn render_protection_page(
     let sweep_title = "Minimize now";
     let sweep_body = "Immediately minimize eligible open windows (respecting your Never Minimize list) and clear flashing taskbar alerts.";
 
-    let hero_tint = if paused_or_exempt {
-        Hsla::from(p.warning_soft)
-    } else {
-        p.wizard_hero_tint(false)
-    };
-
     let win_count = shell.telemetry.report.visible_windows.len();
     let hero_card = div()
         .id("protection-hero-card")
         .w_full()
         .rounded(tokens::RADIUS_CARD)
-        .bg(linear_gradient(
-            135.0,
-            linear_color_stop(hero_tint, 0.0),
-            linear_color_stop(Hsla::from(p.bg_card_bottom), 1.0),
-        ))
+        .bg(p.bg_surface)
         .border_1()
-        .border_color(if paused_or_exempt {
-            p.warning_border
-        } else {
-            p.accent_border
-        })
-        .shadow(p.card_shadows())
-        .p(px(18.0))
+        .border_color(p.border_whisper)
+        .p(px(20.0))
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(16.0))
         .tooltip(build_tooltip(hero_tip_title, hero_tip_body, p))
         .on_hover(cx.listener(move |this, hovered, _, cx| {
             if *hovered {
@@ -148,21 +116,27 @@ pub fn render_protection_page(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(16.0))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(6.0))
                         .min_w_0()
                         .flex_1()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(10.0))
                                 .child(status_pill(badge_label, badge_fg, badge_bg, badge_border))
-                                .child(signal_pill),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_tertiary)
+                                        .whitespace_nowrap()
+                                        .child(signal_note),
+                                ),
                         )
                         .child(
                             div()
@@ -189,8 +163,8 @@ pub fn render_protection_page(
                         .child(
                             div()
                                 .id("hero-pause-cta")
-                                .h(px(34.0))
-                                .px(px(13.0))
+                                .h(px(32.0))
+                                .px(px(12.0))
                                 .rounded(tokens::RADIUS_CONTROL)
                                 .bg(if is_paused {
                                     p.warning_soft
@@ -201,16 +175,19 @@ pub fn render_protection_page(
                                 .border_color(if is_paused {
                                     p.warning_border
                                 } else {
-                                    p.border_strong
+                                    p.border_subtle
                                 })
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(if is_paused { p.warning } else { p.text_primary })
+                                .whitespace_nowrap()
                                 .cursor_pointer()
-                                .hover(move |s| s.bg(p.bg_control_hover))
+                                .hover(move |s| {
+                                    s.bg(p.bg_control_hover).border_color(p.border_strong)
+                                })
                                 .tooltip(build_tooltip(pause_title, pause_body, p))
                                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                                     if *hovered {
@@ -229,19 +206,17 @@ pub fn render_protection_page(
                         .child(
                             div()
                                 .id("hero-sweep-cta")
-                                .h(px(34.0))
+                                .h(px(32.0))
                                 .px(px(13.0))
                                 .rounded(tokens::RADIUS_CONTROL)
                                 .bg(p.accent)
-                                .border_1()
-                                .border_color(p.accent)
-                                .shadow(p.accent_glow_shadow())
                                 .flex()
                                 .items_center()
                                 .gap(px(7.0))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_on_accent)
+                                .whitespace_nowrap()
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(p.accent_hover))
                                 .tooltip(build_tooltip(sweep_title, sweep_body, p))
@@ -262,7 +237,7 @@ pub fn render_protection_page(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
@@ -281,11 +256,11 @@ pub fn render_protection_page(
                             div()
                                 .font_family(tokens::FONT_MONO)
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(if paused_or_exempt {
                                     p.warning
                                 } else {
-                                    p.accent
+                                    p.text_secondary
                                 })
                                 .child(format!(
                                     "{} / {}",
@@ -297,7 +272,7 @@ pub fn render_protection_page(
                 .child(
                     div()
                         .w_full()
-                        .h(px(6.0))
+                        .h(tokens::HAIRLINE_PROGRESS_H)
                         .rounded_full()
                         .bg(p.slider_track)
                         .overflow_hidden()
@@ -316,131 +291,226 @@ pub fn render_protection_page(
         )
         .into_any_element();
 
-    // ── 2. Idle Timer Slider + Quick Presets + Auto-Hide Taskbar ────────────
+    // ── 2. Cohesive Idle Timer Row (Inline Compact Presets + Precision Slider) ──
     let idle_mins = (f64::from(shell.config.idle_timeout_seconds) / 60.0)
         .round()
         .clamp(1.0, 120.0) as u32;
     let idle_ratio = ((idle_mins.min(60).saturating_sub(1)) as f32 / 59.0).clamp(0.0, 1.0);
     let selected_preset = IDLE_PRESET_MINS.iter().position(|&m| m == idle_mins);
 
+    let idle_title = "Idle timer";
+    let idle_sub = "Minimize open windows after this many minutes away.";
+    let idle_tip = "How long your PC must have zero genuine mouse, keyboard, controller, or exempt media activity before OLEDProtect minimizes open windows to prevent static burn-in. Default: 5 minutes.";
+    let idle_value_label = if idle_mins == 1 {
+        "1 min".to_string()
+    } else {
+        format!("{idle_mins} min")
+    };
+
     let idle_preset_options: &[(&str, &str)] = &[
         (
-            "2 min",
-            "Fast burn-in protection — clears static windows after 2 minutes of inactivity.",
+            "2m",
+            "2 min — Fast burn-in protection; clears static windows after 2 minutes of inactivity.",
         ),
         (
-            "5 min · Recommended",
-            "Balanced OLED default — protects your display after 5 minutes away without interrupting short breaks.",
+            "5m",
+            "5 min (Recommended) — Balanced OLED default; protects your display without interrupting short breaks.",
         ),
         (
-            "10 min",
-            "Relaxed timer — waits 10 minutes before minimizing open windows.",
+            "10m",
+            "10 min — Relaxed timer; waits 10 minutes before minimizing open windows.",
         ),
     ];
 
-    let idle_slider_row = shell.render_slider_row(
-        "slider-idle-timeout",
-        "Idle timer",
-        "Minimize open windows after this many minutes away.",
-        "How long your PC must have zero genuine mouse, keyboard, controller, or exempt media activity before OLEDProtect minimizes open windows to prevent static burn-in. Default: 5 minutes.",
-        if idle_mins == 1 {
-            "1 min".to_string()
-        } else {
-            format!("{idle_mins} min")
-        },
-        idle_ratio,
-        shell.idle_slider_bounds.clone(),
-        palette,
-        |this, _win, cx| {
-            let next = (this.config.idle_timeout_seconds / 60)
-                .saturating_sub(1)
-                .max(1);
-            this.commit_config_change(
-                format!("Idle timer -> {next} min"),
-                move |cfg| cfg.idle_timeout_seconds = next * 60,
-                cx,
-            );
-        },
-        |this, _win, cx| {
-            let next = ((this.config.idle_timeout_seconds / 60) + 1).min(120);
-            this.commit_config_change(
-                format!("Idle timer -> {next} min"),
-                move |cfg| cfg.idle_timeout_seconds = next * 60,
-                cx,
-            );
-        },
-        |t, commit, _win, cx| {
-            let mins = (1.0 + (t * 59.0)).round().clamp(1.0, 60.0) as u32;
-            OLEDProtectShell::with_shell(cx, |this, cx| {
-                if commit {
-                    this.commit_config_change(
-                        format!("Idle timer -> {mins} min"),
-                        move |cfg| cfg.idle_timeout_seconds = mins * 60,
-                        cx,
-                    );
-                } else {
-                    this.preview_config_change(
-                        move |cfg| cfg.idle_timeout_seconds = mins * 60,
-                        cx,
-                    );
-                }
-            });
-        },
-        cx,
-    );
-
-    let presets_title = "Quick presets";
-    let presets_tip =
-        "One-click idle timer presets. Changes save automatically off-thread with Ctrl+Z undo.";
-
-    let presets_row = div()
-        .id("protection-presets-row")
+    let idle_timer_row = div()
+        .id("slider-idle-timeout-row")
         .mx(px(6.0))
-        .my(px(2.0))
+        .my(px(4.0))
         .px(px(12.0))
-        .py(px(10.0))
+        .py(px(12.0))
         .rounded(tokens::RADIUS_CONTROL)
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(12.0))
         .hover(move |s| s.bg(p.bg_row_hover))
-        .tooltip(build_tooltip(presets_title, presets_tip, p))
+        .tooltip(build_tooltip(idle_title, idle_tip, p))
         .on_hover(cx.listener(move |this, hovered, _, cx| {
             if *hovered {
-                this.set_hover(presets_title.to_uppercase(), presets_tip, cx);
+                this.set_hover(idle_title.to_uppercase(), idle_tip, cx);
             }
         }))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
+                .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_secondary)
-                        .child(presets_title),
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_primary)
+                                        .child(idle_title),
+                                )
+                                .child(info_badge(p)),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(idle_sub)),
                 )
-                .child(info_badge(p)),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .flex_shrink_0()
+                        .child(render_preset_pills(
+                            "seg-idle-presets",
+                            idle_preset_options,
+                            selected_preset,
+                            palette,
+                            OLEDProtectShell::on_component_hover,
+                            |idx, _win, cx| {
+                                let mins = IDLE_PRESET_MINS[idx];
+                                OLEDProtectShell::with_shell(cx, |this, cx| {
+                                    this.commit_config_change(
+                                        format!("Idle timer -> {mins} min"),
+                                        move |cfg| cfg.idle_timeout_seconds = mins * 60,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ))
+                        .child(
+                            div()
+                                .min_w(px(58.0))
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(tokens::RADIUS_CHIP)
+                                .bg(p.bg_card_recessed)
+                                .border_1()
+                                .border_color(p.border_whisper)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(tokens::FONT_MONO)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .whitespace_nowrap()
+                                .child(idle_value_label),
+                        ),
+                ),
         )
-        .child(render_segmented_bar(
-            "seg-idle-presets",
-            idle_preset_options,
-            selected_preset,
-            palette,
-            OLEDProtectShell::on_component_hover,
-            |idx, _win, cx| {
-                let mins = IDLE_PRESET_MINS[idx];
-                OLEDProtectShell::with_shell(cx, |this, cx| {
-                    this.commit_config_change(
-                        format!("Idle timer -> {mins} min"),
-                        move |cfg| cfg.idle_timeout_seconds = mins * 60,
-                        cx,
-                    );
-                });
-            },
-        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("slider-idle-timeout-dec")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(tokens::RADIUS_CHIP)
+                        .bg(p.bg_control)
+                        .border_1()
+                        .border_color(p.border_whisper)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_subtle))
+                        .tooltip(build_tooltip_owned(
+                            "Decrease Idle timer".to_string(),
+                            idle_tip.to_string(),
+                            p,
+                        ))
+                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                            if *hovered {
+                                this.set_hover(idle_title.to_uppercase(), idle_tip, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = (this.config.idle_timeout_seconds / 60)
+                                .saturating_sub(1)
+                                .max(1);
+                            this.commit_config_change(
+                                format!("Idle timer -> {next} min"),
+                                move |cfg| cfg.idle_timeout_seconds = next * 60,
+                                cx,
+                            );
+                        }))
+                        .child(icons::icon(IconKind::Minus, 13.0, p.text_secondary)),
+                )
+                .child(render_glass_slider(
+                    "slider-idle-timeout",
+                    idle_ratio,
+                    shell.idle_slider_bounds.clone(),
+                    palette,
+                    |t, commit, _win, cx| {
+                        let mins = (1.0 + (t * 59.0)).round().clamp(1.0, 60.0) as u32;
+                        OLEDProtectShell::with_shell(cx, |this, cx| {
+                            if commit {
+                                this.commit_config_change(
+                                    format!("Idle timer -> {mins} min"),
+                                    move |cfg| cfg.idle_timeout_seconds = mins * 60,
+                                    cx,
+                                );
+                            } else {
+                                this.preview_config_change(
+                                    move |cfg| cfg.idle_timeout_seconds = mins * 60,
+                                    cx,
+                                );
+                            }
+                        });
+                    },
+                ))
+                .child(
+                    div()
+                        .id("slider-idle-timeout-inc")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(tokens::RADIUS_CHIP)
+                        .bg(p.bg_control)
+                        .border_1()
+                        .border_color(p.border_whisper)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_subtle))
+                        .tooltip(build_tooltip_owned(
+                            "Increase Idle timer".to_string(),
+                            idle_tip.to_string(),
+                            p,
+                        ))
+                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                            if *hovered {
+                                this.set_hover(idle_title.to_uppercase(), idle_tip, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = ((this.config.idle_timeout_seconds / 60) + 1).min(120);
+                            this.commit_config_change(
+                                format!("Idle timer -> {next} min"),
+                                move |cfg| cfg.idle_timeout_seconds = next * 60,
+                                cx,
+                            );
+                        }))
+                        .child(icons::icon(IconKind::Plus, 13.0, p.text_secondary)),
+                ),
+        )
         .into_any_element();
 
     let taskbar_row = shell.render_toggle_row(
@@ -459,7 +529,7 @@ pub fn render_protection_page(
     let protection_section = glass_section(
         "Screen protection",
         palette,
-        vec![idle_slider_row, presets_row, taskbar_row],
+        vec![idle_timer_row, taskbar_row],
     );
 
     // ── 3. Collapsed Timing Advanced Drawer ─────────────────────────────────
@@ -487,13 +557,7 @@ pub fn render_protection_page(
 
     let mut timing_children: Vec<AnyElement> = vec![timing_header];
     if shell.expand_timing {
-        timing_children.push(
-            div()
-                .mx(px(16.0))
-                .h(px(1.0))
-                .bg(p.border_subtle)
-                .into_any_element(),
-        );
+        timing_children.push(hairline_divider(palette));
         timing_children.push(shell.render_slider_row(
             "slider-poll-interval",
             "Check interval",
@@ -538,13 +602,7 @@ pub fn render_protection_page(
             },
             cx,
         ));
-        timing_children.push(
-            div()
-                .mx(px(16.0))
-                .h(px(1.0))
-                .bg(p.border_subtle)
-                .into_any_element(),
-        );
+        timing_children.push(hairline_divider(palette));
         timing_children.push(shell.render_slider_row(
             "slider-remin-cooldown",
             "Re-minimize cooldown",
@@ -602,7 +660,7 @@ pub fn render_protection_page(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(18.0))
         .child(hero_card)
         .child(protection_section)
         .child(timing_drawer)
