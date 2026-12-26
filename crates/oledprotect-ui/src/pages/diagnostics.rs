@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-// Tab 6: Live Activity — Clean Pure #000000 OLED live monitor with smooth 10Hz interpolated
+// Tab 6: Live Activity — Clean Pure #000000 OLED live monitor with smooth 30Hz interpolated
 // Guarding hero (zero unnecessary explanation under Guarding), 3-column summary strip,
 // active audio streams, and single-line visible windows (zero double naming; .exe on hover only).
 
 use crate::components::glass_card::{glass_card, hairline_divider, quiet_tag};
 use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
 use crate::icons::{self, IconKind};
-use crate::shell::{OLEDProtectShell, format_mm_ss};
+use crate::shell::{OLEDProtectShell, format_mm_ss, render_live_dot};
 use crate::theme::ThemePalette;
 use crate::tokens;
 use gpui::{
@@ -153,8 +153,15 @@ pub fn render_diagnostics_page(
     let idle = shell.smooth_idle_secs();
     let timeout_u = shell.config.idle_timeout_seconds.max(10);
     let timeout_f = f64::from(timeout_u);
-    let ratio = (idle / timeout_f).clamp(0.0, 1.0) as f32;
-    let paused_or_exempt = shell.local_paused || shell.telemetry.report.exempt;
+    let is_paused = shell.local_paused;
+    let is_exempt = !is_paused && shell.telemetry.report.exempt;
+    let paused_or_exempt = is_paused || is_exempt;
+    let ratio = if is_paused {
+        0.0
+    } else {
+        (idle / timeout_f).clamp(0.0, 1.0) as f32
+    };
+    let pulse_phase = shell.live_pulse_phase();
 
     let audio_entries: Vec<(String, String)> = if daemon_connected {
         shell
@@ -174,15 +181,15 @@ pub fn render_diagnostics_page(
     };
 
     let (state_eyebrow, state_headline, state_detail, state_dot_col, state_headline_col) =
-        if shell.local_paused {
+        if is_paused {
             (
                 "PROTECTION PAUSED",
                 "Paused",
-                Some("1-hour pause".to_string()),
-                p.warning,
-                p.warning,
+                Some(shell.pause_remaining_label()),
+                p.text_secondary,
+                p.text_primary,
             )
-        } else if shell.telemetry.report.exempt {
+        } else if is_exempt {
             let first = shell
                 .telemetry
                 .report
@@ -281,14 +288,13 @@ pub fn render_diagnostics_page(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(7.0))
-                                        .child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(state_dot_col),
-                                        )
+                                        .gap(px(5.0))
+                                        .child(render_live_dot(
+                                            state_dot_col,
+                                            6.5,
+                                            !paused_or_exempt,
+                                            pulse_phase,
+                                        ))
                                         .child(
                                             div()
                                                 .text_xs()
@@ -356,7 +362,7 @@ pub fn render_diagnostics_page(
                                 .h_full()
                                 .w(relative(ratio))
                                 .rounded_full()
-                                .when(paused_or_exempt, |d| d.bg(p.warning))
+                                .when(is_exempt, |d| d.bg(p.warning))
                                 .when(!paused_or_exempt, |d| {
                                     d.bg(linear_gradient(
                                         90.0,
