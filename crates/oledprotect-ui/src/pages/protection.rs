@@ -8,7 +8,7 @@ use crate::components::slider::render_glass_slider;
 use crate::components::toggle::render_toggle_switch;
 use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
 use crate::icons::{self, IconKind};
-use crate::shell::{OLEDProtectShell, format_mm_ss};
+use crate::shell::{OLEDProtectShell, format_mm_ss, render_live_dot};
 use crate::theme::ThemePalette;
 use crate::tokens;
 use gpui::{
@@ -29,18 +29,50 @@ pub fn render_protection_page(
     let idle_secs = shell.smooth_idle_secs();
     let timeout_u = shell.config.idle_timeout_seconds.max(10);
     let timeout_f = f64::from(timeout_u);
-    let progress_ratio = (idle_secs / timeout_f).clamp(0.0, 1.0) as f32;
     let is_paused = shell.local_paused;
-    let is_exempt = shell.telemetry.report.exempt;
+    let is_exempt = !is_paused && shell.telemetry.report.exempt;
     let paused_or_exempt = is_paused || is_exempt;
-
-    let (state_label, dot_col) = if is_paused {
-        ("Paused", p.warning)
-    } else if is_exempt {
-        ("Exempt", p.warning)
+    let progress_ratio = if is_paused {
+        0.0
     } else {
-        ("Guarding", p.live_accent)
+        (idle_secs / timeout_f).clamp(0.0, 1.0) as f32
     };
+
+    let (state_label, dot_col, readout) = if is_paused {
+        (
+            "Paused".to_string(),
+            p.text_secondary,
+            shell.pause_remaining_label(),
+        )
+    } else if is_exempt {
+        let reason = shell
+            .telemetry
+            .report
+            .reasons
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Active session".to_string());
+        (
+            format!("Exempt · {reason}"),
+            p.warning,
+            format!(
+                "{} / {}",
+                format_mm_ss(idle_secs as u32),
+                format_mm_ss(timeout_u)
+            ),
+        )
+    } else {
+        (
+            "Guarding".to_string(),
+            p.live_accent,
+            format!(
+                "{} / {}",
+                format_mm_ss(idle_secs as u32),
+                format_mm_ss(timeout_u)
+            ),
+        )
+    };
+    let pulse_phase = shell.live_pulse_phase();
 
     let hero_tip_title = "OLED Protection";
     let hero_tip_body = "Monitors genuine mouse and keyboard activity via Win32 Raw Input (filtering phantom USB/HID jitter) and sweeps eligible windows once your idle timer completes.";
@@ -79,26 +111,21 @@ pub fn render_protection_page(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
                         .min_w_0()
-                        .child(
-                            div()
-                                .w(px(7.5))
-                                .h(px(7.5))
-                                .rounded_full()
-                                .bg(dot_col)
-                                .flex_shrink_0(),
-                        )
+                        .child(render_live_dot(
+                            dot_col,
+                            8.0,
+                            !paused_or_exempt,
+                            pulse_phase,
+                        ))
                         .child(
                             div()
                                 .font_family(tokens::FONT_DISPLAY)
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if paused_or_exempt {
-                                    p.warning
-                                } else {
-                                    p.text_primary
-                                })
+                                .text_color(if is_exempt { p.warning } else { p.text_primary })
+                                .truncate()
                                 .child(state_label),
                         )
                         .child(
@@ -106,11 +133,8 @@ pub fn render_protection_page(
                                 .font_family(tokens::FONT_MONO)
                                 .text_xs()
                                 .text_color(p.text_secondary)
-                                .child(format!(
-                                    "{} / {}",
-                                    format_mm_ss(idle_secs as u32),
-                                    format_mm_ss(timeout_u)
-                                )),
+                                .whitespace_nowrap()
+                                .child(readout),
                         ),
                 )
                 .child(
@@ -194,7 +218,7 @@ pub fn render_protection_page(
                         .h_full()
                         .w(relative(progress_ratio))
                         .rounded_full()
-                        .when(paused_or_exempt, |d| d.bg(p.warning))
+                        .when(is_exempt, |d| d.bg(p.warning))
                         .when(!paused_or_exempt, |d| {
                             d.bg(linear_gradient(
                                 90.0,

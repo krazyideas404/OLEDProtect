@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // OLEDProtect v0.5.2 Settings Shell — Pure #000000 OLED Black, 6-tab collapsible sidebar
-// (Protection, Exemptions, Apps & Rules, Filters, Presets, Live Activity), 10Hz smooth Android
+// (Protection, Exemptions, Apps & Rules, Filters, Presets, Live Activity), 30Hz smooth Android
 // Live Activities Guarding pill, off-thread coalescing ConfigWriter, lock-free Seqlock SHM
 // telemetry, slide-over Add App drawer, zero-jump Rule Picker, Tag Editor, Save Preset modal,
 // Settings menu (with settings-only Reset), 20-step Ctrl+Z Undo, and zero bottom Inspector Dock.
@@ -22,8 +22,8 @@ use crate::theme::ThemePalette;
 use crate::tokens;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, FocusHandle, FontWeight, Global, Hsla, KeyDownEvent,
-    SharedString, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*, px,
-    relative,
+    Rgba, SharedString, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*,
+    px, relative,
 };
 use oledprotect_core::config::{AppConfig, ConfigWriter, clean_process_name};
 use oledprotect_core::engine::{
@@ -41,7 +41,8 @@ use std::time::{Duration, Instant};
 
 const MAX_UNDO_STEPS: usize = 20;
 const PAUSE_GUARD_TIMEOUT: Duration = Duration::from_secs(3);
-const LIVE_INTERPOLATION_INTERVAL: Duration = Duration::from_millis(100);
+const LIVE_INTERPOLATION_INTERVAL: Duration = Duration::from_millis(33);
+const LIVE_PULSE_CYCLE_SECS: f32 = 2.0;
 
 const LOG_SIZE_KB: [u32; 5] = [128, 256, 512, 1024, 2048];
 const LOG_SIZE_LABELS: [&str; 5] = ["128 KB", "256 KB", "512 KB", "1 MB", "2 MB"];
@@ -59,6 +60,116 @@ struct StartupInitBatch {
     debug_log_exists: bool,
     debug_log_bytes: u64,
     data_dir_exists: bool,
+}
+
+/// Smoothly interpolates idle countdown between coarse daemon SHM pings (default 5 s) without
+/// snapping backwards on repeated stale SHM reads, while snapping immediately on genuine user
+/// input resets and freezing cleanly across Pause/Exempt transitions.
+#[derive(Debug, Clone)]
+pub(crate) struct IdleClock {
+    anchor_secs: f64,
+    anchor_at: Instant,
+    initialized: bool,
+    last_daemon_updated_ms: u64,
+    frozen: bool,
+}
+
+impl IdleClock {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            anchor_secs: 0.0,
+            anchor_at: now,
+            initialized: false,
+            last_daemon_updated_ms: 0,
+            frozen: false,
+        }
+    }
+
+    pub(crate) fn current_secs(&self, max_secs: f64, now: Instant) -> f64 {
+        if self.frozen {
+            return self.anchor_secs.clamp(0.0, max_secs);
+        }
+        let elapsed = now.saturating_duration_since(self.anchor_at).as_secs_f64();
+        (self.anchor_secs + elapsed).clamp(0.0, max_secs)
+    }
+
+    pub(crate) fn set_frozen(&mut self, frozen: bool, max_secs: f64, now: Instant) {
+        if self.frozen == frozen {
+            return;
+        }
+        if frozen {
+            self.anchor_secs = self.current_secs(max_secs, now);
+            self.anchor_at = now;
+            self.frozen = true;
+        } else {
+            self.anchor_at = now;
+            self.frozen = false;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_daemon(
+        &mut self,
+        idle_secs: f64,
+        updated_unix_ms: u64,
+        now_unix_ms: u64,
+        poll_interval_secs: u32,
+        frozen: bool,
+        max_secs: f64,
+        now: Instant,
+    ) {
+        self.set_frozen(frozen, max_secs, now);
+
+        // Skip repeated UI reads of the exact same daemon snapshot so the timer never snaps back
+        // to the stale 5-second sample every 1 second.
+        if self.initialized
+            && updated_unix_ms != 0
+            && updated_unix_ms == self.last_daemon_updated_ms
+        {
+            return;
+        }
+
+        let max_age = f64::from(poll_interval_secs.max(1)) + 2.0;
+        let age = if !frozen && updated_unix_ms != 0 && now_unix_ms >= updated_unix_ms {
+            ((now_unix_ms - updated_unix_ms) as f64 / 1000.0).clamp(0.0, max_age)
+        } else {
+            0.0
+        };
+        let measured = (idle_secs + age).clamp(0.0, max_secs);
+
+        self.reconcile(measured, max_secs, now);
+        self.last_daemon_updated_ms = updated_unix_ms;
+    }
+
+    pub(crate) fn sync_local(&mut self, idle_secs: f64, frozen: bool, max_secs: f64, now: Instant) {
+        self.set_frozen(frozen, max_secs, now);
+        self.last_daemon_updated_ms = 0;
+        let measured = idle_secs.clamp(0.0, max_secs);
+        self.reconcile(measured, max_secs, now);
+    }
+
+    fn reconcile(&mut self, measured: f64, max_secs: f64, now: Instant) {
+        let current = self.current_secs(max_secs, now);
+        if !self.initialized || self.frozen {
+            self.anchor_secs = measured;
+            self.anchor_at = now;
+            self.initialized = true;
+            return;
+        }
+
+        // Genuine user input reset (idle dropped noticeably) or large jump (> 2 s): snap cleanly.
+        if measured + 0.65 < current || (measured - current).abs() > 2.0 {
+            self.anchor_secs = measured;
+            self.anchor_at = now;
+        } else if measured > current {
+            // Gently absorb small forward clock skew without any visible stutter.
+            let blended = (current + (measured - current) * 0.35).clamp(0.0, max_secs);
+            self.anchor_secs = blended;
+            self.anchor_at = now;
+        }
+        // If `measured` is slightly behind `current` (<= 0.65 s jitter), stay monotonic forward
+        // so neither the progress bar nor `MM:SS` ever ticks backwards.
+    }
 }
 
 fn filter_idx(field: FilterField) -> usize {
@@ -118,12 +229,12 @@ pub struct OLEDProtectShell {
     pub cooldown_slider_bounds: SliderTrackBounds,
     slider_drag_snapshot: Option<AppConfig>,
 
-    // Live telemetry + 10Hz smooth interpolation anchor
+    // Live telemetry + 30 Hz smooth interpolation & Live Activities pulse clock
     pub telemetry: TelemetrySnapshot,
     pub local_paused: bool,
     pending_pause_guard: Option<(u64, Instant)>,
-    idle_anchor_secs: f64,
-    idle_anchor_at: Instant,
+    idle_clock: IdleClock,
+    anim_started_at: Instant,
 
     // Undo & toasts
     pub undo_stack: Vec<UndoEntry>,
@@ -248,7 +359,7 @@ impl OLEDProtectShell {
         })
         .detach();
 
-        // 10 Hz (100 ms) smooth UI interpolation loop for Android Live Activities Guarding bar.
+        // 30 Hz (33 ms) smooth UI interpolation & Live Activities pulse loop (0 repaints while paused/exempt).
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -265,6 +376,8 @@ impl OLEDProtectShell {
             }
         })
         .detach();
+
+        let now = Instant::now();
 
         Self {
             focus_handle,
@@ -305,8 +418,8 @@ impl OLEDProtectShell {
             telemetry: TelemetrySnapshot::default(),
             local_paused: false,
             pending_pause_guard: None,
-            idle_anchor_secs: 0.0,
-            idle_anchor_at: Instant::now(),
+            idle_clock: IdleClock::new(now),
+            anim_started_at: now,
             undo_stack: Vec::new(),
             undo_toast_label: None,
             undo_toast_gen: 0,
@@ -351,20 +464,35 @@ impl OLEDProtectShell {
         if self.telemetry.daemon_connected
             && let Some(ref st) = self.telemetry.daemon_state
         {
-            return st.idle_secs.max(self.telemetry.idle_secs);
+            return st.idle_secs;
         }
         self.telemetry.idle_secs
     }
 
-    /// Smoothly interpolated idle seconds (10 Hz) between 5-second daemon pings so the Guarding
+    /// Smoothly interpolated idle seconds (30 Hz) between 5-second daemon pings so the Guarding
     /// progress bar and `MM:SS` readout glide seamlessly and snap cleanly on genuine user input.
     pub fn smooth_idle_secs(&self) -> f64 {
         let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
-        if self.local_paused || self.telemetry.report.exempt {
-            return self.idle_anchor_secs.clamp(0.0, max_secs);
+        self.idle_clock.current_secs(max_secs, Instant::now())
+    }
+
+    /// Normalized `[0.0, 1.0)` phase for the 2-second Android Live Activities cobalt pulse ring.
+    pub fn live_pulse_phase(&self) -> f32 {
+        (self.anim_started_at.elapsed().as_secs_f32() % LIVE_PULSE_CYCLE_SECS)
+            / LIVE_PULSE_CYCLE_SECS
+    }
+
+    /// Human-readable remaining pause duration (e.g. `59m left`) for Live Activities indicators.
+    pub fn pause_remaining_label(&self) -> String {
+        if let Some(ref st) = self.telemetry.daemon_state
+            && let Some(until) = st.paused_until_unix_secs
+        {
+            let now = ipc::now_unix_secs();
+            let rem_secs = until.saturating_sub(now);
+            let mins = rem_secs.div_ceil(60).max(1);
+            return format!("{mins}m left");
         }
-        let elapsed = self.idle_anchor_at.elapsed().as_secs_f64();
-        (self.idle_anchor_secs + elapsed).clamp(0.0, max_secs)
+        "1h pause".to_string()
     }
 
     fn apply_telemetry_snapshot(&mut self, snap: TelemetrySnapshot) {
@@ -389,12 +517,25 @@ impl OLEDProtectShell {
         self.taskbar_auto_hide = snap.taskbar_auto_hide;
         self.telemetry = snap;
 
-        let measured = self.raw_idle_secs();
-        let projected = self.smooth_idle_secs();
-        // Snap immediately when user input resets idle time (measured dropped) or drifts > 1.5s.
-        if measured + 0.4 < projected || (measured - projected).abs() > 1.5 {
-            self.idle_anchor_secs = measured;
-            self.idle_anchor_at = Instant::now();
+        let now = Instant::now();
+        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        let frozen = self.local_paused || self.telemetry.report.exempt;
+
+        if self.telemetry.daemon_connected
+            && let Some(ref st) = self.telemetry.daemon_state
+        {
+            self.idle_clock.sync_daemon(
+                st.idle_secs,
+                st.updated_unix_ms,
+                ipc::now_unix_ms(),
+                self.config.poll_interval_seconds,
+                frozen,
+                max_secs,
+                now,
+            );
+        } else {
+            self.idle_clock
+                .sync_local(self.telemetry.idle_secs, frozen, max_secs, now);
         }
     }
 
@@ -585,8 +726,12 @@ impl OLEDProtectShell {
             .unwrap_or(0);
         self.pending_pause_guard = Some((current_epoch, Instant::now()));
         self.local_paused = next_paused;
-        self.idle_anchor_secs = self.smooth_idle_secs();
-        self.idle_anchor_at = Instant::now();
+        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        self.idle_clock.set_frozen(
+            next_paused || self.telemetry.report.exempt,
+            max_secs,
+            Instant::now(),
+        );
 
         let status_msg = if next_paused {
             "Protection paused for 1 hour"
@@ -3085,12 +3230,22 @@ impl OLEDProtectShell {
         let idle = self.smooth_idle_secs();
         let timeout_u = self.config.idle_timeout_seconds.max(10);
         let timeout_f = f64::from(timeout_u);
-        let ratio = (idle / timeout_f).clamp(0.0, 1.0) as f32;
-        let paused_or_exempt = self.local_paused || self.telemetry.report.exempt;
+        let is_paused = self.local_paused;
+        let is_exempt = !is_paused && self.telemetry.report.exempt;
+        let paused_or_exempt = is_paused || is_exempt;
+        let ratio = if is_paused {
+            0.0
+        } else {
+            (idle / timeout_f).clamp(0.0, 1.0) as f32
+        };
 
-        let (dot_col, state_label) = if self.local_paused {
-            (p.warning, "Paused".to_string())
-        } else if self.telemetry.report.exempt {
+        let (dot_col, state_label, readout) = if is_paused {
+            (
+                p.text_secondary,
+                "Paused".to_string(),
+                self.pause_remaining_label(),
+            )
+        } else if is_exempt {
             let reason = self
                 .telemetry
                 .report
@@ -3098,17 +3253,28 @@ impl OLEDProtectShell {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "Exempt".to_string());
-            (p.warning, format!("Exempt · {reason}"))
+            (
+                p.warning,
+                format!("Exempt · {reason}"),
+                format!(
+                    "{} / {}",
+                    format_mm_ss(idle as u32),
+                    format_mm_ss(timeout_u)
+                ),
+            )
         } else {
-            (p.live_accent, "Guarding".to_string())
+            (
+                p.live_accent,
+                "Guarding".to_string(),
+                format!(
+                    "{} / {}",
+                    format_mm_ss(idle as u32),
+                    format_mm_ss(timeout_u)
+                ),
+            )
         };
 
-        let countdown = format!(
-            "{} / {}",
-            format_mm_ss(idle as u32),
-            format_mm_ss(timeout_u)
-        );
-        let is_paused = self.local_paused;
+        let pulse_phase = self.live_pulse_phase();
         let pause_title = if is_paused {
             "Resume protection"
         } else {
@@ -3225,7 +3391,7 @@ impl OLEDProtectShell {
             .border_1()
             .border_color(p.live_pill_border)
             .shadow(p.dock_shadows())
-            .pl(px(14.0))
+            .pl(px(10.0))
             .pr(px(8.0))
             .flex()
             .items_center()
@@ -3239,15 +3405,13 @@ impl OLEDProtectShell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(7.5))
-                            .h(px(7.5))
-                            .rounded_full()
-                            .bg(dot_col)
-                            .flex_shrink_0(),
-                    )
+                    .gap(px(5.0))
+                    .child(render_live_dot(
+                        dot_col,
+                        7.5,
+                        !paused_or_exempt,
+                        pulse_phase,
+                    ))
                     .child(
                         div()
                             .max_w(px(140.0))
@@ -3275,7 +3439,7 @@ impl OLEDProtectShell {
                                     .h_full()
                                     .w(relative(ratio))
                                     .rounded_full()
-                                    .when(paused_or_exempt, |d| d.bg(p.warning))
+                                    .when(is_exempt, |d| d.bg(p.warning))
                                     .when(!paused_or_exempt, |d| {
                                         d.bg(linear_gradient(
                                             90.0,
@@ -3291,7 +3455,7 @@ impl OLEDProtectShell {
                             .text_xs()
                             .text_color(p.text_secondary)
                             .whitespace_nowrap()
-                            .child(countdown),
+                            .child(readout),
                     ),
             )
             .child(div().w(px(1.0)).h(px(16.0)).bg(p.border_hairline))
@@ -3561,24 +3725,14 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
         platform::start_real_input_tracker(profile.raw_input_wnd_class());
     }
 
-    let (idle_secs, os_idle_secs, filtered_phantom_count, report, taskbar_auto_hide) =
-        if daemon_connected && let Some(ref st) = daemon_state {
-            let rep = evaluate_activity_from_daemon(cfg, st);
-            (
-                st.idle_secs,
-                st.os_idle_secs,
-                st.filtered_phantom_count,
-                rep,
-                st.taskbar_auto_hide,
-            )
-        } else {
-            let idle = platform::get_input_idle_seconds();
-            let os_idle = platform::get_os_last_input_seconds();
-            let phantoms = platform::get_filtered_phantom_input_count();
-            let rep = evaluate_activity_with_config(cfg);
-            let tb = platform::get_taskbar_auto_hide();
-            (idle, os_idle, phantoms, rep, tb)
-        };
+    let (report, taskbar_auto_hide) = if daemon_connected && let Some(ref st) = daemon_state {
+        (evaluate_activity_from_daemon(cfg, st), st.taskbar_auto_hide)
+    } else {
+        (
+            evaluate_activity_with_config(cfg),
+            platform::get_taskbar_auto_hide(),
+        )
+    };
 
     let is_installed = if profile.allow_os_integration() {
         installer::is_installed()
@@ -3588,6 +3742,18 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
     let (debug_log_exists, debug_log_bytes) = inspect_debug_log(&profile.debug_log_path);
     let data_dir_exists = profile.data_dir.exists();
     let running_tasks = platform::enumerate_running_tasks(&report.active_audio_sessions);
+
+    // Sample local idle counters last (after slow Win32/COM probes) so local fallback has zero lag.
+    let (idle_secs, os_idle_secs, filtered_phantom_count) =
+        if daemon_connected && let Some(ref st) = daemon_state {
+            (st.idle_secs, st.os_idle_secs, st.filtered_phantom_count)
+        } else {
+            (
+                platform::get_input_idle_seconds(),
+                platform::get_os_last_input_seconds(),
+                platform::get_filtered_phantom_input_count(),
+            )
+        };
 
     TelemetrySnapshot {
         idle_secs,
@@ -3603,6 +3769,50 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
         daemon_connected,
         running_tasks,
     }
+}
+
+/// Renders the Android Live Activities status dot with a smooth 2-second outward pulsing halo ring
+/// when actively Guarding (zero pulse when Paused or Exempt).
+pub fn render_live_dot(color: Rgba, core_px: f32, pulsing: bool, phase: f32) -> AnyElement {
+    let box_px = (core_px * 2.15).ceil();
+    let mut wrap = div()
+        .relative()
+        .w(px(box_px))
+        .h(px(box_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0();
+
+    if pulsing {
+        let active_window = 0.78_f32;
+        if phase < active_window {
+            let t = (phase / active_window).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let halo_px = core_px + (box_px - core_px) * ease;
+            let halo_alpha = (0.72 * (1.0 - ease)).clamp(0.0, 1.0);
+            let offset = (box_px - halo_px) * 0.5;
+            let halo_color = Rgba {
+                r: color.r,
+                g: color.g,
+                b: color.b,
+                a: (color.a * halo_alpha).clamp(0.0, 1.0),
+            };
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .left(px(offset))
+                    .top(px(offset))
+                    .w(px(halo_px))
+                    .h(px(halo_px))
+                    .rounded_full()
+                    .bg(halo_color),
+            );
+        }
+    }
+
+    wrap.child(div().w(px(core_px)).h(px(core_px)).rounded_full().bg(color))
+        .into_any_element()
 }
 
 fn format_log_bytes(bytes: u64) -> String {
@@ -3701,5 +3911,122 @@ mod tests {
         delete_word_before_cursor(&mut s, &mut cur);
         assert_eq!(s, "Cider 🎵 ");
         assert_eq!(format_with_caret("abc", 1), "a|bc");
+    }
+
+    #[test]
+    fn idle_clock_ignores_stale_daemon_snapshots_without_sawtooth_reset() {
+        let t0 = Instant::now();
+        let mut clock = IdleClock::new(t0);
+        let base_unix_ms = 1_700_000_000_000u64;
+
+        // Initial daemon ping at t=0 reports idle=10.0s.
+        clock.sync_daemon(10.0, base_unix_ms, base_unix_ms, 5, false, 300.0, t0);
+        assert!((clock.current_secs(300.0, t0) - 10.0).abs() < 1e-6);
+
+        // UI polls SHM every 1s for 4 seconds while daemon still holds stale updated_unix_ms.
+        let mut prev = 10.0;
+        for sec in 1..=4u64 {
+            let now = t0 + Duration::from_secs(sec);
+            let now_unix = base_unix_ms + sec * 1000;
+            clock.sync_daemon(10.0, base_unix_ms, now_unix, 5, false, 300.0, now);
+            let val = clock.current_secs(300.0, now);
+            assert!(
+                val > prev,
+                "stale SHM snapshot at +{sec}s snapped backwards ({val} <= {prev})"
+            );
+            assert!(
+                (val - (10.0 + sec as f64)).abs() < 1e-6,
+                "expected smooth {}, got {val}",
+                10.0 + sec as f64
+            );
+            prev = val;
+        }
+
+        // Daemon publishes fresh 5s ping at t=5s with idle=15.0s -> zero discontinuity.
+        let t5 = t0 + Duration::from_secs(5);
+        clock.sync_daemon(
+            15.0,
+            base_unix_ms + 5_000,
+            base_unix_ms + 5_000,
+            5,
+            false,
+            300.0,
+            t5,
+        );
+        assert!((clock.current_secs(300.0, t5) - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn idle_clock_compensates_daemon_snapshot_age_on_mid_interval_open() {
+        let t0 = Instant::now();
+        let mut clock = IdleClock::new(t0);
+        let daemon_ts = 1_700_000_000_000u64;
+
+        // Settings opens 3.4s after daemon published idle=20.0s.
+        clock.sync_daemon(20.0, daemon_ts, daemon_ts + 3_400, 5, false, 300.0, t0);
+        assert!((clock.current_secs(300.0, t0) - 23.4).abs() < 1e-6);
+
+        // 1.6s later daemon publishes idle=25.0s -> seamless continuity.
+        let t1 = t0 + Duration::from_millis(1_600);
+        clock.sync_daemon(
+            25.0,
+            daemon_ts + 5_000,
+            daemon_ts + 5_000,
+            5,
+            false,
+            300.0,
+            t1,
+        );
+        assert!((clock.current_secs(300.0, t1) - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn idle_clock_snaps_immediately_on_genuine_user_input_reset() {
+        let t0 = Instant::now();
+        let mut clock = IdleClock::new(t0);
+        let base_ms = 1_700_000_000_000u64;
+
+        clock.sync_daemon(40.0, base_ms, base_ms, 5, false, 300.0, t0);
+        let t5 = t0 + Duration::from_secs(5);
+        // New daemon tick reports idle reset to 0.3s after user moved mouse.
+        clock.sync_daemon(0.3, base_ms + 5_000, base_ms + 5_000, 5, false, 300.0, t5);
+        assert!((clock.current_secs(300.0, t5) - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn idle_clock_freezes_and_resumes_cleanly_across_pause() {
+        let t0 = Instant::now();
+        let mut clock = IdleClock::new(t0);
+        let base_ms = 1_700_000_000_000u64;
+
+        clock.sync_daemon(20.0, base_ms, base_ms, 5, false, 300.0, t0);
+        let t2 = t0 + Duration::from_secs(2);
+        clock.set_frozen(true, 300.0, t2);
+        assert!((clock.current_secs(300.0, t2) - 22.0).abs() < 1e-6);
+
+        // Even 15 seconds later while frozen, idle stays at 22.0s.
+        let t17 = t0 + Duration::from_secs(17);
+        assert!((clock.current_secs(300.0, t17) - 22.0).abs() < 1e-6);
+
+        // Resuming at t17 does NOT jump +15s forward.
+        clock.set_frozen(false, 300.0, t17);
+        assert!((clock.current_secs(300.0, t17) - 22.0).abs() < 1e-6);
+        let t18 = t17 + Duration::from_secs(1);
+        assert!((clock.current_secs(300.0, t18) - 23.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn idle_clock_local_mode_never_ticks_backwards_on_minor_jitter() {
+        let t0 = Instant::now();
+        let mut clock = IdleClock::new(t0);
+        clock.sync_local(10.0, false, 300.0, t0);
+
+        let t1 = t0 + Duration::from_secs(1);
+        // Simulate minor 250ms scheduling jitter where local probe reads 10.75 instead of 11.0.
+        clock.sync_local(10.75, false, 300.0, t1);
+        assert!(
+            clock.current_secs(300.0, t1) >= 11.0 - 1e-6,
+            "minor jitter must never pull idle timer backwards"
+        );
     }
 }
