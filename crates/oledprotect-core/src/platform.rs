@@ -49,6 +49,16 @@ pub struct RunningTaskInfo {
     pub exe_path: Option<String>,
 }
 
+/// Pure in-memory snapshot of Windows taskbar visibility and user interaction state across all
+/// displays (`Shell_TrayWnd` + `Shell_SecondaryTrayWnd`). Zero disk or registry writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskbarProbe {
+    pub any_popped_up: bool,
+    pub cursor_over_taskbar: bool,
+    pub shell_flyout_foreground: bool,
+    pub taskbar_foreground: bool,
+}
+
 /// Stateful filter that separates genuine human mouse/keyboard activity from
 /// phantom 0-pixel synthetic moves, 1-3 px optical mouse jitter, vendor HID spam,
 /// and software-injected keep-awake keystrokes.
@@ -186,10 +196,10 @@ mod win_impl {
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-        FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-        IShellItem, SHAppBarMessage, SHCreateItemFromParsingName, SHQueryUserNotificationState,
-        SIGDN_FILESYSPATH,
+        ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, FOS_FILEMUSTEXIST,
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+        IFileOpenDialog, IShellItem, SHAppBarMessage, SHCreateItemFromParsingName,
+        SHQueryUserNotificationState, SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
@@ -207,6 +217,9 @@ mod win_impl {
     use windows::core::{BOOL, Interface, PCWSTR, PWSTR, implement};
 
     const JOY_RETURNALL: u32 = 0x0000_00FF;
+    const WM_ACTIVATE_MSG: u32 = 0x0006;
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    const TASKBAR_CURSOR_PADDING_PX: i32 = 14;
     const MAX_REG_BINARY_BYTES: u32 = 64 * 1024;
     const CONTROLLER_BACKOFF: Duration = Duration::from_secs(12);
     const CONSENT_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -215,6 +228,18 @@ mod win_impl {
 
     const STUCK_RECTS_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3";
+
+    const TASKBAR_FLYOUT_CLASSES: &[&str] = &[
+        "#32768",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+        "Xaml_WindowedPopupClass",
+        "Shell_InputSwitchTopLevelWindow",
+        "DV2ControlHost",
+        "TaskListThumbnailWnd",
+    ];
 
     const SHELL_CLASSES: &[&str] = &[
         "Progman",
@@ -999,6 +1024,7 @@ mod win_impl {
     enum TaskbarOp {
         Set(bool),
         EnsureHidden,
+        CycleAutoHide,
     }
 
     struct TaskbarWorkerState {
@@ -1012,6 +1038,35 @@ mod win_impl {
     }
 
     static TASKBAR_WORKER: OnceLock<Arc<TaskbarWorker>> = OnceLock::new();
+
+    fn enumerate_taskbar_hwnds() -> Vec<HWND> {
+        unsafe extern "system" fn collect_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to a valid `Vec<HWND>` owned by `enumerate_taskbar_hwnds`
+            // for the synchronous duration of `EnumWindows`.
+            unsafe {
+                if !hwnd.0.is_null() {
+                    let cls = get_window_class(hwnd);
+                    if cls.eq_ignore_ascii_case("Shell_TrayWnd")
+                        || cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+                    {
+                        let list = &mut *(lparam.0 as *mut Vec<HWND>);
+                        list.push(hwnd);
+                    }
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut list: Vec<HWND> = Vec::with_capacity(4);
+        // SAFETY: `list` remains pinned on the stack for the full synchronous `EnumWindows` call.
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_cb),
+                LPARAM((&mut list as *mut Vec<HWND>) as isize),
+            );
+        }
+        list
+    }
 
     fn is_shell_tray_responsive(tray_hwnd: HWND) -> bool {
         // SAFETY: `tray_hwnd` was returned by FindWindowW; IsHungAppWindow and SendMessageTimeoutW
@@ -1034,6 +1089,23 @@ mod win_impl {
         }
     }
 
+    fn query_explorer_runtime_autohide(tray_hwnd: HWND) -> Option<bool> {
+        if !is_shell_tray_responsive(tray_hwnd) {
+            return None;
+        }
+        // SAFETY: `tray_hwnd` responded to a 50ms WM_NULL probe; APPBARDATA is zero-initialized
+        // with exact `cbSize` before querying ABM_GETSTATE.
+        unsafe {
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: tray_hwnd,
+                ..Default::default()
+            };
+            let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+            Some((state & (ABS_AUTOHIDE as usize)) != 0)
+        }
+    }
+
     fn apply_taskbar_appbar_state(enable: bool) {
         let class = to_wide("Shell_TrayWnd");
         // SAFETY: `class` is NUL-terminated UTF-16; SHAppBarMessage is invoked ONLY after
@@ -1051,6 +1123,71 @@ mod win_impl {
                 let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
             }
         }
+    }
+
+    fn write_stuck_rects_autohide_bit(enable: bool) {
+        if let Some(mut data) = read_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings")
+            && data.len() > 8
+        {
+            let desired = if enable {
+                data[8] | 0x01
+            } else {
+                data[8] & 0xFE
+            };
+            if data[8] != desired {
+                data[8] = desired;
+                let _ = write_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings", &data);
+            }
+        }
+    }
+
+    fn ensure_explorer_autohide_synced() {
+        if !get_taskbar_auto_hide() {
+            return;
+        }
+        let class = to_wide("Shell_TrayWnd");
+        // SAFETY: `class` is NUL-terminated UTF-16; only queries responsive Shell_TrayWnd.
+        let live = unsafe {
+            FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null())
+                .ok()
+                .and_then(query_explorer_runtime_autohide)
+        };
+        if live == Some(false) {
+            // Explorer lost ABS_AUTOHIDE in memory (e.g. after sleep/wake or Explorer restart);
+            // restoring it transitions 0 -> ABS_AUTOHIDE cleanly with zero toggle flicker.
+            apply_taskbar_appbar_state(true);
+        }
+    }
+
+    fn cycle_stuck_taskbar_autohide() {
+        if !get_taskbar_auto_hide() {
+            return;
+        }
+        let probe = probe_taskbar();
+        if !probe.any_popped_up || probe.cursor_over_taskbar || probe.shell_flyout_foreground {
+            return;
+        }
+        let class = to_wide("Shell_TrayWnd");
+        // SAFETY: `class` is NUL-terminated UTF-16; probes responsive Shell_TrayWnd before cycling.
+        let tray_hwnd = unsafe {
+            match FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
+                Ok(h) if is_shell_tray_responsive(h) => h,
+                _ => return,
+            }
+        };
+
+        if query_explorer_runtime_autohide(tray_hwnd) == Some(false) {
+            apply_taskbar_appbar_state(true);
+        } else {
+            // Windows 11 Explorer ignores ABM_SETSTATE(ABS_AUTOHIDE) when ABS_AUTOHIDE is already
+            // set; briefly cycling false -> true resets Explorer's stuck unhidden state machine
+            // without ever calling ShowWindow(SW_HIDE) or restarting explorer.exe.
+            apply_taskbar_appbar_state(false);
+            std::thread::sleep(Duration::from_millis(120));
+            apply_taskbar_appbar_state(true);
+            write_stuck_rects_autohide_bit(true);
+        }
+        post_taskbar_dismiss_messages();
     }
 
     fn taskbar_worker() -> &'static Arc<TaskbarWorker> {
@@ -1080,11 +1217,8 @@ mod win_impl {
                         if let Some(op) = op {
                             match op {
                                 TaskbarOp::Set(enable) => apply_taskbar_appbar_state(enable),
-                                TaskbarOp::EnsureHidden => {
-                                    if get_taskbar_auto_hide() {
-                                        apply_taskbar_appbar_state(true);
-                                    }
-                                }
+                                TaskbarOp::EnsureHidden => ensure_explorer_autohide_synced(),
+                                TaskbarOp::CycleAutoHide => cycle_stuck_taskbar_autohide(),
                             }
                         }
                     }
@@ -1107,19 +1241,7 @@ mod win_impl {
     /// Updates `StuckRects3` byte 8 immediately and submits a non-blocking single-flight
     /// `SHAppBarMessage(ABM_SETSTATE)` request to `taskbar-worker`.
     pub fn set_taskbar_auto_hide(enable: bool) {
-        if let Some(mut data) = read_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings")
-            && data.len() > 8
-        {
-            let desired = if enable {
-                data[8] | 0x01
-            } else {
-                data[8] & 0xFE
-            };
-            if data[8] != desired {
-                data[8] = desired;
-                let _ = write_reg_binary(HKEY_CURRENT_USER, STUCK_RECTS_SUBKEY, "Settings", &data);
-            }
-        }
+        write_stuck_rects_autohide_bit(enable);
 
         let worker = taskbar_worker();
         if let Ok(mut guard) = worker.state.lock() {
@@ -1128,57 +1250,106 @@ mod win_impl {
         }
     }
 
-    /// Enqueues a single-flight auto-hide re-assertion on `taskbar-worker` without overriding
-    /// a pending explicit `Set(bool)` request.
+    /// Enqueues a single-flight auto-hide drift check on `taskbar-worker` without overriding
+    /// a pending explicit `Set(bool)` or `CycleAutoHide` request.
     pub fn ensure_taskbar_autohide_hidden() {
         let worker = taskbar_worker();
         if let Ok(mut guard) = worker.state.lock()
-            && !matches!(guard.pending, Some(TaskbarOp::Set(_)))
+            && guard.pending.is_none()
         {
             guard.pending = Some(TaskbarOp::EnsureHidden);
             worker.cv.notify_one();
         }
     }
 
-    /// Pure in-memory Win32 geometry probe returning `true` when the auto-hidden Windows taskbar
-    /// (`Shell_TrayWnd`) is currently popped up (extending more than 6 px into its monitor, e.g.,
-    /// forced open by an orange flashing Discord/Steam notification). Zero disk or registry writes.
-    pub fn is_taskbar_popped_up() -> bool {
-        let class = to_wide("Shell_TrayWnd");
-        // SAFETY: `class` is NUL-terminated UTF-16; reads Shell_TrayWnd and monitor bounds in-memory.
-        unsafe {
-            let Ok(tray_hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else {
-                return false;
-            };
-            if tray_hwnd.0.is_null() || !IsWindowVisible(tray_hwnd).as_bool() {
-                return false;
-            }
-            let mut tb = RECT::default();
-            if GetWindowRect(tray_hwnd, &mut tb).is_err() {
-                return false;
-            }
-            let monitor = MonitorFromWindow(tray_hwnd, MONITOR_DEFAULTTONEAREST);
-            if monitor.0.is_null() {
-                return false;
-            }
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                return false;
-            }
-            super::is_taskbar_rect_popped_up(
-                tb.left,
-                tb.top,
-                tb.right,
-                tb.bottom,
-                mi.rcMonitor.left,
-                mi.rcMonitor.top,
-                mi.rcMonitor.right,
-                mi.rcMonitor.bottom,
-            )
+    /// Enqueues a verified Stage-2 Explorer auto-hide cycle on `taskbar-worker` without overriding
+    /// a pending explicit `Set(bool)` toggle.
+    fn enqueue_stuck_taskbar_cycle() {
+        let worker = taskbar_worker();
+        if let Ok(mut guard) = worker.state.lock()
+            && !matches!(guard.pending, Some(TaskbarOp::Set(_)))
+        {
+            guard.pending = Some(TaskbarOp::CycleAutoHide);
+            worker.cv.notify_one();
         }
+    }
+
+    /// Pure in-memory multi-monitor Win32 probe inspecting `Shell_TrayWnd` and all
+    /// `Shell_SecondaryTrayWnd` windows, mouse cursor proximity, and foreground shell flyouts.
+    /// Zero disk or registry writes and zero Explorer IPC.
+    pub fn probe_taskbar() -> TaskbarProbe {
+        let mut probe = TaskbarProbe::default();
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` is a valid stack POINT filled by GetCursorPos.
+        let has_cursor = unsafe { GetCursorPos(&mut cursor).is_ok() };
+
+        for tray_hwnd in enumerate_taskbar_hwnds() {
+            // SAFETY: Inspects taskbar window visibility, bounding rect, and monitor bounds in-memory.
+            unsafe {
+                if !IsWindowVisible(tray_hwnd).as_bool() {
+                    continue;
+                }
+                let mut tb = RECT::default();
+                if GetWindowRect(tray_hwnd, &mut tb).is_err() {
+                    continue;
+                }
+                let monitor = MonitorFromWindow(tray_hwnd, MONITOR_DEFAULTTONEAREST);
+                if monitor.0.is_null() {
+                    continue;
+                }
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    continue;
+                }
+                if super::is_taskbar_rect_popped_up(
+                    tb.left,
+                    tb.top,
+                    tb.right,
+                    tb.bottom,
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                ) {
+                    probe.any_popped_up = true;
+                    if has_cursor
+                        && cursor.x >= tb.left.saturating_sub(TASKBAR_CURSOR_PADDING_PX)
+                        && cursor.x <= tb.right.saturating_add(TASKBAR_CURSOR_PADDING_PX)
+                        && cursor.y >= tb.top.saturating_sub(TASKBAR_CURSOR_PADDING_PX)
+                        && cursor.y <= tb.bottom.saturating_add(TASKBAR_CURSOR_PADDING_PX)
+                    {
+                        probe.cursor_over_taskbar = true;
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Reads the current foreground window class name without modifying window state.
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() {
+            let fg_cls = get_window_class(fg);
+            if fg_cls.eq_ignore_ascii_case("Shell_TrayWnd")
+                || fg_cls.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+            {
+                probe.taskbar_foreground = true;
+            } else if TASKBAR_FLYOUT_CLASSES
+                .iter()
+                .any(|c| fg_cls.eq_ignore_ascii_case(c))
+            {
+                probe.shell_flyout_foreground = true;
+            }
+        }
+
+        probe
+    }
+
+    /// Pure in-memory Win32 geometry probe returning `true` when any auto-hidden Windows taskbar
+    /// (`Shell_TrayWnd` or `Shell_SecondaryTrayWnd`) is currently popped up.
+    pub fn is_taskbar_popped_up() -> bool {
+        probe_taskbar().any_popped_up
     }
 
     pub(crate) fn flush_taskbar_worker(timeout: Duration) {
@@ -2253,62 +2424,100 @@ mod win_impl {
         false
     }
 
-    /// Clears orange taskbar flash states on non-hung, non-tool, non-zero-size app windows,
-    /// focuses the desktop (`Progman`), posts `WM_CANCELMODE` to `Shell_TrayWnd`, and queues
-    /// a guarded auto-hide re-assertion on `taskbar-worker` without thread input attachment.
-    pub fn clear_taskbar_flashes_and_dismiss() {
-        unsafe extern "system" fn stop_flash_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
-            // SAFETY: Inspects window visibility/hung/style/rect state and clears flash on `hwnd`.
+    fn post_taskbar_dismiss_messages() {
+        unsafe extern "system" fn child_dismiss_cb(child: HWND, _lparam: LPARAM) -> BOOL {
+            // SAFETY: Non-blocking PostMessageW to responsive taskbar child windows (including
+            // Windows 11 XAML island DesktopWindowContentBridge) to drop stuck hover/capture state.
             unsafe {
-                if !IsWindowVisible(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() {
-                    return BOOL(1);
+                if !child.0.is_null() && !IsHungAppWindow(child).as_bool() {
+                    let _ = PostMessageW(Some(child), WM_MOUSELEAVE_MSG, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(child), WM_CANCELMODE, WPARAM(0), LPARAM(0));
                 }
-                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
-                let is_app = (ex_style & WS_EX_APPWINDOW.0) != 0;
-                if is_tool && !is_app {
-                    return BOOL(1);
-                }
-                if !IsIconic(hwnd).as_bool() {
-                    let mut rect = RECT::default();
-                    if GetWindowRect(hwnd, &mut rect).is_err()
-                        || (rect.right - rect.left) <= 0
-                        || (rect.bottom - rect.top) <= 0
-                    {
-                        return BOOL(1);
-                    }
-                }
-                let cls = get_window_class(hwnd);
-                if is_shell_class(&cls) {
-                    return BOOL(1);
-                }
-                stop_window_flash(hwnd);
             }
             BOOL(1)
         }
 
-        // SAFETY: Enumerates windows, focuses Progman if responsive, and posts WM_CANCELMODE to Shell_TrayWnd.
-        unsafe {
-            let _ = EnumWindows(Some(stop_flash_cb), LPARAM(0));
+        for tray_hwnd in enumerate_taskbar_hwnds() {
+            // SAFETY: Non-blocking PostMessageW only to non-hung Shell_TrayWnd / Shell_SecondaryTrayWnd.
+            unsafe {
+                if tray_hwnd.0.is_null() || IsHungAppWindow(tray_hwnd).as_bool() {
+                    continue;
+                }
+                let _ = EnumChildWindows(Some(tray_hwnd), Some(child_dismiss_cb), LPARAM(0));
+                let _ = PostMessageW(Some(tray_hwnd), WM_MOUSELEAVE_MSG, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(tray_hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(tray_hwnd), WM_ACTIVATE_MSG, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 
-            let progman = to_wide("Progman");
+    fn focus_desktop_if_responsive() {
+        let progman = to_wide("Progman");
+        // SAFETY: `progman` is NUL-terminated UTF-16; focuses desktop only if responsive.
+        unsafe {
             if let Ok(desk) = FindWindowW(PCWSTR(progman.as_ptr()), PCWSTR::null())
                 && !desk.0.is_null()
                 && !IsHungAppWindow(desk).as_bool()
             {
                 let _ = SetForegroundWindow(desk);
             }
+        }
+    }
 
-            let tray = to_wide("Shell_TrayWnd");
-            if let Ok(tray_hwnd) = FindWindowW(PCWSTR(tray.as_ptr()), PCWSTR::null())
-                && !tray_hwnd.0.is_null()
-                && !IsHungAppWindow(tray_hwnd).as_bool()
-            {
-                let _ = PostMessageW(Some(tray_hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+    /// Stage-1 zero-flicker dismissal: clears orange taskbar flash states on all non-hung,
+    /// non-shell top-level windows (including minimized/cloaked/owned app windows), optionally
+    /// focuses the desktop (only when `focus_desktop` is true so active user work is never
+    /// disturbed), posts `WM_MOUSELEAVE` / `WM_CANCELMODE` / `WM_ACTIVATE(WA_INACTIVE)` to
+    /// primary + secondary taskbars and their XAML child windows, and checks Explorer `ABM_GETSTATE`
+    /// drift on `taskbar-worker`.
+    pub fn dismiss_popped_up_taskbar(focus_desktop: bool) {
+        unsafe extern "system" fn stop_flash_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+            // SAFETY: Non-activating FLASHW_STOP on any non-hung, non-shell top-level window.
+            unsafe {
+                if hwnd.0.is_null() || IsHungAppWindow(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let cls = get_window_class(hwnd);
+                if is_shell_class(&cls) {
+                    return BOOL(1);
+                }
+                // Skip invisible tool-only helper windows that cannot own a taskbar button.
+                if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+                    let is_app = (ex_style & WS_EX_APPWINDOW.0) != 0;
+                    if is_tool && !is_app {
+                        return BOOL(1);
+                    }
+                }
+                stop_window_flash(hwnd);
             }
+            BOOL(1)
         }
 
+        // SAFETY: Synchronously enumerates top-level windows to clear pending taskbar flashes.
+        unsafe {
+            let _ = EnumWindows(Some(stop_flash_cb), LPARAM(0));
+        }
+
+        if focus_desktop {
+            focus_desktop_if_responsive();
+        }
+        post_taskbar_dismiss_messages();
         ensure_taskbar_autohide_hidden();
+    }
+
+    /// Backwards-compatible helper used by idle window sweeps (Stage-1 dismiss + desktop focus).
+    pub fn clear_taskbar_flashes_and_dismiss() {
+        dismiss_popped_up_taskbar(true);
+    }
+
+    /// Stage-2 verified fallback when Windows 11 Explorer's auto-hide taskbar remains stuck popped
+    /// up even after Stage-1 flash clearing & dismissal messages. Clears flashes and queues a
+    /// guarded `CycleAutoHide` reset on `taskbar-worker`.
+    pub fn force_rehide_stuck_taskbar(focus_desktop: bool) {
+        dismiss_popped_up_taskbar(focus_desktop);
+        enqueue_stuck_taskbar_cycle();
     }
 
     pub fn open_file_in_notepad(path: &Path) {
@@ -2389,6 +2598,9 @@ mod win_impl {
     }
     pub fn set_taskbar_auto_hide(_: bool) {}
     pub fn ensure_taskbar_autohide_hidden() {}
+    pub fn probe_taskbar() -> TaskbarProbe {
+        TaskbarProbe::default()
+    }
     pub fn is_taskbar_popped_up() -> bool {
         false
     }
@@ -2449,7 +2661,9 @@ mod win_impl {
     pub fn send_win_m() -> bool {
         false
     }
+    pub fn dismiss_popped_up_taskbar(_: bool) {}
     pub fn clear_taskbar_flashes_and_dismiss() {}
+    pub fn force_rehide_stuck_taskbar(_: bool) {}
     pub fn open_file_in_notepad(_: &Path) {}
     pub fn open_folder_in_explorer(_: &Path) {}
 }
@@ -2480,9 +2694,16 @@ pub(crate) fn is_taskbar_rect_popped_up(
         return false;
     }
     if tb_w >= tb_h {
-        overlap_h > 6
+        // Horizontal taskbar: popped-up bar lies within monitor's vertical bounds (allowing 1px
+        // DWM rounding) and extends more than 8px into the screen; ignores 2-6px auto-hide
+        // slivers and tucked bars straddling into a vertically-stacked adjacent monitor.
+        overlap_h > 8
+            && tb_top >= mon_top.saturating_sub(1)
+            && tb_bottom <= mon_bottom.saturating_add(1)
     } else {
-        overlap_w > 6
+        overlap_w > 8
+            && tb_left >= mon_left.saturating_sub(1)
+            && tb_right <= mon_right.saturating_add(1)
     }
 }
 
@@ -2497,6 +2718,11 @@ mod tests {
         // Bottom-docked 1920x1080 monitor: tucked 2px sliver -> NOT popped up
         assert!(!is_taskbar_rect_popped_up(
             0, 1078, 1920, 1126, 0, 0, 1920, 1080
+        ));
+        // Vertically stacked dual monitor: Monitor 1's tucked bottom taskbar straddling into
+        // Monitor 2 (0, 1080, 1920, 2160) must NOT false-positive as popped up on Monitor 2.
+        assert!(!is_taskbar_rect_popped_up(
+            0, 1078, 1920, 1126, 0, 1080, 1920, 2160
         ));
         // Bottom-docked: popped up 48px (e.g. orange flashing Discord/Steam notification)
         assert!(is_taskbar_rect_popped_up(

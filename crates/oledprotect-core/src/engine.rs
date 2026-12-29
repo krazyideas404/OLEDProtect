@@ -6,7 +6,7 @@ use crate::config::{AppConfig, clean_process_name, name_in_list, title_matches_a
 use crate::ipc::{self, AUDIO_SUMMARY_CAP, RuntimeState};
 use crate::logger;
 use crate::platform::{
-    self, ActiveAudioSessionInfo, ControllerTracker, ForegroundInfo, WindowItemInfo,
+    self, ActiveAudioSessionInfo, ControllerTracker, ForegroundInfo, TaskbarProbe, WindowItemInfo,
 };
 use crate::profile::RuntimeProfile;
 use std::collections::HashSet;
@@ -26,11 +26,161 @@ pub struct ActivityReport {
     pub execution_state: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskbarWatchdogAction {
+    None,
+    SoftDismiss { focus_desktop: bool },
+    HardRehideCycle { focus_desktop: bool },
+}
+
+/// Stateful, pure-logic retroactive taskbar watchdog that detects when Windows 11's auto-hidden
+/// taskbar pops back up and stays stuck visible (e.g. from notifications, Explorer glitches, or
+/// sleep/wake drift), while respecting active mouse hover, Start Menu/flyouts, and recent clicks.
+#[derive(Debug)]
+pub(crate) struct TaskbarWatchdog {
+    stuck_since: Option<Instant>,
+    last_soft_attempt: Option<Instant>,
+    last_hard_attempt: Option<Instant>,
+    hard_backoff_secs: u64,
+}
+
+impl Default for TaskbarWatchdog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskbarWatchdog {
+    const SOFT_COOLDOWN_SECS: f64 = 10.0;
+    const ACTIVE_SOFT_DELAY_SECS: f64 = 4.0;
+    const IDLE_HARD_DELAY_SECS: f64 = 10.0;
+    const ACTIVE_HARD_DELAY_SECS: f64 = 20.0;
+    const IDLE_FLYOUT_GRACE_SECS: f64 = 15.0;
+    const INITIAL_HARD_BACKOFF_SECS: u64 = 60;
+    const MAX_HARD_BACKOFF_SECS: u64 = 300;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            stuck_since: None,
+            last_soft_attempt: None,
+            last_hard_attempt: None,
+            hard_backoff_secs: Self::INITIAL_HARD_BACKOFF_SECS,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.stuck_since = None;
+        self.last_soft_attempt = None;
+        self.last_hard_attempt = None;
+        self.hard_backoff_secs = Self::INITIAL_HARD_BACKOFF_SECS;
+    }
+
+    pub(crate) fn note_sweep_dismiss(&mut self, now: Instant, popped_up: bool) {
+        if popped_up {
+            self.stuck_since.get_or_insert(now);
+            self.last_soft_attempt = Some(now);
+        } else {
+            self.reset();
+        }
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        now: Instant,
+        auto_hide_enabled: bool,
+        probe: TaskbarProbe,
+        input_idle_secs: f64,
+        is_idle_protected: bool,
+        is_d3d_fullscreen: bool,
+    ) -> TaskbarWatchdogAction {
+        if !auto_hide_enabled || !probe.any_popped_up {
+            self.reset();
+            return TaskbarWatchdogAction::None;
+        }
+
+        // Never yank the taskbar away while the pointer is hovering over it.
+        if probe.cursor_over_taskbar {
+            self.stuck_since = None;
+            self.last_soft_attempt = None;
+            return TaskbarWatchdogAction::None;
+        }
+
+        // Never dismiss an actively-used Start Menu / Search / Quick Settings / Tray flyout.
+        if probe.shell_flyout_foreground && !is_idle_protected {
+            self.stuck_since = None;
+            self.last_soft_attempt = None;
+            return TaskbarWatchdogAction::None;
+        }
+
+        // Respect recent explicit clicks on the taskbar while the user is active.
+        if probe.taskbar_foreground && !is_idle_protected && input_idle_secs < 8.0 {
+            self.stuck_since = None;
+            self.last_soft_attempt = None;
+            return TaskbarWatchdogAction::None;
+        }
+
+        let first_seen = *self.stuck_since.get_or_insert(now);
+        let stuck_for = now.saturating_duration_since(first_seen).as_secs_f64();
+
+        if probe.shell_flyout_foreground && stuck_for < Self::IDLE_FLYOUT_GRACE_SECS {
+            return TaskbarWatchdogAction::None;
+        }
+
+        // Stage 2: Verified Explorer auto-hide cycle if Stage 1 already ran and taskbar is STILL stuck.
+        let hard_delay = if is_idle_protected {
+            Self::IDLE_HARD_DELAY_SECS
+        } else {
+            Self::ACTIVE_HARD_DELAY_SECS
+        };
+        if self.last_soft_attempt.is_some() && !is_d3d_fullscreen && stuck_for >= hard_delay {
+            let hard_ready = self
+                .last_hard_attempt
+                .map(|t| {
+                    now.saturating_duration_since(t).as_secs_f64() >= self.hard_backoff_secs as f64
+                })
+                .unwrap_or(true);
+            if hard_ready {
+                self.last_hard_attempt = Some(now);
+                self.last_soft_attempt = Some(now);
+                self.hard_backoff_secs = self
+                    .hard_backoff_secs
+                    .saturating_mul(2)
+                    .min(Self::MAX_HARD_BACKOFF_SECS);
+                return TaskbarWatchdogAction::HardRehideCycle {
+                    focus_desktop: is_idle_protected,
+                };
+            }
+        }
+
+        // Stage 1: Zero-flicker flash clear + XAML/Explorer dismiss messages + ABM_GETSTATE check.
+        let soft_delay = if is_idle_protected {
+            0.0
+        } else {
+            Self::ACTIVE_SOFT_DELAY_SECS
+        };
+        if stuck_for >= soft_delay {
+            let soft_ready = self
+                .last_soft_attempt
+                .map(|t| now.saturating_duration_since(t).as_secs_f64() >= Self::SOFT_COOLDOWN_SECS)
+                .unwrap_or(true);
+            if soft_ready {
+                self.last_soft_attempt = Some(now);
+                return TaskbarWatchdogAction::SoftDismiss {
+                    focus_desktop: is_idle_protected,
+                };
+            }
+        }
+
+        TaskbarWatchdogAction::None
+    }
+}
+
 pub struct MonitorEngine {
     profile: RuntimeProfile,
     config_last_write: Option<SystemTime>,
     pub config: AppConfig,
     controllers: ControllerTracker,
+    taskbar_watchdog: TaskbarWatchdog,
 
     pub last_media_or_gamepad_time: Option<Instant>,
     pub last_minimize_time: Option<Instant>,
@@ -54,6 +204,7 @@ impl MonitorEngine {
             config_last_write: None,
             config: AppConfig::default(),
             controllers: ControllerTracker::new(),
+            taskbar_watchdog: TaskbarWatchdog::new(),
             last_media_or_gamepad_time: None,
             last_minimize_time: None,
             has_minimized_current_idle: false,
@@ -228,12 +379,14 @@ impl MonitorEngine {
                     self.action_epoch = self.action_epoch.saturating_add(1);
                     self.log("INFO Pause timer expired; protection resumed.");
                 } else {
+                    self.taskbar_watchdog.reset();
                     let mins_left = (until - now).as_secs().div_ceil(60);
                     let status = format!("Paused ({mins_left}m left)");
                     self.status_text = status.clone();
                     return status;
                 }
             } else {
+                self.taskbar_watchdog.reset();
                 let status = "Paused".to_string();
                 self.status_text = status.clone();
                 return status;
@@ -257,6 +410,7 @@ impl MonitorEngine {
         }
 
         let activity = self.evaluate_activity();
+        let is_d3d_fullscreen = activity.user_notification_state == 3;
         self.last_exempt_active = activity.exempt;
         self.last_audio_degraded = activity.audio_degraded;
         self.last_audio_summary = encode_audio_summary(&activity.active_audio_sessions);
@@ -269,6 +423,7 @@ impl MonitorEngine {
                 self.last_media_or_gamepad_time = Some(now);
                 self.has_minimized_current_idle = false;
             }
+            self.enforce_taskbar_autohide(now, input_idle, false, is_d3d_fullscreen);
             let summary = activity
                 .reasons
                 .iter()
@@ -302,6 +457,9 @@ impl MonitorEngine {
                 let minimized = self.run_minimize_sweep();
                 self.last_minimize_time = Some(now);
                 self.has_minimized_current_idle = true;
+                let auto_hide = platform::get_taskbar_auto_hide();
+                self.taskbar_watchdog
+                    .note_sweep_dismiss(now, auto_hide && platform::is_taskbar_popped_up());
                 if minimized > 0 {
                     self.log(&format!(
                         "INFO Idle for {effective_idle:.0}s -> minimized {minimized} window(s) and cleared taskbar alerts."
@@ -312,20 +470,57 @@ impl MonitorEngine {
                 self.status_text = "Protected (desktop clear)".to_string();
                 return self.status_text.clone();
             }
-            if platform::get_taskbar_auto_hide() && platform::is_taskbar_popped_up() {
-                platform::clear_taskbar_flashes_and_dismiss();
-                self.log("INFO Taskbar popped up while idle; cleared flashes and re-hid taskbar.");
-            }
+            self.enforce_taskbar_autohide(now, input_idle, true, is_d3d_fullscreen);
             self.status_text = "Protected (apps minimized)".to_string();
             return self.status_text.clone();
         }
 
+        self.enforce_taskbar_autohide(now, input_idle, false, is_d3d_fullscreen);
         let status = format!(
             "Active (idle {effective_idle:.0}s / {}s)",
             self.config.idle_timeout_seconds
         );
         self.status_text = status.clone();
         status
+    }
+
+    fn enforce_taskbar_autohide(
+        &mut self,
+        now: Instant,
+        input_idle_secs: f64,
+        is_idle_protected: bool,
+        is_d3d_fullscreen: bool,
+    ) {
+        let auto_hide_enabled = platform::get_taskbar_auto_hide();
+        if !auto_hide_enabled {
+            self.taskbar_watchdog.reset();
+            return;
+        }
+        let probe = platform::probe_taskbar();
+        match self.taskbar_watchdog.evaluate(
+            now,
+            auto_hide_enabled,
+            probe,
+            input_idle_secs,
+            is_idle_protected,
+            is_d3d_fullscreen,
+        ) {
+            TaskbarWatchdogAction::None => {}
+            TaskbarWatchdogAction::SoftDismiss { focus_desktop } => {
+                platform::dismiss_popped_up_taskbar(focus_desktop);
+                self.log(if is_idle_protected {
+                    "INFO Taskbar popped up while idle; cleared flashes and dismissed taskbar."
+                } else {
+                    "INFO Taskbar stayed popped up without hover; cleared flashes and dismissed taskbar."
+                });
+            }
+            TaskbarWatchdogAction::HardRehideCycle { focus_desktop } => {
+                platform::force_rehide_stuck_taskbar(focus_desktop);
+                self.log(
+                    "INFO Taskbar remained stuck popped up after soft dismiss; cycled Explorer auto-hide state.",
+                );
+            }
+        }
     }
 
     pub fn print_dry_diagnostics(&mut self) {
@@ -336,6 +531,7 @@ impl MonitorEngine {
         );
         let report = self.evaluate_activity();
         let taskbar_auto_hide = platform::get_taskbar_auto_hide();
+        let taskbar_probe = platform::probe_taskbar();
 
         println!(
             "=== {} v{} Diagnostics (Dry Run) ===",
@@ -377,6 +573,13 @@ impl MonitorEngine {
             } else {
                 "Disabled (OFF)"
             }
+        );
+        println!(
+            "Taskbar Popped Up  : {} (cursor_over={}, flyout={}, taskbar_fg={})",
+            taskbar_probe.any_popped_up,
+            taskbar_probe.cursor_over_taskbar,
+            taskbar_probe.shell_flyout_foreground,
+            taskbar_probe.taskbar_foreground
         );
         println!("Current Input Idle : {input_idle:.1}s");
         println!(
@@ -816,5 +1019,184 @@ mod tests {
         // Zero-log-by-default: pausing/resuming must never create debug log or dir.
         assert!(!profile.debug_log_path.exists());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn taskbar_watchdog_active_waits_soft_then_escalates_and_resets_when_hidden() {
+        let mut wd = TaskbarWatchdog::new();
+        let t0 = Instant::now();
+        let stuck = TaskbarProbe {
+            any_popped_up: true,
+            cursor_over_taskbar: false,
+            shell_flyout_foreground: false,
+            taskbar_foreground: false,
+        };
+        let hidden = TaskbarProbe::default();
+
+        // First sighting while active waits for Windows' own hide animation (4s grace).
+        assert_eq!(
+            wd.evaluate(t0, true, stuck, 10.0, false, false),
+            TaskbarWatchdogAction::None
+        );
+        // After 5s continuously stuck with cursor away -> Stage 1 SoftDismiss (no focus steal).
+        assert_eq!(
+            wd.evaluate(t0 + Duration::from_secs(5), true, stuck, 15.0, false, false),
+            TaskbarWatchdogAction::SoftDismiss {
+                focus_desktop: false
+            }
+        );
+        // Within 10s cooldown -> None.
+        assert_eq!(
+            wd.evaluate(
+                t0 + Duration::from_secs(10),
+                true,
+                stuck,
+                20.0,
+                false,
+                false
+            ),
+            TaskbarWatchdogAction::None
+        );
+        // Still stuck at 21s -> Stage 2 HardRehideCycle (Explorer state-machine reset).
+        assert_eq!(
+            wd.evaluate(
+                t0 + Duration::from_secs(21),
+                true,
+                stuck,
+                31.0,
+                false,
+                false
+            ),
+            TaskbarWatchdogAction::HardRehideCycle {
+                focus_desktop: false
+            }
+        );
+        // Backoff prevents rapid re-cycling; next tick at 35s falls back to SoftDismiss only.
+        assert_eq!(
+            wd.evaluate(
+                t0 + Duration::from_secs(35),
+                true,
+                stuck,
+                45.0,
+                false,
+                false
+            ),
+            TaskbarWatchdogAction::SoftDismiss {
+                focus_desktop: false
+            }
+        );
+        // Once taskbar hides, watchdog resets backoff completely.
+        assert_eq!(
+            wd.evaluate(
+                t0 + Duration::from_secs(40),
+                true,
+                hidden,
+                50.0,
+                false,
+                false
+            ),
+            TaskbarWatchdogAction::None
+        );
+        assert_eq!(
+            wd.hard_backoff_secs,
+            TaskbarWatchdog::INITIAL_HARD_BACKOFF_SECS
+        );
+    }
+
+    #[test]
+    fn taskbar_watchdog_idle_dismisses_immediately_and_escalates_after_10s() {
+        let mut wd = TaskbarWatchdog::new();
+        let t0 = Instant::now();
+        let stuck = TaskbarProbe {
+            any_popped_up: true,
+            cursor_over_taskbar: false,
+            shell_flyout_foreground: false,
+            taskbar_foreground: false,
+        };
+
+        // Idle-protected triggers Stage 1 immediately with desktop focus.
+        assert_eq!(
+            wd.evaluate(t0, true, stuck, 300.0, true, false),
+            TaskbarWatchdogAction::SoftDismiss {
+                focus_desktop: true
+            }
+        );
+        // If Explorer stayed stuck 11s later -> Stage 2 HardRehideCycle.
+        assert_eq!(
+            wd.evaluate(
+                t0 + Duration::from_secs(11),
+                true,
+                stuck,
+                311.0,
+                true,
+                false
+            ),
+            TaskbarWatchdogAction::HardRehideCycle {
+                focus_desktop: true
+            }
+        );
+    }
+
+    #[test]
+    fn taskbar_watchdog_respects_hover_flyout_recent_click_and_d3d_fullscreen() {
+        let mut wd = TaskbarWatchdog::new();
+        let t0 = Instant::now();
+
+        let hovered = TaskbarProbe {
+            any_popped_up: true,
+            cursor_over_taskbar: true,
+            shell_flyout_foreground: false,
+            taskbar_foreground: false,
+        };
+        assert_eq!(
+            wd.evaluate(t0, true, hovered, 300.0, true, false),
+            TaskbarWatchdogAction::None
+        );
+
+        let start_open = TaskbarProbe {
+            any_popped_up: true,
+            cursor_over_taskbar: false,
+            shell_flyout_foreground: true,
+            taskbar_foreground: false,
+        };
+        assert_eq!(
+            wd.evaluate(t0, true, start_open, 10.0, false, false),
+            TaskbarWatchdogAction::None
+        );
+
+        let clicked_tb = TaskbarProbe {
+            any_popped_up: true,
+            cursor_over_taskbar: false,
+            shell_flyout_foreground: false,
+            taskbar_foreground: true,
+        };
+        assert_eq!(
+            wd.evaluate(t0, true, clicked_tb, 3.0, false, false),
+            TaskbarWatchdogAction::None
+        );
+
+        // D3D fullscreen game: allows non-disruptive SoftDismiss, never runs HardRehideCycle.
+        let stuck = TaskbarProbe {
+            any_popped_up: true,
+            cursor_over_taskbar: false,
+            shell_flyout_foreground: false,
+            taskbar_foreground: false,
+        };
+        assert_eq!(
+            wd.evaluate(t0, true, stuck, 10.0, false, true),
+            TaskbarWatchdogAction::None
+        );
+        assert_eq!(
+            wd.evaluate(t0 + Duration::from_secs(5), true, stuck, 15.0, false, true),
+            TaskbarWatchdogAction::SoftDismiss {
+                focus_desktop: false
+            }
+        );
+        assert_eq!(
+            wd.evaluate(t0 + Duration::from_secs(25), true, stuck, 35.0, false, true),
+            TaskbarWatchdogAction::SoftDismiss {
+                focus_desktop: false
+            }
+        );
     }
 }

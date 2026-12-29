@@ -50,6 +50,9 @@ mod win_tray {
     const TRAY_RETRY_MAX_ATTEMPTS: u8 = 5;
     const TRAY_UID: u32 = 1001;
     const DBT_DEVICEARRIVAL: usize = 0x8000;
+    const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
     const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
     const CMD_STATUS: usize = 2000;
@@ -816,6 +819,14 @@ mod win_tray {
                 }
                 LRESULT(0)
             }
+            WM_POWERBROADCAST_MSG => {
+                if (wparam.0 == PBT_APMRESUMESUSPEND || wparam.0 == PBT_APMRESUMEAUTOMATIC)
+                    && platform::get_taskbar_auto_hide()
+                {
+                    platform::ensure_taskbar_autohide_hidden();
+                }
+                LRESULT(1)
+            }
             WM_DESTROY => {
                 cancel_tray_retry_timer(hwnd);
                 remove_tray_icon(hwnd);
@@ -837,6 +848,9 @@ mod win_tray {
                             sync_tray_visuals(hwnd, state);
                         }
                     });
+                    if platform::get_taskbar_auto_hide() {
+                        platform::ensure_taskbar_autohide_hidden();
+                    }
                     return LRESULT(0);
                 }
                 // SAFETY: Standard Win32 default window procedure forwarding for unhandled messages.
