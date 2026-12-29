@@ -189,14 +189,14 @@ pub enum UpdateUiState {
     Idle,
     Checking,
     UpToDate,
-    Available(VerifiedRelease),
+    Available(Box<VerifiedRelease>),
     Downloading {
-        release: VerifiedRelease,
+        release: Box<VerifiedRelease>,
         downloaded: u64,
         total: u64,
     },
-    Verifying(VerifiedRelease),
-    Restarting(VerifiedRelease),
+    Verifying(Box<VerifiedRelease>),
+    Restarting(Box<VerifiedRelease>),
     SecurityBlocked(String),
     Error(String),
 }

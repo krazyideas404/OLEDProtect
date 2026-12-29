@@ -136,7 +136,7 @@ pub struct VerifiedRelease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckOutcome {
     UpToDate,
-    UpdateAvailable(VerifiedRelease),
+    UpdateAvailable(Box<VerifiedRelease>),
 }
 
 // =============================================================================
@@ -608,20 +608,22 @@ pub fn verify_signed_manifest(
         .take(6)
         .collect();
 
-    Ok(UpdateCheckOutcome::UpdateAvailable(VerifiedRelease {
-        version_tag: format!("v{release_ver}"),
-        version: release_ver,
-        channel: manifest.channel,
-        published_at: manifest.published_at,
-        notes,
-        asset: ReleaseAssetInfo {
-            filename: asset.filename,
-            size: asset.size,
-            sha256: asset.sha256.to_ascii_lowercase(),
+    Ok(UpdateCheckOutcome::UpdateAvailable(Box::new(
+        VerifiedRelease {
+            version_tag: format!("v{release_ver}"),
+            version: release_ver,
+            channel: manifest.channel,
+            published_at: manifest.published_at,
+            notes,
+            asset: ReleaseAssetInfo {
+                filename: asset.filename,
+                size: asset.size,
+                sha256: asset.sha256.to_ascii_lowercase(),
+            },
+            download_url,
+            key_id: manifest.key_id,
         },
-        download_url,
-        key_id: manifest.key_id,
-    }))
+    )))
 }
 
 // =============================================================================
