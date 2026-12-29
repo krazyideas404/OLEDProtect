@@ -147,6 +147,9 @@ jobs:
           IS_TAG=false
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             IS_TAG=true
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            echo "OLEDPROTECT_BUILD_VERSION=${TAG_VER}" >> "$GITHUB_ENV"
+            echo "Resolved tag build version: v${TAG_VER}"
           fi
 
           if [ -n "${OLEDPROTECT_RELEASE_SIGNING_KEY:-}" ]; then

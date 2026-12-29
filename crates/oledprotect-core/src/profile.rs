@@ -4,7 +4,10 @@
 
 use std::path::PathBuf;
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = match option_env!("OLEDPROTECT_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -27,11 +30,7 @@ pub struct RuntimeProfile {
 
 impl RuntimeProfile {
     /// Resolves the runtime profile for the specified compile-time mode and optional CLI overrides.
-    pub fn resolve(
-        mode: AppMode,
-        config_override: Option<PathBuf>,
-        debug_cli: bool,
-    ) -> Self {
+    pub fn resolve(mode: AppMode, config_override: Option<PathBuf>, debug_cli: bool) -> Self {
         let current_exe = std::env::current_exe().ok();
         let exe_dir = current_exe
             .as_ref()
