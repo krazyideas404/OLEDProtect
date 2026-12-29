@@ -37,6 +37,8 @@ pub struct InstallOptions {
     pub enable_taskbar_autohide: bool,
     pub create_start_menu: bool,
     pub launch_after_install: bool,
+    pub reopen_settings_after_install: bool,
+    pub cleanup_staging_dir: Option<PathBuf>,
     pub clean_install: bool,
     pub initial_idle_timeout_secs: Option<u32>,
 }
@@ -50,6 +52,8 @@ impl Default for InstallOptions {
             enable_taskbar_autohide: true,
             create_start_menu: true,
             launch_after_install: true,
+            reopen_settings_after_install: false,
+            cleanup_staging_dir: None,
             clean_install: false,
             initial_idle_timeout_secs: None,
         }
@@ -1457,7 +1461,19 @@ mod win_installer {
             },
         );
         if opts.launch_after_install {
-            let _ = Command::new(&target_exe).current_dir(&install_dir).spawn();
+            let mut daemon_cmd = Command::new(&target_exe);
+            daemon_cmd.current_dir(&install_dir);
+            if let Some(ref staging_dir) = opts.cleanup_staging_dir {
+                daemon_cmd.arg("--cleanup-staging").arg(staging_dir);
+            }
+            let _ = daemon_cmd.spawn();
+            if opts.reopen_settings_after_install {
+                let _ = Command::new(&target_exe)
+                    .current_dir(&install_dir)
+                    .arg("--settings")
+                    .arg("--updated")
+                    .spawn();
+            }
         }
         emit_step(
             &mut on_progress,

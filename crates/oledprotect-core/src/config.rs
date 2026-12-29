@@ -14,6 +14,31 @@ use std::time::Duration;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Release update channel subscribed to by the hardened in-app updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+}
+
 /// Named snapshot of per-app rules and category tags stored in the Presets tab.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -39,6 +64,10 @@ pub struct AppConfig {
     pub log_enabled: bool,
     #[serde(rename = "maxLogSizeKB")]
     pub max_log_size_kb: u32,
+    /// Release update channel (`stable` default or `beta`).
+    pub update_channel: UpdateChannel,
+    /// Quietly check for signed updates in memory at most once per 24 hours (never auto-restarts).
+    pub auto_check_updates: bool,
 
     pub check_audio_playback: bool,
     pub require_visible_window_for_audio: bool,
@@ -177,6 +206,8 @@ impl Default for AppConfig {
             show_tray_icon: true,
             log_enabled: false,
             max_log_size_kb: 512,
+            update_channel: UpdateChannel::Stable,
+            auto_check_updates: true,
             check_audio_playback: true,
             require_visible_window_for_audio: true,
             check_gamepad_input: true,
@@ -295,6 +326,8 @@ impl AppConfig {
         self.show_tray_icon = def.show_tray_icon;
         self.log_enabled = def.log_enabled;
         self.max_log_size_kb = def.max_log_size_kb;
+        self.update_channel = def.update_channel;
+        self.auto_check_updates = def.auto_check_updates;
 
         self.check_audio_playback = def.check_audio_playback;
         self.require_visible_window_for_audio = def.require_visible_window_for_audio;

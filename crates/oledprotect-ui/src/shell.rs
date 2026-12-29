@@ -25,18 +25,20 @@ use gpui::{
     Rgba, SharedString, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*,
     px, relative,
 };
-use oledprotect_core::config::{AppConfig, ConfigWriter, clean_process_name};
+use oledprotect_core::config::{AppConfig, ConfigWriter, UpdateChannel, clean_process_name};
 use oledprotect_core::engine::{
     evaluate_activity_from_daemon, evaluate_activity_with_config, minimize_all_apps_with_config,
 };
 use oledprotect_core::installer;
 use oledprotect_core::ipc::{self, WM_OP_MINIMIZE_NOW, WM_OP_PAUSE_HOURS, WM_OP_RESUME};
 use oledprotect_core::platform;
-use oledprotect_core::profile::RuntimeProfile;
+use oledprotect_core::profile::{APP_VERSION, RuntimeProfile};
+use oledprotect_core::updater::{self, UpdateCheckOutcome, UpdateError, VerifiedRelease};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_UNDO_STEPS: usize = 20;
@@ -182,6 +184,23 @@ fn filter_idx(field: FilterField) -> usize {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Box<VerifiedRelease>),
+    Downloading {
+        release: Box<VerifiedRelease>,
+        downloaded: u64,
+        total: u64,
+    },
+    Verifying(Box<VerifiedRelease>),
+    Restarting(Box<VerifiedRelease>),
+    SecurityBlocked(String),
+    Error(String),
+}
+
 pub struct OLEDProtectShell {
     pub focus_handle: FocusHandle,
     pub profile: RuntimeProfile,
@@ -236,6 +255,11 @@ pub struct OLEDProtectShell {
     idle_clock: IdleClock,
     anim_started_at: Instant,
 
+    // Verified in-app updater state
+    pub update_state: UpdateUiState,
+    update_check_gen: u64,
+    update_cancel: Option<Arc<AtomicBool>>,
+
     // Undo & toasts
     pub undo_stack: Vec<UndoEntry>,
     pub undo_toast_label: Option<String>,
@@ -254,6 +278,16 @@ impl Drop for OLEDProtectShell {
 
 impl OLEDProtectShell {
     pub fn new(profile: RuntimeProfile, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_options(profile, false, false, window, cx)
+    }
+
+    pub fn new_with_options(
+        profile: RuntimeProfile,
+        open_updates_drawer: bool,
+        show_updated_toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.set_global(ShellHandle(cx.entity().downgrade()));
 
         let focus_handle = cx.focus_handle();
@@ -379,7 +413,7 @@ impl OLEDProtectShell {
 
         let now = Instant::now();
 
-        Self {
+        let mut shell = Self {
             focus_handle,
             profile,
             config,
@@ -399,7 +433,7 @@ impl OLEDProtectShell {
             drawer_tag: None,
             add_app_picker_open: false,
             browse_busy: false,
-            settings_menu_open: false,
+            settings_menu_open: open_updates_drawer,
             active_input: ActiveInput::None,
             input_cursor: 0,
             input_selected_all: false,
@@ -420,13 +454,230 @@ impl OLEDProtectShell {
             pending_pause_guard: None,
             idle_clock: IdleClock::new(now),
             anim_started_at: now,
+            update_state: UpdateUiState::Idle,
+            update_check_gen: 0,
+            update_cancel: None,
             undo_stack: Vec::new(),
             undo_toast_label: None,
             undo_toast_gen: 0,
             status_toast: None,
             status_toast_gen: 0,
             active_modal: None,
+        };
+
+        if show_updated_toast {
+            shell.show_status_toast(format!("Updated to OLEDProtect v{APP_VERSION}"), cx);
         }
+        if open_updates_drawer
+            || (shell.config.auto_check_updates && updater::has_pinned_release_key())
+        {
+            shell.check_for_updates_now(open_updates_drawer, cx);
+        }
+
+        shell
+    }
+
+    pub fn has_available_update(&self) -> bool {
+        matches!(
+            self.update_state,
+            UpdateUiState::Available(_)
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying(_)
+                | UpdateUiState::Restarting(_)
+        )
+    }
+
+    pub fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        if self.config.update_channel == channel {
+            return;
+        }
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.commit_config_change(
+            format!("Update channel -> {}", channel.label()),
+            move |cfg| cfg.update_channel = channel,
+            cx,
+        );
+        self.check_for_updates_now(true, cx);
+    }
+
+    pub fn check_for_updates_now(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Downloading { .. }
+                | UpdateUiState::Verifying(_)
+                | UpdateUiState::Restarting(_)
+        ) {
+            return;
+        }
+        self.update_check_gen = self.update_check_gen.wrapping_add(1);
+        let check_gen = self.update_check_gen;
+        let channel = self.config.update_channel;
+        let mode = self.profile.mode;
+
+        if user_initiated || matches!(self.update_state, UpdateUiState::Idle) {
+            self.update_state = UpdateUiState::Checking;
+            cx.notify();
+        }
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::check_for_updates(channel, mode) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.update_check_gen != check_gen {
+                    return;
+                }
+                match result {
+                    Ok(UpdateCheckOutcome::UpToDate) => {
+                        view.update_state = UpdateUiState::UpToDate;
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(rel)) => {
+                        view.update_state = UpdateUiState::Available(rel);
+                    }
+                    Err(UpdateError::VerificationBlocked(msg)) => {
+                        if user_initiated || updater::has_pinned_release_key() {
+                            view.update_state = UpdateUiState::SecurityBlocked(msg);
+                        } else {
+                            view.update_state = UpdateUiState::Idle;
+                        }
+                    }
+                    Err(UpdateError::Network(msg)) => {
+                        if user_initiated {
+                            view.update_state = UpdateUiState::Error(msg);
+                        } else {
+                            view.update_state = UpdateUiState::Idle;
+                        }
+                    }
+                    Err(UpdateError::Cancelled) => {
+                        view.update_state = UpdateUiState::Idle;
+                    }
+                    Err(UpdateError::Io(msg)) => {
+                        view.update_state = UpdateUiState::Error(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.update_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let UpdateUiState::Downloading { release, .. } = self.update_state.clone() {
+            self.update_state = UpdateUiState::Available(release);
+            cx.notify();
+        }
+    }
+
+    pub fn start_one_click_update(&mut self, cx: &mut Context<Self>) {
+        let release = match self.update_state.clone() {
+            UpdateUiState::Available(rel) => rel,
+            _ => return,
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new((AtomicU64::new(0), AtomicU64::new(release.asset.size)));
+        self.update_cancel = Some(Arc::clone(&cancel));
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            downloaded: 0,
+            total: release.asset.size,
+        };
+        cx.notify();
+
+        // Smooth 20 Hz UI progress poller while download streams off-thread.
+        let poll_progress = Arc::clone(&progress);
+        let poll_done = Arc::new(AtomicBool::new(false));
+        let poll_done_worker = Arc::clone(&poll_done);
+        cx.spawn(async move |this, cx| {
+            while !poll_done.load(Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let dl = poll_progress.0.load(Ordering::Relaxed);
+                let tot = poll_progress.1.load(Ordering::Relaxed);
+                let keep = this.update(cx, |view, cx| {
+                    if let UpdateUiState::Downloading {
+                        ref mut downloaded,
+                        ref mut total,
+                        ref release,
+                    } = view.update_state
+                    {
+                        *downloaded = dl;
+                        *total = tot;
+                        if dl >= tot && tot > 0 {
+                            view.update_state = UpdateUiState::Verifying(release.clone());
+                        }
+                        cx.notify();
+                    }
+                });
+                if keep.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let prof = self.profile.clone();
+        let rel_worker = release.clone();
+        let prog_worker = Arc::clone(&progress);
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = updater::download_verify_and_launch_update(
+                        &prof,
+                        &rel_worker,
+                        true,
+                        &cancel,
+                        |p| {
+                            prog_worker.0.store(p.downloaded_bytes, Ordering::Relaxed);
+                            prog_worker.1.store(p.total_bytes, Ordering::Relaxed);
+                        },
+                    );
+                    poll_done_worker.store(true, Ordering::Release);
+                    res
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.update_cancel = None;
+                match outcome {
+                    Ok(()) => {
+                        view.update_state = UpdateUiState::Restarting(release.clone());
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            let _ = this.update(cx, |_view, cx| {
+                                cx.quit();
+                            });
+                        })
+                        .detach();
+                    }
+                    Err(UpdateError::Cancelled) => {
+                        view.update_state = UpdateUiState::Available(release);
+                        cx.notify();
+                    }
+                    Err(UpdateError::VerificationBlocked(msg)) => {
+                        view.update_state = UpdateUiState::SecurityBlocked(msg);
+                        cx.notify();
+                    }
+                    Err(UpdateError::Network(msg)) | Err(UpdateError::Io(msg)) => {
+                        view.update_state = UpdateUiState::Error(msg);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn with_shell(
@@ -2570,6 +2821,8 @@ impl OLEDProtectShell {
         );
         let debug_section = glass_section("Diagnostics & debug", palette, debug_rows);
 
+        let updates_section = self.render_updates_section(palette, cx);
+
         let maintenance_section = glass_section(
             "Maintenance",
             palette,
@@ -2654,6 +2907,7 @@ impl OLEDProtectShell {
                     .flex_col()
                     .gap(px(14.0))
                     .child(runtime_section)
+                    .child(updates_section)
                     .child(debug_section)
                     .child(maintenance_section),
             );
@@ -2677,6 +2931,616 @@ impl OLEDProtectShell {
             )
             .child(drawer)
             .into_any_element()
+    }
+
+    fn render_updates_section(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let p = *palette;
+        let current_chan = self.config.update_channel;
+        let is_stable = current_chan == UpdateChannel::Stable;
+        let auto_check = self.config.auto_check_updates;
+
+        let channel_row = div()
+            .id("settings-update-channel-row")
+            .mx(px(6.0))
+            .my(px(2.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(tokens::RADIUS_CONTROL)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .tooltip(build_tooltip(
+                "Update channel",
+                "Stable delivers Ed25519-signed production releases only. Beta adds early preview builds and graduates cleanly to the next Stable release.",
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("Update channel"),
+                    )
+                    .child(
+                        div()
+                            .font_family(tokens::FONT_MONO)
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(format!("v{APP_VERSION}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .p(px(2.0))
+                    .rounded(tokens::RADIUS_CONTROL)
+                    .bg(p.bg_window)
+                    .border_1()
+                    .border_color(p.border_whisper)
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("update-chan-stable")
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .when(is_stable, |d| {
+                                d.bg(p.bg_surface_raised).text_color(p.text_primary)
+                            })
+                            .when(!is_stable, |d| {
+                                d.text_color(p.text_tertiary)
+                                    .hover(move |s| s.text_color(p.text_primary))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_update_channel(UpdateChannel::Stable, cx);
+                            }))
+                            .child("Stable"),
+                    )
+                    .child(
+                        div()
+                            .id("update-chan-beta")
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .when(!is_stable, |d| {
+                                d.bg(p.bg_surface_raised).text_color(p.live_accent)
+                            })
+                            .when(is_stable, |d| {
+                                d.text_color(p.text_tertiary)
+                                    .hover(move |s| s.text_color(p.live_accent))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_update_channel(UpdateChannel::Beta, cx);
+                            }))
+                            .child("Beta"),
+                    ),
+            )
+            .into_any_element();
+
+        let auto_check_row = div()
+            .id("settings-auto-check-updates")
+            .mx(px(6.0))
+            .my(px(2.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(tokens::RADIUS_CONTROL)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.bg_row_hover))
+            .tooltip(build_tooltip(
+                "Check automatically",
+                "Performs a quiet in-memory check over TLS 1.2/1.3 once per 24 hours. Writes zero files to disk and never restarts without your click.",
+                p,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = !this.config.auto_check_updates;
+                this.commit_config_change(
+                    if next {
+                        "Auto-check updates enabled"
+                    } else {
+                        "Auto-check updates disabled"
+                    },
+                    move |cfg| cfg.auto_check_updates = next,
+                    cx,
+                );
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("Check automatically"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("Quiet 24h check · never auto-restarts"),
+                    ),
+            )
+            .child(render_toggle_switch(auto_check, palette))
+            .into_any_element();
+
+        let status_body: AnyElement = match &self.update_state {
+            UpdateUiState::Idle | UpdateUiState::UpToDate => {
+                let is_checked = matches!(self.update_state, UpdateUiState::UpToDate);
+                div()
+                    .id("settings-update-idle")
+                    .mx(px(6.0))
+                    .my(px(4.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(if is_checked {
+                                p.success
+                            } else {
+                                p.text_tertiary
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .truncate()
+                                    .child(if is_checked {
+                                        "Up to date"
+                                    } else {
+                                        "Ed25519 verified"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-check-updates-btn")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .bg(p.bg_control)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+                            .tooltip(build_tooltip(
+                                "Check for updates",
+                                "Queries GitHub Releases over TLS 1.2/1.3 and verifies the Ed25519 signature in memory.",
+                                p,
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_for_updates_now(true, cx);
+                            }))
+                            .child("Check now"),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Checking => div()
+                .id("settings-update-checking")
+                .mx(px(6.0))
+                .my(px(4.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(p.live_accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(format!("Verifying manifest ({})…", current_chan.label())),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(tokens::FONT_MONO)
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("TLS 1.3"),
+                )
+                .into_any_element(),
+            UpdateUiState::Available(rel) => {
+                let mut notes_col = div().flex().flex_col().gap(px(3.0));
+                for line in rel.notes.iter().take(3) {
+                    notes_col = notes_col.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(format!("• {line}")),
+                    );
+                }
+                let size_mb = format!(
+                    "{:.1} MB · SHA-256",
+                    rel.asset.size as f64 / (1024.0 * 1024.0)
+                );
+                div()
+                    .id("settings-update-available-card")
+                    .mx(px(10.0))
+                    .my(px(6.0))
+                    .p(px(11.0))
+                    .rounded(tokens::RADIUS_CONTROL)
+                    .bg(p.accent_soft)
+                    .border_1()
+                    .border_color(p.accent_border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .font_family(tokens::FONT_MONO)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(rel.version_tag.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(p.bg_control)
+                                            .border_1()
+                                            .border_color(p.accent_border)
+                                            .text_xs()
+                                            .text_color(p.live_accent)
+                                            .child(rel.channel.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-update-ed25519-badge")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.success)
+                                    .tooltip(build_tooltip(
+                                        "Cryptographically verified",
+                                        "Release manifest passed strict Ed25519 signature verification against OLEDProtect's pinned public key.",
+                                        p,
+                                    ))
+                                    .child(icons::icon(IconKind::Check, 12.0, p.success))
+                                    .child("Ed25519"),
+                            ),
+                    )
+                    .when(!rel.notes.is_empty(), |d| d.child(notes_col))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .pt(px(2.0))
+                            .child(
+                                div()
+                                    .font_family(tokens::FONT_MONO)
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child(size_mb),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-update-apply-btn")
+                                    .h(px(28.0))
+                                    .px(px(11.0))
+                                    .rounded(tokens::RADIUS_CHIP)
+                                    .bg(p.cta_primary_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.cta_primary_text)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(p.cta_primary_hover))
+                                    .tooltip(build_tooltip(
+                                        "Update & restart",
+                                        "Downloads the verified release binary, checks its SHA-256 hash under an exclusive lock, swaps atomically, and restarts OLEDProtect with all your settings preserved.",
+                                        p,
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_one_click_update(cx);
+                                    }))
+                                    .child("Update & restart"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Downloading {
+                release,
+                downloaded,
+                total,
+            } => {
+                let ratio = if *total > 0 {
+                    (*downloaded as f64 / *total as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                let tot_mb = *total as f64 / (1024.0 * 1024.0);
+                div()
+                    .id("settings-update-downloading")
+                    .mx(px(10.0))
+                    .my(px(6.0))
+                    .p(px(10.0))
+                    .rounded(tokens::RADIUS_CONTROL)
+                    .bg(p.bg_surface)
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(format!("Downloading {}…", release.version_tag)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(tokens::FONT_MONO)
+                                    .text_xs()
+                                    .text_color(p.live_accent)
+                                    .child(format!("{dl_mb:.1} / {tot_mb:.1} MB")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(5.0))
+                            .rounded_full()
+                            .bg(p.slider_track)
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(ratio)).rounded_full().bg(
+                                linear_gradient(
+                                    90.0,
+                                    linear_color_stop(Hsla::from(p.live_bar_start), 0.0),
+                                    linear_color_stop(Hsla::from(p.live_bar_end), 1.0),
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child("Streaming SHA-256 verification…"),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-update-cancel")
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.text_color(p.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_update_download(cx);
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateUiState::Verifying(rel) => div()
+                .id("settings-update-verifying")
+                .mx(px(10.0))
+                .my(px(6.0))
+                .p(px(10.0))
+                .rounded(tokens::RADIUS_CONTROL)
+                .bg(p.accent_soft)
+                .border_1()
+                .border_color(p.accent_border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.live_accent)
+                        .child(format!("Verifying {} SHA-256 & lock…", rel.version_tag)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("Exclusive read-only handle · zero-TOCTOU check"),
+                )
+                .into_any_element(),
+            UpdateUiState::Restarting(rel) => div()
+                .id("settings-update-restarting")
+                .mx(px(10.0))
+                .my(px(6.0))
+                .p(px(10.0))
+                .rounded(tokens::RADIUS_CONTROL)
+                .bg(p.success_soft)
+                .border_1()
+                .border_color(p.success_border)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.success)
+                        .child(format!("✓ Verified · Restarting into {}", rel.version_tag)),
+                )
+                .child(div().text_xs().text_color(p.text_secondary).child(
+                    if self.profile.is_portable() {
+                        "Swapping Portable executable with zero OS writes…"
+                    } else {
+                        "Applying atomic update while preserving all settings & presets…"
+                    },
+                ))
+                .into_any_element(),
+            UpdateUiState::SecurityBlocked(reason) => div()
+                .id("settings-update-security-blocked")
+                .mx(px(10.0))
+                .my(px(6.0))
+                .p(px(10.0))
+                .rounded(tokens::RADIUS_CONTROL)
+                .bg(p.danger_soft)
+                .border_1()
+                .border_color(p.danger_border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.danger_text)
+                        .child("Update blocked — verification failed"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(reason.clone()),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        div()
+                            .id("settings-update-retry-blocked")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .border_1()
+                            .border_color(p.danger_border)
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(p.danger_text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_for_updates_now(true, cx);
+                            }))
+                            .child("Retry"),
+                    ),
+                )
+                .into_any_element(),
+            UpdateUiState::Error(msg) => div()
+                .id("settings-update-error")
+                .mx(px(10.0))
+                .my(px(6.0))
+                .p(px(10.0))
+                .rounded(tokens::RADIUS_CONTROL)
+                .bg(p.bg_surface)
+                .border_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(msg.clone()),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        div()
+                            .id("settings-update-retry-err")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .bg(p.bg_control)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(p.text_primary)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.bg_control_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_for_updates_now(true, cx);
+                            }))
+                            .child("Check again"),
+                    ),
+                )
+                .into_any_element(),
+        };
+
+        glass_section(
+            "Updates",
+            palette,
+            vec![channel_row, auto_check_row, status_body],
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -3546,6 +4410,7 @@ impl Render for OLEDProtectShell {
             self.input_cursor,
             self.input_selected_all,
             self.settings_menu_open,
+            self.has_available_update(),
             |_win, cx| {
                 Self::with_shell(cx, |this, cx| {
                     this.rail_expanded = !this.rail_expanded;

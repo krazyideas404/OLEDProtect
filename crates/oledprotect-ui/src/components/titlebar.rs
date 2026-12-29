@@ -22,6 +22,7 @@ pub fn render_titlebar(
     search_cursor: usize,
     search_selected_all: bool,
     settings_open: bool,
+    update_available: bool,
     on_toggle_rail: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_settings: impl Fn(&mut Window, &mut App) + 'static,
     on_focus_search: impl Fn(&mut Window, &mut App) + 'static,
@@ -303,6 +304,7 @@ pub fn render_titlebar(
                 .child(
                     div()
                         .id("tb-settings-btn")
+                        .relative()
                         .w(TITLEBAR_BTN)
                         .h(TITLEBAR_BTN)
                         .rounded(RADIUS_CHIP)
@@ -312,7 +314,19 @@ pub fn render_titlebar(
                         .cursor_pointer()
                         .when(settings_open, |d| d.bg(p.bg_control_hover))
                         .hover(move |s| s.bg(p.bg_control_hover))
-                        .tooltip(build_tooltip(settings_title, settings_body, p))
+                        .tooltip(build_tooltip(
+                            if update_available {
+                                "Settings · Update available"
+                            } else {
+                                settings_title
+                            },
+                            if update_available {
+                                "A cryptographically verified OLEDProtect update is ready to install."
+                            } else {
+                                settings_body
+                            },
+                            p,
+                        ))
                         .on_hover(move |hovered, window, cx| {
                             if *hovered {
                                 on_hover(settings_title, settings_body, window, cx);
@@ -327,7 +341,21 @@ pub fn render_titlebar(
                             } else {
                                 p.text_secondary
                             },
-                        )),
+                        ))
+                        .when(update_available, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.0))
+                                    .right(px(3.0))
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(p.live_accent)
+                                    .border_1()
+                                    .border_color(p.bg_titlebar),
+                            )
+                        }),
                 ),
         )
         // Native 3 x 46px Windows 11 Snap Layouts caption controls

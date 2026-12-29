@@ -13,21 +13,30 @@ use oledprotect_core::engine::MonitorEngine;
 use oledprotect_core::platform;
 use oledprotect_core::profile::{AppMode, RuntimeProfile};
 use oledprotect_core::tray;
+use oledprotect_core::updater;
 use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     let mut open_settings = false;
+    let mut open_updates = false;
+    let mut show_updated_toast = false;
     let mut debug_cli = false;
     let mut dry_run = false;
     let mut no_tray = false;
     let mut config_override: Option<PathBuf> = None;
+    let mut cleanup_staging: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--settings" => open_settings = true,
+            "--open-updates" => {
+                open_settings = true;
+                open_updates = true;
+            }
+            "--updated" => show_updated_toast = true,
             "--debug" => debug_cli = true,
             "--dry-run" => dry_run = true,
             "--no-tray" => no_tray = true,
@@ -35,9 +44,21 @@ fn main() {
                 i += 1;
                 config_override = Some(PathBuf::from(&args[i]));
             }
+            "--cleanup-staging" if i + 1 < args.len() => {
+                i += 1;
+                cleanup_staging = Some(PathBuf::from(&args[i]));
+            }
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(staging_dir) = cleanup_staging {
+        // Give the exiting updater installer a brief moment to release its executable handle.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            updater::cleanup_installed_staging_dir(&staging_dir);
+        });
     }
 
     let profile = RuntimeProfile::resolve(AppMode::Installed, config_override, debug_cli);
@@ -50,7 +71,11 @@ fn main() {
     }
 
     if open_settings {
-        oledprotect_ui::launch_settings_window(profile);
+        oledprotect_ui::launch_settings_window_with_options(
+            profile,
+            open_updates,
+            show_updated_toast,
+        );
         return;
     }
 

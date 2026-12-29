@@ -15,15 +15,16 @@ mod win_tray {
         WM_OP_RESUME, WM_OP_STARTUP_STATE, WM_OP_STATE_CHANGED, WM_OP_TASKBAR_STATE,
     };
     use crate::platform;
+    use crate::updater::{self, UpdateCheckOutcome};
     use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HBITMAP};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -49,6 +50,7 @@ mod win_tray {
     const TRAY_RETRY_MAX_ATTEMPTS: u8 = 5;
     const TRAY_UID: u32 = 1001;
     const DBT_DEVICEARRIVAL: usize = 0x8000;
+    const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
     const CMD_STATUS: usize = 2000;
     const CMD_SETTINGS: usize = 2001;
@@ -60,8 +62,10 @@ mod win_tray {
     const CMD_OPEN_FOLDER: usize = 2007;
     const CMD_UNINSTALL: usize = 2008;
     const CMD_EXIT: usize = 2009;
+    const CMD_CHECK_UPDATES: usize = 2010;
 
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
     enum EngineCmd {
         PauseHours(u64),
@@ -79,6 +83,7 @@ mod win_tray {
         show_tray_icon: bool,
         log_enabled: bool,
         taskbar_auto_hide: bool,
+        available_update_version: Option<String>,
     }
 
     struct TrayState {
@@ -91,6 +96,7 @@ mod win_tray {
         log_enabled: bool,
         startup_enabled: bool,
         taskbar_auto_hide: bool,
+        available_update_version: Option<String>,
         icon_active: HICON,
         icon_paused: HICON,
         no_tray: bool,
@@ -356,13 +362,16 @@ mod win_tray {
         }
     }
 
-    fn launch_settings_off_thread(config_path: PathBuf, debug_cli: bool) {
+    fn launch_settings_off_thread(config_path: PathBuf, debug_cli: bool, open_updates: bool) {
         let _ = std::thread::Builder::new()
             .name("oledprotect-launch-ui".to_string())
             .spawn(move || {
                 if let Ok(exe) = std::env::current_exe() {
                     let mut cmd = Command::new(exe);
                     cmd.arg("--settings").arg("--config").arg(&config_path);
+                    if open_updates {
+                        cmd.arg("--open-updates");
+                    }
                     if debug_cli {
                         cmd.arg("--debug");
                     }
@@ -402,6 +411,7 @@ mod win_tray {
                     s.startup_enabled,
                     s.log_enabled,
                     s.taskbar_auto_hide,
+                    s.available_update_version.clone(),
                 )
             })
         });
@@ -412,6 +422,7 @@ mod win_tray {
             startup_enabled,
             log_enabled,
             taskbar_auto_hide,
+            available_update_version,
         )) = snapshot
         else {
             return;
@@ -432,6 +443,10 @@ mod win_tray {
         let min_now = to_wide("Minimize All Now");
         let taskbar_lbl = to_wide("Auto-Hide Taskbar");
         let startup_lbl = to_wide("Start with Windows");
+        let update_lbl = to_wide(&match available_update_version {
+            Some(ver) => format!("Update to {ver}..."),
+            None => "Check for Updates...".to_string(),
+        });
         let log_lbl = to_wide("Open Debug Log");
         let folder_lbl = to_wide(if profile.is_portable() {
             "Open Portable Folder"
@@ -488,6 +503,12 @@ mod win_tray {
                 );
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_CHECK_UPDATES,
+                PCWSTR(update_lbl.as_ptr()),
+            );
             if show_debug_log_item {
                 let log_flags = if log_exists {
                     MF_STRING
@@ -578,6 +599,7 @@ mod win_tray {
                             state.show_tray_icon = snap.show_tray_icon;
                             state.log_enabled = snap.log_enabled;
                             state.taskbar_auto_hide = snap.taskbar_auto_hide;
+                            state.available_update_version = snap.available_update_version.clone();
                         }
                         sync_tray_visuals(hwnd, state);
                     }
@@ -666,7 +688,7 @@ mod win_tray {
                             .map(|s| (s.profile.config_path.clone(), s.profile.debug_cli))
                     });
                     if let Some((cfg_path, debug_cli)) = launch_info {
-                        launch_settings_off_thread(cfg_path, debug_cli);
+                        launch_settings_off_thread(cfg_path, debug_cli, false);
                     }
                 } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     show_context_menu(hwnd);
@@ -683,7 +705,17 @@ mod win_tray {
                                 .map(|s| (s.profile.config_path.clone(), s.profile.debug_cli))
                         });
                         if let Some((cfg_path, debug_cli)) = launch_info {
-                            launch_settings_off_thread(cfg_path, debug_cli);
+                            launch_settings_off_thread(cfg_path, debug_cli, false);
+                        }
+                    }
+                    CMD_CHECK_UPDATES => {
+                        let launch_info = TRAY_STATE.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .map(|s| (s.profile.config_path.clone(), s.profile.debug_cli))
+                        });
+                        if let Some((cfg_path, debug_cli)) = launch_info {
+                            launch_settings_off_thread(cfg_path, debug_cli, true);
                         }
                     }
                     CMD_PAUSE => {
@@ -837,6 +869,50 @@ mod win_tray {
         }
     }
 
+    fn spawn_quiet_update_check(
+        channel: crate::config::UpdateChannel,
+        mode: crate::profile::AppMode,
+        shared: Arc<Mutex<SharedTraySnapshot>>,
+        tray_hwnd_raw: isize,
+    ) {
+        if !updater::has_pinned_release_key() {
+            return;
+        }
+        if UPDATE_CHECK_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("oledprotect-update-check".to_string())
+            .spawn(move || {
+                struct ResetFlag;
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        UPDATE_CHECK_IN_FLIGHT.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetFlag;
+
+                if let Ok(outcome) = updater::check_for_updates(channel, mode) {
+                    let next_ver = match outcome {
+                        UpdateCheckOutcome::UpdateAvailable(rel) => Some(rel.version_tag),
+                        UpdateCheckOutcome::UpToDate => None,
+                    };
+                    if let Ok(mut snap) = shared.lock() {
+                        snap.available_update_version = next_ver;
+                    }
+                    let target = HWND(tray_hwnd_raw as *mut core::ffi::c_void);
+                    // SAFETY: Posts non-blocking state refresh to tray window.
+                    unsafe {
+                        let _ =
+                            PostMessageW(Some(target), WM_OP_STATE_CHANGED, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+    }
+
     fn engine_worker_loop(
         profile: RuntimeProfile,
         rx: mpsc::Receiver<EngineCmd>,
@@ -856,6 +932,17 @@ mod win_tray {
 
         let _ = engine.tick();
         publish_engine_update(&engine, shm.as_ref(), &shared, tray_hwnd_raw);
+
+        let mut last_update_check: Option<Instant> = None;
+        if engine.config.auto_check_updates {
+            last_update_check = Some(Instant::now());
+            spawn_quiet_update_check(
+                engine.config.update_channel,
+                profile.mode,
+                Arc::clone(&shared),
+                tray_hwnd_raw,
+            );
+        }
 
         loop {
             let wait = Duration::from_secs(u64::from(engine.config.poll_interval_seconds.max(1)));
@@ -897,6 +984,19 @@ mod win_tray {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let _ = engine.tick();
                     publish_engine_update(&engine, shm.as_ref(), &shared, tray_hwnd_raw);
+                    if engine.config.auto_check_updates
+                        && last_update_check
+                            .map(|t| t.elapsed() >= UPDATE_CHECK_INTERVAL)
+                            .unwrap_or(true)
+                    {
+                        last_update_check = Some(Instant::now());
+                        spawn_quiet_update_check(
+                            engine.config.update_channel,
+                            profile.mode,
+                            Arc::clone(&shared),
+                            tray_hwnd_raw,
+                        );
+                    }
                 }
             }
         }
@@ -983,6 +1083,7 @@ mod win_tray {
             show_tray_icon: true,
             log_enabled: false,
             taskbar_auto_hide: initial_taskbar,
+            available_update_version: None,
         }));
 
         let (engine_tx, engine_rx) = mpsc::channel::<EngineCmd>();
@@ -1009,6 +1110,7 @@ mod win_tray {
                 log_enabled: false,
                 startup_enabled: false,
                 taskbar_auto_hide: platform::get_taskbar_auto_hide(),
+                available_update_version: None,
                 icon_active,
                 icon_paused,
                 no_tray,
