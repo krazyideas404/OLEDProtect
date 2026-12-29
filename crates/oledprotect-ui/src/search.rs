@@ -514,7 +514,7 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         title: "Start minimized to tray",
         subtitle: "Settings menu: launch silently to the tray even when opened manually",
         explanation: "Skips opening the Settings window on manual launch and starts directly in the tray at 0 MB VRAM. Launching a second time while running still opens Settings.",
-        keywords: "startMinimizedToTray silent background launch startup tray settings menu",
+        keywords: "startMinimizedToTray silent background launch open tray settings menu",
         tab: TabId::LiveActivity,
         rule_category: None,
         app_rule_filter: None,
