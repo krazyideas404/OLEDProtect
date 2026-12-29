@@ -3,6 +3,7 @@
 // on-demand GPUI Settings window; zero registry writes, zero Task Scheduler, zero Start Menu).
 // CLI flags (POSIX only):
 //   --settings        Open the GPU-accelerated Settings window (frees 100% VRAM on close)
+//   --background      Start silently in the 0 MB VRAM system tray only
 //   --debug           Enable opt-in rotating debug log next to the executable
 //   --dry-run         Attach parent console and print live OLED protection diagnostics
 //   --no-tray         Run daemon headlessly without adding a system tray icon
@@ -29,6 +30,7 @@ fn main() {
     let mut open_settings = false;
     let mut open_updates = false;
     let mut show_updated_toast = false;
+    let mut background_only = false;
     let mut debug_cli = false;
     let mut dry_run = false;
     let mut no_tray = false;
@@ -57,6 +59,7 @@ fn main() {
                 open_updates = true;
             }
             "--updated" => show_updated_toast = true,
+            "--background" | "--tray" => background_only = true,
             "--debug" => debug_cli = true,
             "--dry-run" => dry_run = true,
             "--no-tray" => no_tray = true,
@@ -96,6 +99,7 @@ fn main() {
     }
 
     if open_settings {
+        tray::ensure_daemon_running(&profile);
         oledprotect_ui::launch_settings_window_with_options(
             profile,
             open_updates,
@@ -104,5 +108,6 @@ fn main() {
         return;
     }
 
-    tray::run_daemon(profile, no_tray);
+    let open_ui_on_start = !background_only && !no_tray;
+    tray::run_daemon(profile, no_tray, open_ui_on_start);
 }

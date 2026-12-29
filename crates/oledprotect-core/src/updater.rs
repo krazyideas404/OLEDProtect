@@ -1516,10 +1516,11 @@ mod platform_swap {
 
         let work_dir = target_exe.parent().unwrap_or_else(|| Path::new("."));
 
-        // Relaunch updated Portable daemon (and instruct it to clean up our `.tmp` and `.old`).
+        // Relaunch updated Portable daemon silently in the tray (and clean up `.tmp` / `.old`).
         let mut daemon_cmd = Command::new(target_exe);
         daemon_cmd
             .current_dir(work_dir)
+            .arg("--background")
             .arg("--cleanup-old-portable")
             .arg(&self_exe);
         if backed_up {

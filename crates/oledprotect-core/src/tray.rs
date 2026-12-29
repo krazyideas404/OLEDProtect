@@ -38,9 +38,10 @@ mod win_tray {
         GetSystemMetrics, HICON, ICONINFO, KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
         MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
         RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetTimer,
-        TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
-        WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
-        WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPED,
+        TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+        WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+        WS_OVERLAPPED,
     };
     use windows::core::{PCSTR, PCWSTR};
 
@@ -54,6 +55,7 @@ mod win_tray {
     const PBT_APMRESUMESUSPEND: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
     const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+    const TRAY_CLICK_DEBOUNCE: Duration = Duration::from_millis(450);
 
     const CMD_STATUS: usize = 2000;
     const CMD_SETTINGS: usize = 2001;
@@ -69,6 +71,7 @@ mod win_tray {
 
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
     enum EngineCmd {
         PauseHours(u64),
@@ -105,6 +108,7 @@ mod win_tray {
         no_tray: bool,
         tray_icon_added: bool,
         tray_retry_count: u8,
+        last_settings_open: Option<Instant>,
     }
 
     impl TrayState {
@@ -365,21 +369,35 @@ mod win_tray {
         }
     }
 
-    fn launch_settings_off_thread(config_path: PathBuf, debug_cli: bool, open_updates: bool) {
+    fn open_or_focus_settings_sync(profile: &RuntimeProfile, open_updates: bool) {
+        if !open_updates
+            && platform::try_focus_existing_settings_window(
+                profile.window_title(),
+                profile.expected_process_stem(),
+            )
+        {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = Command::new(exe);
+            cmd.arg("--settings")
+                .arg("--config")
+                .arg(&profile.config_path);
+            if open_updates {
+                cmd.arg("--open-updates");
+            }
+            if profile.debug_cli {
+                cmd.arg("--debug");
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
+    fn launch_settings_off_thread(profile: RuntimeProfile, open_updates: bool) {
         let _ = std::thread::Builder::new()
             .name("oledprotect-launch-ui".to_string())
             .spawn(move || {
-                if let Ok(exe) = std::env::current_exe() {
-                    let mut cmd = Command::new(exe);
-                    cmd.arg("--settings").arg("--config").arg(&config_path);
-                    if open_updates {
-                        cmd.arg("--open-updates");
-                    }
-                    if debug_cli {
-                        cmd.arg("--debug");
-                    }
-                    let _ = cmd.spawn();
-                }
+                open_or_focus_settings_sync(&profile, open_updates);
             });
     }
 
@@ -401,7 +419,44 @@ mod win_tray {
             });
     }
 
+    fn close_settings_for_current_profile() {
+        let target = TRAY_STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|s| (s.profile.window_title(), s.profile.expected_process_stem()))
+        });
+        if let Some((title, stem)) = target {
+            let _ = platform::close_existing_settings_window(title, stem);
+        }
+    }
+
+    fn shutdown_tray_and_settings(hwnd: HWND) {
+        cancel_tray_retry_timer(hwnd);
+        remove_tray_icon(hwnd);
+        close_settings_for_current_profile();
+        send_engine_cmd(EngineCmd::Shutdown);
+        platform::stop_real_input_tracker();
+        // SAFETY: `hwnd` is our valid tray host window; destroying it posts WM_DESTROY -> WM_QUIT.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
     fn show_context_menu(hwnd: HWND) {
+        if MENU_OPEN
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetMenuOpen;
+        impl Drop for ResetMenuOpen {
+            fn drop(&mut self) {
+                MENU_OPEN.store(false, Ordering::Release);
+            }
+        }
+        let menu_guard = ResetMenuOpen;
+
         // Snapshot all menu fields and release the RefCell borrow BEFORE TrackPopupMenu's modal
         // loop so incoming messages cannot cause a RefCell re-entrancy panic.
         let snapshot = TRAY_STATE.with(|cell| {
@@ -470,9 +525,10 @@ mod win_tray {
             MF_UNCHECKED
         };
 
-        // SAFETY: All UTF-16 menu labels stay alive across AppendMenuW; TrackPopupMenu is paired
-        // with SetForegroundWindow and PostMessageW(WM_NULL) (KB135788), and HMENU is destroyed.
-        unsafe {
+        // SAFETY: All UTF-16 menu labels stay alive across AppendMenuW; TrackPopupMenu uses
+        // TPM_RETURNCMD paired with SetForegroundWindow and PostMessageW(WM_NULL) (KB135788) so
+        // the selected command ID is returned synchronously with zero dropped WM_COMMAND races.
+        let selected_cmd: usize = unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
@@ -540,9 +596,9 @@ mod win_tray {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenu(
+            let chosen = TrackPopupMenu(
                 menu,
-                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 Some(0),
@@ -551,6 +607,122 @@ mod win_tray {
             );
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
+            chosen.0 as usize
+        };
+
+        drop(menu_guard);
+        if selected_cmd != 0 {
+            handle_menu_command(hwnd, selected_cmd);
+        }
+    }
+
+    fn handle_menu_command(hwnd: HWND, cmd: usize) {
+        match cmd {
+            CMD_SETTINGS => {
+                let prof =
+                    TRAY_STATE.with(|cell| cell.borrow().as_ref().map(|s| s.profile.clone()));
+                if let Some(profile) = prof {
+                    launch_settings_off_thread(profile, false);
+                }
+            }
+            CMD_CHECK_UPDATES => {
+                let prof =
+                    TRAY_STATE.with(|cell| cell.borrow().as_ref().map(|s| s.profile.clone()));
+                if let Some(profile) = prof {
+                    launch_settings_off_thread(profile, true);
+                }
+            }
+            CMD_PAUSE => {
+                let is_paused = TRAY_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|s| s.is_manual_paused)
+                        .unwrap_or(false)
+                });
+                if is_paused {
+                    send_engine_cmd(EngineCmd::Resume);
+                } else {
+                    send_engine_cmd(EngineCmd::PauseHours(1));
+                }
+            }
+            CMD_MINIMIZE_NOW => {
+                send_engine_cmd(EngineCmd::MinimizeNow);
+            }
+            CMD_TASKBAR => {
+                let next = !platform::get_taskbar_auto_hide();
+                platform::set_taskbar_auto_hide(next);
+                // SAFETY: Posts non-blocking state update to our own tray window.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_OP_TASKBAR_STATE,
+                        WPARAM(usize::from(next)),
+                        LPARAM(0),
+                    );
+                }
+            }
+            CMD_STARTUP => {
+                let info = TRAY_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .filter(|s| s.profile.allow_os_integration())
+                        .map(|s| !s.startup_enabled)
+                });
+                if let Some(next) = info {
+                    let hwnd_raw = hwnd.0 as isize;
+                    let _ = std::thread::Builder::new()
+                        .name("oledprotect-startup-toggle".to_string())
+                        .spawn(move || {
+                            let _ = installer::set_startup_enabled(next, None);
+                            let actual = installer::is_startup_enabled();
+                            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                            // SAFETY: Posts verified startup state back to tray window non-blockingly.
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(target),
+                                    WM_OP_STARTUP_STATE,
+                                    WPARAM(usize::from(actual)),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                }
+            }
+            CMD_OPEN_LOG => {
+                let log_path = TRAY_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|s| s.profile.debug_log_path.clone())
+                });
+                // Never create a debug log file on click; only open if it already exists.
+                if let Some(p) = log_path
+                    && p.exists()
+                {
+                    platform::open_file_in_notepad(&p);
+                }
+            }
+            CMD_OPEN_FOLDER => {
+                let dir = TRAY_STATE
+                    .with(|cell| cell.borrow().as_ref().map(|s| s.profile.data_dir.clone()));
+                if let Some(d) = dir {
+                    platform::open_folder_in_explorer(&d);
+                }
+            }
+            CMD_UNINSTALL => {
+                let install_dir = TRAY_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .filter(|s| s.profile.allow_os_integration())
+                        .map(|s| s.profile.install_dir.clone())
+                });
+                if let Some(dir) = install_dir {
+                    launch_uninstaller_off_thread(dir);
+                }
+            }
+            CMD_EXIT => {
+                shutdown_tray_and_settings(hwnd);
+            }
+            _ => {}
         }
     }
 
@@ -587,10 +759,7 @@ mod win_tray {
                 LRESULT(0)
             }
             WM_OP_QUIT => {
-                // SAFETY: `hwnd` is our valid tray host window; destroying it posts WM_DESTROY.
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                shutdown_tray_and_settings(hwnd);
                 LRESULT(0)
             }
             WM_OP_STATE_CHANGED => {
@@ -684,14 +853,27 @@ mod win_tray {
             }
             WM_TRAYICON => {
                 let event = (lparam.0 & 0xFFFF) as u32;
-                if event == WM_LBUTTONDBLCLK {
-                    let launch_info = TRAY_STATE.with(|cell| {
-                        cell.borrow()
-                            .as_ref()
-                            .map(|s| (s.profile.config_path.clone(), s.profile.debug_cli))
+                if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                    let profile = TRAY_STATE.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        if let Some(ref mut state) = *borrow {
+                            let now = Instant::now();
+                            if state
+                                .last_settings_open
+                                .map(|prev| {
+                                    now.saturating_duration_since(prev) < TRAY_CLICK_DEBOUNCE
+                                })
+                                .unwrap_or(false)
+                            {
+                                return None;
+                            }
+                            state.last_settings_open = Some(now);
+                            return Some(state.profile.clone());
+                        }
+                        None
                     });
-                    if let Some((cfg_path, debug_cli)) = launch_info {
-                        launch_settings_off_thread(cfg_path, debug_cli, false);
+                    if let Some(prof) = profile {
+                        launch_settings_off_thread(prof, false);
                     }
                 } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     show_context_menu(hwnd);
@@ -700,123 +882,7 @@ mod win_tray {
             }
             WM_COMMAND => {
                 let cmd = wparam.0 & 0xFFFF;
-                match cmd {
-                    CMD_SETTINGS => {
-                        let launch_info = TRAY_STATE.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .map(|s| (s.profile.config_path.clone(), s.profile.debug_cli))
-                        });
-                        if let Some((cfg_path, debug_cli)) = launch_info {
-                            launch_settings_off_thread(cfg_path, debug_cli, false);
-                        }
-                    }
-                    CMD_CHECK_UPDATES => {
-                        let launch_info = TRAY_STATE.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .map(|s| (s.profile.config_path.clone(), s.profile.debug_cli))
-                        });
-                        if let Some((cfg_path, debug_cli)) = launch_info {
-                            launch_settings_off_thread(cfg_path, debug_cli, true);
-                        }
-                    }
-                    CMD_PAUSE => {
-                        let is_paused = TRAY_STATE.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .map(|s| s.is_manual_paused)
-                                .unwrap_or(false)
-                        });
-                        if is_paused {
-                            send_engine_cmd(EngineCmd::Resume);
-                        } else {
-                            send_engine_cmd(EngineCmd::PauseHours(1));
-                        }
-                    }
-                    CMD_MINIMIZE_NOW => {
-                        send_engine_cmd(EngineCmd::MinimizeNow);
-                    }
-                    CMD_TASKBAR => {
-                        let next = !platform::get_taskbar_auto_hide();
-                        platform::set_taskbar_auto_hide(next);
-                        // SAFETY: Posts non-blocking state update to our own tray window.
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(hwnd),
-                                WM_OP_TASKBAR_STATE,
-                                WPARAM(usize::from(next)),
-                                LPARAM(0),
-                            );
-                        }
-                    }
-                    CMD_STARTUP => {
-                        let info = TRAY_STATE.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .filter(|s| s.profile.allow_os_integration())
-                                .map(|s| !s.startup_enabled)
-                        });
-                        if let Some(next) = info {
-                            let hwnd_raw = hwnd.0 as isize;
-                            let _ = std::thread::Builder::new()
-                                .name("oledprotect-startup-toggle".to_string())
-                                .spawn(move || {
-                                    let _ = installer::set_startup_enabled(next, None);
-                                    let actual = installer::is_startup_enabled();
-                                    let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-                                    // SAFETY: Posts verified startup state back to tray window non-blockingly.
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            Some(target),
-                                            WM_OP_STARTUP_STATE,
-                                            WPARAM(usize::from(actual)),
-                                            LPARAM(0),
-                                        );
-                                    }
-                                });
-                        }
-                    }
-                    CMD_OPEN_LOG => {
-                        let log_path = TRAY_STATE.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .map(|s| s.profile.debug_log_path.clone())
-                        });
-                        // Never create a debug log file on click; only open if it already exists.
-                        if let Some(p) = log_path
-                            && p.exists()
-                        {
-                            platform::open_file_in_notepad(&p);
-                        }
-                    }
-                    CMD_OPEN_FOLDER => {
-                        let dir = TRAY_STATE.with(|cell| {
-                            cell.borrow().as_ref().map(|s| s.profile.data_dir.clone())
-                        });
-                        if let Some(d) = dir {
-                            platform::open_folder_in_explorer(&d);
-                        }
-                    }
-                    CMD_UNINSTALL => {
-                        let install_dir = TRAY_STATE.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .filter(|s| s.profile.allow_os_integration())
-                                .map(|s| s.profile.install_dir.clone())
-                        });
-                        if let Some(dir) = install_dir {
-                            launch_uninstaller_off_thread(dir);
-                        }
-                    }
-                    CMD_EXIT => {
-                        // SAFETY: `hwnd` is our valid tray host window; destroying it posts WM_DESTROY.
-                        unsafe {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                    }
-                    _ => {}
-                }
+                handle_menu_command(hwnd, cmd);
                 LRESULT(0)
             }
             WM_POWERBROADCAST_MSG => {
@@ -830,6 +896,7 @@ mod win_tray {
             WM_DESTROY => {
                 cancel_tray_retry_timer(hwnd);
                 remove_tray_icon(hwnd);
+                close_settings_for_current_profile();
                 send_engine_cmd(EngineCmd::Shutdown);
                 platform::stop_real_input_tracker();
                 // SAFETY: Signals the tray thread's Win32 message loop to exit cleanly.
@@ -932,7 +999,16 @@ mod win_tray {
         rx: mpsc::Receiver<EngineCmd>,
         shared: Arc<Mutex<SharedTraySnapshot>>,
         tray_hwnd_raw: isize,
+        done_tx: mpsc::SyncSender<()>,
     ) {
+        struct NotifyDone(mpsc::SyncSender<()>);
+        impl Drop for NotifyDone {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(());
+            }
+        }
+        let _notify_done = NotifyDone(done_tx);
+
         let mut engine = MonitorEngine::new(profile.clone());
         let shm = ShmWriter::create(profile.shm_mapping_name());
 
@@ -1016,11 +1092,34 @@ mod win_tray {
         }
     }
 
-    pub fn run_daemon(profile: RuntimeProfile, no_tray: bool) {
+    /// Ensures the 0 MB VRAM background tray daemon is running for `profile` (idempotent;
+    /// used when `--settings` is launched directly while the daemon is not yet running).
+    pub fn ensure_daemon_running(profile: &RuntimeProfile) {
+        if platform::is_named_window_present(profile.tray_wnd_class()) {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = Command::new(exe);
+            cmd.arg("--background")
+                .arg("--config")
+                .arg(&profile.config_path);
+            if profile.debug_cli {
+                cmd.arg("--debug");
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
+    pub fn run_daemon(profile: RuntimeProfile, no_tray: bool, open_ui_on_start: bool) {
         // 1. Acquire single-instance mutex FIRST before spawning threads or reading config.
-        let Some(_instance_guard) =
+        let Some(instance_guard) =
             platform::acquire_single_instance_guard(profile.single_instance_mutex())
         else {
+            // Daemon is already running: on interactive user launch (Start Menu / double-click),
+            // immediately open or focus the Settings window instead of silently doing nothing.
+            if open_ui_on_start {
+                open_or_focus_settings_sync(&profile, false);
+            }
             return;
         };
 
@@ -1101,6 +1200,7 @@ mod win_tray {
         }));
 
         let (engine_tx, engine_rx) = mpsc::channel::<EngineCmd>();
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
         let hwnd_raw = hwnd.0 as isize;
 
         let tray_icon_added = if !no_tray {
@@ -1130,6 +1230,11 @@ mod win_tray {
                 no_tray,
                 tray_icon_added,
                 tray_retry_count: 0,
+                last_settings_open: if open_ui_on_start {
+                    Some(Instant::now())
+                } else {
+                    None
+                },
             });
         });
 
@@ -1138,7 +1243,9 @@ mod win_tray {
         let engine_shared = Arc::clone(&shared);
         let engine_handle = std::thread::Builder::new()
             .name("oledprotect-engine".to_string())
-            .spawn(move || engine_worker_loop(engine_profile, engine_rx, engine_shared, hwnd_raw))
+            .spawn(move || {
+                engine_worker_loop(engine_profile, engine_rx, engine_shared, hwnd_raw, done_tx)
+            })
             .ok();
 
         // 6. Query Windows startup status asynchronously if OS integration is enabled.
@@ -1160,6 +1267,12 @@ mod win_tray {
                 });
         }
 
+        // On interactive launch (Start Menu / double-click EXE), open the Settings window right
+        // away so the app doesn't vanish silently into the Windows 11 tray overflow.
+        if open_ui_on_start {
+            launch_settings_off_thread(profile.clone(), false);
+        }
+
         // 7. Standard Win32 message loop checking `r <= 0` (fixes GetMessageW -1 infinite spin).
         // SAFETY: `msg` is stack-allocated and dispatched strictly on this window's owning thread.
         unsafe {
@@ -1174,12 +1287,26 @@ mod win_tray {
             }
         }
 
-        // 8. Clean shutdown: stop engine worker, stop Raw Input thread, destroy GDI icons.
+        // 8. Clean bounded shutdown: close any open Settings window, stop engine worker + Raw Input,
+        //    destroy GDI icons, and release the single-instance guard so Exit never hangs.
+        let _ = platform::close_existing_settings_window(
+            profile.window_title(),
+            profile.expected_process_stem(),
+        );
         let _ = engine_tx.send(EngineCmd::Shutdown);
-        if let Some(handle) = engine_handle {
-            let _ = handle.join();
-        }
+        drop(engine_tx);
         platform::stop_real_input_tracker();
+
+        let engine_stopped_cleanly = if let Some(handle) = engine_handle {
+            if done_rx.recv_timeout(Duration::from_millis(1500)).is_ok() {
+                let _ = handle.join();
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
 
         TRAY_STATE.with(|cell| {
             if let Some(state) = cell.borrow_mut().take() {
@@ -1194,6 +1321,11 @@ mod win_tray {
                 }
             }
         });
+
+        drop(instance_guard);
+        if !engine_stopped_cleanly {
+            std::process::exit(0);
+        }
     }
 }
 
@@ -1201,9 +1333,11 @@ mod win_tray {
 mod win_tray {
     use super::*;
 
-    pub fn run_daemon(_profile: RuntimeProfile, _no_tray: bool) {
+    pub fn ensure_daemon_running(_profile: &RuntimeProfile) {}
+
+    pub fn run_daemon(_profile: RuntimeProfile, _no_tray: bool, _open_ui_on_start: bool) {
         eprintln!("OLEDProtect tray daemon is only supported on Windows.");
     }
 }
 
-pub use win_tray::run_daemon;
+pub use win_tray::{ensure_daemon_running, run_daemon};
