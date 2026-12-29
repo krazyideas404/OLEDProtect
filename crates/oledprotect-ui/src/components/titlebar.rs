@@ -23,8 +23,14 @@ pub fn render_titlebar(
     search_selected_all: bool,
     settings_open: bool,
     update_available: bool,
+    always_on_top: bool,
+    minimize_to_tray: bool,
+    close_to_quit: bool,
     on_toggle_rail: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_settings: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_topmost: impl Fn(&mut Window, &mut App) + 'static,
+    on_minimize: impl Fn(&mut Window, &mut App) + 'static,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
     on_focus_search: impl Fn(&mut Window, &mut App) + 'static,
     on_clear_search: impl Fn(&mut Window, &mut App) + 'static,
     on_hover: impl Fn(&'static str, &'static str, &mut Window, &mut App) + Copy + 'static,
@@ -46,23 +52,41 @@ pub fn render_titlebar(
     let search_body = "Click or press Ctrl+K to jump straight to any OLED setting, exemption, app rule, or diagnostic action.";
     let clear_title = "Clear search";
     let clear_body = "Clear the active search filter and return to your current tab.";
+    let pinned_title = "Pinned on top";
+    let pinned_body =
+        "Always on top is enabled so this window stays above other apps. Click to unpin.";
     let settings_title = if settings_open {
-        "Close settings menu"
+        "Close settings menu (Ctrl+,)"
     } else {
-        "Settings menu"
+        "Settings menu (Ctrl+,)"
     };
-    let settings_body = "Windows integration, tray icon, opt-in Debug mode (zero logs by default), and maintenance actions like Reset defaults.";
-    let min_title = "Minimize window";
-    let min_body =
-        "Minimize the settings window to the Windows taskbar while OLED protection stays active.";
+    let settings_body = "Window & tray controls, Windows integration, verified updates, opt-in Debug logs, and maintenance actions.";
+    let min_title = if minimize_to_tray {
+        "Minimize to tray"
+    } else {
+        "Minimize window"
+    };
+    let min_body = if minimize_to_tray {
+        "Dismiss this window to the system tray (0 MB GPU VRAM, no taskbar button) while OLED protection stays active."
+    } else {
+        "Minimize the settings window to the Windows taskbar while OLED protection stays active."
+    };
     let max_title = if is_max {
         "Restore window"
     } else {
         "Maximize window"
     };
     let max_body = "Toggle maximized view or hover for native Windows 11 Snap Layouts.";
-    let close_title = "Close settings";
-    let close_body = "Close this GPU settings window and free 100% of its VRAM. The 0 MB VRAM tray daemon keeps protecting your display.";
+    let close_title = if close_to_quit {
+        "Quit OLEDProtect (Ctrl+Q)"
+    } else {
+        "Hide to tray (Ctrl+W)"
+    };
+    let close_body = if close_to_quit {
+        "Close this window and stop the background tray daemon completely. You can switch Close (×) back to Hide to tray in Settings."
+    } else {
+        "Close this GPU settings window and free 100% of its VRAM. The 0 MB VRAM tray daemon keeps protecting your display."
+    };
 
     let display_query = if search_value.is_empty() && !search_active {
         "Search settings".to_string()
@@ -293,6 +317,48 @@ pub fn render_titlebar(
                 .min_w(px(12.0))
                 .window_control_area(WindowControlArea::Drag),
         )
+        // Optional subtle Pinned on top pill (strictly outside Drag)
+        .when(always_on_top, |d| {
+            d.child(
+                div()
+                    .h_full()
+                    .pr(px(6.0))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("tb-pinned-pill")
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(p.live_accent))
+                            .tooltip(build_tooltip(pinned_title, pinned_body, p))
+                            .on_hover(move |hovered, window, cx| {
+                                if *hovered {
+                                    on_hover(pinned_title, pinned_body, window, cx);
+                                }
+                            })
+                            .on_click(move |_, window, cx| on_toggle_topmost(window, cx))
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(p.live_accent))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.live_accent)
+                                    .whitespace_nowrap()
+                                    .child("Pinned on top"),
+                            ),
+                    ),
+            )
+        })
         // Settings menu button (strictly outside Drag, left of caption controls)
         .child(
             div()
@@ -374,7 +440,9 @@ pub fn render_titlebar(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .window_control_area(WindowControlArea::Min)
+                        .when(!minimize_to_tray, |d| {
+                            d.window_control_area(WindowControlArea::Min)
+                        })
                         .hover(move |s| s.bg(p.bg_control_hover))
                         .tooltip(build_tooltip(min_title, min_body, p))
                         .on_hover(move |hovered, window, cx| {
@@ -382,7 +450,7 @@ pub fn render_titlebar(
                                 on_hover(min_title, min_body, window, cx);
                             }
                         })
-                        .on_click(|_, window, _| window.minimize_window())
+                        .on_click(move |_, window, cx| on_minimize(window, cx))
                         .child(icons::caption_minimize(p.text_secondary)),
                 )
                 .child(
@@ -414,7 +482,9 @@ pub fn render_titlebar(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .window_control_area(WindowControlArea::Close)
+                        .when(!close_to_quit, |d| {
+                            d.window_control_area(WindowControlArea::Close)
+                        })
                         .hover(move |s| s.bg(p.danger))
                         .tooltip(build_tooltip(close_title, close_body, p))
                         .on_hover(move |hovered, window, cx| {
@@ -422,7 +492,7 @@ pub fn render_titlebar(
                                 on_hover(close_title, close_body, window, cx);
                             }
                         })
-                        .on_click(|_, window, _| window.remove_window())
+                        .on_click(move |_, window, cx| on_close(window, cx))
                         .child(icons::icon(IconKind::Close, 14.0, p.text_secondary)),
                 ),
         )

@@ -8,9 +8,53 @@
 //   - Live RunningTaskInfo enumerator resolving UWP ApplicationFrameHost child processes
 //   - Strictly non-blocking cross-process window operations and safe Win32 message loops.
 
+use crate::config::SavedWindowBounds;
 use crate::profile::RuntimeProfile;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// Rectangular display work area in screen coordinates (excludes docked taskbar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkAreaRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Clamps saved Settings window bounds safely inside `work_area`, enforcing minimum dimensions
+/// so an unplugged monitor or resolution/DPI change can never strand the window off-screen.
+pub fn clamp_window_bounds_to_work_area(
+    bounds: SavedWindowBounds,
+    min_w: u32,
+    min_h: u32,
+    work_area: WorkAreaRect,
+) -> SavedWindowBounds {
+    let work_w = work_area.right.saturating_sub(work_area.left).max(1) as u32;
+    let work_h = work_area.bottom.saturating_sub(work_area.top).max(1) as u32;
+    let eff_min_w = min_w.min(work_w);
+    let eff_min_h = min_h.min(work_h);
+
+    let width = bounds.width.clamp(eff_min_w, work_w);
+    let height = bounds.height.clamp(eff_min_h, work_h);
+
+    let max_x = work_area
+        .right
+        .saturating_sub(width as i32)
+        .max(work_area.left);
+    let max_y = work_area
+        .bottom
+        .saturating_sub(height as i32)
+        .max(work_area.top);
+
+    SavedWindowBounds {
+        x: bounds.x.clamp(work_area.left, max_x),
+        y: bounds.y.clamp(work_area.top, max_y),
+        width,
+        height,
+        maximized: bounds.maximized,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveAudioSessionInfo {
@@ -159,7 +203,7 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
     };
     use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
     use windows::Win32::Media::Audio::{
@@ -205,14 +249,15 @@ mod win_impl {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
         EnumWindows, FLASHW_STOP, FLASHWINFO, FindWindowW, FlashWindowEx, GW_OWNER, GWL_EXSTYLE,
         GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongW,
-        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, IsHungAppWindow,
-        IsIconic, IsWindow, IsWindowVisible, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
-        MessageBoxW, PostMessageW, PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG,
-        SMTO_BLOCK, SPI_GETCLIENTAREAANIMATION, SW_FORCEMINIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWMINNOACTIVE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
-        SetForegroundWindow, ShowWindowAsync, SystemParametersInfoW, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CANCELMODE, WM_COMMAND, WM_INPUT, WM_NULL, WM_QUIT,
-        WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_MESSAGE, HWND_NOTOPMOST,
+        HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MB_ICONERROR,
+        MB_ICONINFORMATION, MB_OK, MSG, MessageBoxW, PostMessageW, PostThreadMessageW,
+        RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETCLIENTAREAANIMATION, SW_FORCEMINIMIZE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
+        SetForegroundWindow, SetWindowPos, ShowWindowAsync, SystemParametersInfoW,
+        TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CANCELMODE, WM_COMMAND, WM_INPUT,
+        WM_NULL, WM_QUIT, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, Interface, PCWSTR, PWSTR, implement};
 
@@ -746,6 +791,168 @@ mod win_impl {
             }
         }
         true
+    }
+
+    fn find_current_process_settings_hwnd(window_title: &str) -> Option<HWND> {
+        struct SelfSearchCtx<'a> {
+            title: &'a str,
+            my_pid: u32,
+            found: Option<HWND>,
+        }
+
+        // SAFETY: Invoked synchronously by EnumWindows with a valid stack pointer to SelfSearchCtx.
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to `SelfSearchCtx` alive on the caller's stack for EnumWindows.
+            unsafe {
+                let ctx = &mut *(lparam.0 as *mut SelfSearchCtx<'_>);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != ctx.my_pid {
+                    return BOOL(1);
+                }
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+                    return BOOL(1);
+                }
+                let cls = get_window_class(hwnd);
+                if is_shell_class(&cls) {
+                    return BOOL(1);
+                }
+                if get_window_title(hwnd) == ctx.title || cls.starts_with("Zed") {
+                    ctx.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = SelfSearchCtx {
+            title: window_title,
+            my_pid: std::process::id(),
+            found: None,
+        };
+
+        // SAFETY: `ctx` lives on the stack for the entire synchronous EnumWindows call.
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_cb),
+                LPARAM((&mut ctx as *mut SelfSearchCtx<'_>) as isize),
+            );
+        }
+        ctx.found
+    }
+
+    /// Toggles Always on Top (`HWND_TOPMOST` / `HWND_NOTOPMOST`) live on this process's
+    /// Settings window without restarting or recreating the GPUI window.
+    pub fn set_current_process_window_topmost(window_title: &str, topmost: bool) -> bool {
+        let Some(hwnd) = find_current_process_settings_hwnd(window_title) else {
+            return false;
+        };
+        let z_order = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // SAFETY: `hwnd` belongs to this process; SetWindowPos updates Z-order non-destructively.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(z_order),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .is_ok()
+        }
+    }
+
+    /// Captures this process's Settings window physical screen geometry when not minimized.
+    /// Returns `None` if minimized (`IsIconic`) or if the HWND is not yet available.
+    pub fn get_current_process_window_bounds(window_title: &str) -> Option<SavedWindowBounds> {
+        let hwnd = find_current_process_settings_hwnd(window_title)?;
+        // SAFETY: `hwnd` belongs to this process; reads current iconic/zoomed state and window rect.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                return None;
+            }
+            let maximized = IsZoomed(hwnd).as_bool();
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return None;
+            }
+            let width = rect.right.saturating_sub(rect.left);
+            let height = rect.bottom.saturating_sub(rect.top);
+            if width < 200 || height < 200 {
+                return None;
+            }
+            Some(SavedWindowBounds {
+                x: rect.left,
+                y: rect.top,
+                width: width as u32,
+                height: height as u32,
+                maximized,
+            })
+        }
+    }
+
+    /// Restores saved Settings window bounds, safely clamped inside the nearest connected
+    /// display's work area (`MonitorFromRect(MONITOR_DEFAULTTONEAREST)`).
+    pub fn restore_current_process_window_bounds(
+        window_title: &str,
+        bounds: SavedWindowBounds,
+        min_w: u32,
+        min_h: u32,
+    ) -> bool {
+        let Some(hwnd) = find_current_process_settings_hwnd(window_title) else {
+            return false;
+        };
+        let target = RECT {
+            left: bounds.x,
+            top: bounds.y,
+            right: bounds.x.saturating_add(bounds.width as i32),
+            bottom: bounds.y.saturating_add(bounds.height as i32),
+        };
+        // SAFETY: `hwnd` belongs to this process; resolves nearest display work area and applies
+        // clamped geometry via SetWindowPos without activating or changing Z-order.
+        unsafe {
+            let monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+            let clamped = if !monitor.0.is_null() {
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                    let work = WorkAreaRect {
+                        left: mi.rcWork.left,
+                        top: mi.rcWork.top,
+                        right: mi.rcWork.right,
+                        bottom: mi.rcWork.bottom,
+                    };
+                    super::clamp_window_bounds_to_work_area(bounds, min_w, min_h, work)
+                } else {
+                    bounds
+                }
+            } else {
+                bounds
+            };
+
+            let ok = SetWindowPos(
+                hwnd,
+                None,
+                clamped.x,
+                clamped.y,
+                clamped.width as i32,
+                clamped.height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .is_ok();
+            if ok && clamped.maximized {
+                let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+            }
+            ok
+        }
     }
 
     pub fn acquire_settings_instance_guard(profile: &RuntimeProfile) -> Option<InstanceGuard> {
@@ -2631,6 +2838,20 @@ mod win_impl {
     pub fn close_existing_settings_window(_: &str, _: &str) -> bool {
         false
     }
+    pub fn set_current_process_window_topmost(_: &str, _: bool) -> bool {
+        false
+    }
+    pub fn get_current_process_window_bounds(_: &str) -> Option<SavedWindowBounds> {
+        None
+    }
+    pub fn restore_current_process_window_bounds(
+        _: &str,
+        _: SavedWindowBounds,
+        _: u32,
+        _: u32,
+    ) -> bool {
+        false
+    }
     pub fn acquire_settings_instance_guard(_: &RuntimeProfile) -> Option<InstanceGuard> {
         Some(InstanceGuard)
     }
@@ -2761,7 +2982,99 @@ pub use win_impl::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{RawInputFilter, is_taskbar_rect_popped_up};
+    use super::{
+        RawInputFilter, SavedWindowBounds, WorkAreaRect, clamp_window_bounds_to_work_area,
+        is_taskbar_rect_popped_up,
+    };
+
+    #[test]
+    fn clamp_window_bounds_handles_unplugged_monitors_negative_coords_and_sizes() {
+        let primary = WorkAreaRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+
+        // 1. Valid in-bounds window stays unchanged.
+        let ok = SavedWindowBounds {
+            x: 320,
+            y: 140,
+            width: 1040,
+            height: 720,
+            maximized: false,
+        };
+        assert_eq!(clamp_window_bounds_to_work_area(ok, 860, 580, primary), ok);
+
+        // 2. Unplugged right monitor snaps cleanly inside primary work area.
+        let off_right = SavedWindowBounds {
+            x: 2400,
+            y: 200,
+            width: 1040,
+            height: 720,
+            maximized: false,
+        };
+        let snapped_right = clamp_window_bounds_to_work_area(off_right, 860, 580, primary);
+        assert_eq!(snapped_right.x, 1920 - 1040);
+        assert_eq!(snapped_right.y, 200);
+
+        // 3. Unplugged left monitor with negative coords snaps onto primary left edge.
+        let off_left = SavedWindowBounds {
+            x: -1500,
+            y: -200,
+            width: 1040,
+            height: 720,
+            maximized: true,
+        };
+        let snapped_left = clamp_window_bounds_to_work_area(off_left, 860, 580, primary);
+        assert_eq!(snapped_left.x, 0);
+        assert_eq!(snapped_left.y, 0);
+        assert!(snapped_left.maximized);
+
+        // 4. Connected left monitor preserves negative coordinates.
+        let left_monitor = WorkAreaRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let on_left = SavedWindowBounds {
+            x: -1400,
+            y: 120,
+            width: 1040,
+            height: 720,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_bounds_to_work_area(on_left, 860, 580, left_monitor),
+            on_left
+        );
+
+        // 5. Oversized 4K window shrinks to fit a 1080p work area; tiny window expands to min size.
+        let huge = SavedWindowBounds {
+            x: 100,
+            y: 100,
+            width: 3000,
+            height: 1800,
+            maximized: false,
+        };
+        let clamped_huge = clamp_window_bounds_to_work_area(huge, 860, 580, primary);
+        assert_eq!(clamped_huge.width, 1920);
+        assert_eq!(clamped_huge.height, 1040);
+        assert_eq!(clamped_huge.x, 0);
+        assert_eq!(clamped_huge.y, 0);
+
+        let tiny = SavedWindowBounds {
+            x: 500,
+            y: 300,
+            width: 400,
+            height: 300,
+            maximized: false,
+        };
+        let clamped_tiny = clamp_window_bounds_to_work_area(tiny, 860, 580, primary);
+        assert_eq!(clamped_tiny.width, 860);
+        assert_eq!(clamped_tiny.height, 580);
+    }
 
     #[test]
     fn taskbar_rect_detects_popped_up_vs_tucked_sliver() {

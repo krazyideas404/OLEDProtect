@@ -25,12 +25,16 @@ use gpui::{
     Rgba, SharedString, WeakEntity, Window, div, linear_color_stop, linear_gradient, prelude::*,
     px, relative,
 };
-use oledprotect_core::config::{AppConfig, ConfigWriter, UpdateChannel, clean_process_name};
+use oledprotect_core::config::{
+    AppConfig, ConfigWriter, SavedWindowBounds, UpdateChannel, clean_process_name,
+};
 use oledprotect_core::engine::{
     evaluate_activity_from_daemon, evaluate_activity_with_config, minimize_all_apps_with_config,
 };
 use oledprotect_core::installer;
-use oledprotect_core::ipc::{self, WM_OP_MINIMIZE_NOW, WM_OP_PAUSE_HOURS, WM_OP_RESUME};
+use oledprotect_core::ipc::{
+    self, WM_OP_MINIMIZE_NOW, WM_OP_PAUSE_HOURS, WM_OP_QUIT, WM_OP_RESUME,
+};
 use oledprotect_core::platform;
 use oledprotect_core::profile::{APP_VERSION, RuntimeProfile};
 use oledprotect_core::updater::{self, UpdateCheckOutcome, UpdateError, VerifiedRelease};
@@ -268,11 +272,21 @@ pub struct OLEDProtectShell {
     pub status_toast_gen: u64,
 
     pub active_modal: Option<ModalKind>,
+
+    // Window bounds tracking (zero idle disk writes; persisted on close only when moved/resized)
+    initial_observed_bounds: Option<SavedWindowBounds>,
+    last_observed_bounds: Option<SavedWindowBounds>,
+    last_normal_bounds: Option<SavedWindowBounds>,
+    bounds_persisted_on_close: bool,
 }
 
 impl Drop for OLEDProtectShell {
     fn drop(&mut self) {
-        self.config_writer.shutdown();
+        if !self.bounds_persisted_on_close {
+            self.persist_window_bounds_if_changed(false);
+        }
+        self.config_writer
+            .flush_and_shutdown(Duration::from_millis(500));
     }
 }
 
@@ -342,6 +356,55 @@ impl OLEDProtectShell {
         })
         .detach();
 
+        // Apply saved window bounds (clamped to nearest connected display) and Always on Top live.
+        let win_title = profile.window_title();
+        let saved_bounds = if config.remember_window_bounds {
+            config.window_bounds
+        } else {
+            None
+        };
+        let initial_topmost = config.always_on_top;
+        let bounds_applied_now = saved_bounds.is_none_or(|b| {
+            platform::restore_current_process_window_bounds(
+                win_title,
+                b,
+                tokens::WIN_MIN_W as u32,
+                tokens::WIN_MIN_H as u32,
+            )
+        });
+        let topmost_applied_now =
+            !initial_topmost || platform::set_current_process_window_topmost(win_title, true);
+
+        cx.spawn(async move |this, cx| {
+            if !bounds_applied_now || !topmost_applied_now {
+                cx.background_executor()
+                    .timer(Duration::from_millis(35))
+                    .await;
+                if let Some(b) = saved_bounds
+                    && !bounds_applied_now
+                {
+                    let _ = platform::restore_current_process_window_bounds(
+                        win_title,
+                        b,
+                        tokens::WIN_MIN_W as u32,
+                        tokens::WIN_MIN_H as u32,
+                    );
+                }
+                if initial_topmost && !topmost_applied_now {
+                    let _ = platform::set_current_process_window_topmost(win_title, true);
+                }
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let baseline = platform::get_current_process_window_bounds(win_title);
+            let _ = this.update(cx, |view, _cx| {
+                view.initial_observed_bounds = baseline;
+                view.record_observed_bounds(baseline);
+            });
+        })
+        .detach();
+
         // 1-second off-thread single-flight telemetry poll (syncs SHM state from 0 MB VRAM daemon).
         cx.spawn(async move |this, cx| {
             let mut first = true;
@@ -368,7 +431,7 @@ impl OLEDProtectShell {
                     continue;
                 }
 
-                let snap = cx
+                let (snap, observed_bounds) = cx
                     .background_executor()
                     .spawn(async move {
                         struct ResetGuard;
@@ -378,11 +441,17 @@ impl OLEDProtectShell {
                             }
                         }
                         let _reset = ResetGuard;
-                        collect_telemetry_snapshot(&prof, &cfg_snapshot)
+                        let bounds = if cfg_snapshot.remember_window_bounds {
+                            platform::get_current_process_window_bounds(prof.window_title())
+                        } else {
+                            None
+                        };
+                        (collect_telemetry_snapshot(&prof, &cfg_snapshot), bounds)
                     })
                     .await;
 
                 let keep_going = this.update(cx, |view, cx| {
+                    view.record_observed_bounds(observed_bounds);
                     view.apply_telemetry_snapshot(snap);
                     cx.notify();
                 });
@@ -412,6 +481,7 @@ impl OLEDProtectShell {
         .detach();
 
         let now = Instant::now();
+        let initial_normal = config.window_bounds.filter(|b| !b.maximized);
 
         let mut shell = Self {
             focus_handle,
@@ -463,6 +533,10 @@ impl OLEDProtectShell {
             status_toast: None,
             status_toast_gen: 0,
             active_modal: None,
+            initial_observed_bounds: None,
+            last_observed_bounds: None,
+            last_normal_bounds: initial_normal,
+            bounds_persisted_on_close: false,
         };
 
         if show_updated_toast {
@@ -475,6 +549,105 @@ impl OLEDProtectShell {
         }
 
         shell
+    }
+
+    fn record_observed_bounds(&mut self, bounds: Option<SavedWindowBounds>) {
+        if let Some(b) = bounds {
+            self.last_observed_bounds = Some(b);
+            if !b.maximized {
+                self.last_normal_bounds = Some(b);
+            }
+        }
+    }
+
+    pub fn apply_always_on_top_live(&self, topmost: bool) {
+        let _ = platform::set_current_process_window_topmost(self.profile.window_title(), topmost);
+    }
+
+    pub fn toggle_always_on_top(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.always_on_top;
+        self.apply_always_on_top_live(next);
+        self.commit_config_change(
+            if next {
+                "Always on top ON"
+            } else {
+                "Always on top OFF"
+            },
+            move |cfg| cfg.always_on_top = next,
+            cx,
+        );
+    }
+
+    fn persist_window_bounds_if_changed(&mut self, flush: bool) {
+        self.bounds_persisted_on_close = true;
+        if !self.config.remember_window_bounds {
+            if flush {
+                self.config_writer
+                    .flush_and_shutdown(Duration::from_millis(500));
+            }
+            return;
+        }
+
+        let live = platform::get_current_process_window_bounds(self.profile.window_title())
+            .or(self.last_observed_bounds);
+        if let Some(mut candidate) = live {
+            if candidate.maximized
+                && let Some(normal) = self.last_normal_bounds.or(self.config.window_bounds)
+            {
+                candidate.x = normal.x;
+                candidate.y = normal.y;
+                candidate.width = normal.width;
+                candidate.height = normal.height;
+            }
+
+            let reference = self.config.window_bounds.or(self.initial_observed_bounds);
+            let changed = match reference {
+                Some(prev) => bounds_differ_meaningfully(prev, candidate),
+                None => false,
+            };
+
+            if changed {
+                self.config.window_bounds = Some(candidate);
+                // Persist quietly without pinging the tray daemon (daemon does not use UI bounds).
+                self.config_writer.enqueue(
+                    self.config.clone(),
+                    self.profile.config_path.clone(),
+                    None,
+                );
+            }
+        }
+
+        if flush {
+            self.config_writer
+                .flush_and_shutdown(Duration::from_millis(500));
+        }
+    }
+
+    pub fn hide_window_to_tray(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.persist_window_bounds_if_changed(true);
+        window.remove_window();
+    }
+
+    pub fn handle_minimize_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.minimize_to_tray {
+            self.hide_window_to_tray(window, cx);
+        } else {
+            window.minimize_window();
+        }
+    }
+
+    pub fn handle_close_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.close_to_quit {
+            self.quit_application_completely(window, cx);
+        } else {
+            self.hide_window_to_tray(window, cx);
+        }
+    }
+
+    pub fn quit_application_completely(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.persist_window_bounds_if_changed(true);
+        let _ = ipc::send_daemon_command(&self.profile, WM_OP_QUIT, 0);
+        window.remove_window();
     }
 
     pub fn has_available_update(&self) -> bool {
@@ -1105,6 +1278,9 @@ impl OLEDProtectShell {
         let prev_startup = self.startup_enabled;
 
         self.config.reset_settings_only();
+        if prev_config.always_on_top != self.config.always_on_top {
+            self.apply_always_on_top_live(self.config.always_on_top);
+        }
         self.taskbar_auto_hide = true;
         self.telemetry.taskbar_auto_hide = true;
 
@@ -1128,7 +1304,11 @@ impl OLEDProtectShell {
             return;
         };
 
+        let prev_topmost = self.config.always_on_top;
         self.config = entry.prev_config;
+        if prev_topmost != self.config.always_on_top {
+            self.apply_always_on_top_live(self.config.always_on_top);
+        }
         self.enqueue_config_write();
 
         if entry.prev_taskbar != self.taskbar_auto_hide {
@@ -1647,7 +1827,7 @@ impl OLEDProtectShell {
         let alt = ks.modifiers.alt;
 
         // Global Ctrl+K / Ctrl+F focuses Command Search
-        if ctrl && (ks.key.eq_ignore_ascii_case("k") || ks.key.eq_ignore_ascii_case("f")) {
+        if ctrl && !alt && (ks.key.eq_ignore_ascii_case("k") || ks.key.eq_ignore_ascii_case("f")) {
             self.rule_menu_app = None;
             self.active_modal = None;
             self.settings_menu_open = false;
@@ -1659,8 +1839,26 @@ impl OLEDProtectShell {
             return;
         }
 
-        // Direct Alt+1..6 tab jump
-        if alt && !ctrl {
+        // Standard desktop shortcuts: Ctrl+W (hide to tray), Ctrl+Q (quit completely), Ctrl+, (Settings drawer)
+        if ctrl && !alt {
+            if ks.key.eq_ignore_ascii_case("w") {
+                self.hide_window_to_tray(window, cx);
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("q") {
+                self.quit_application_completely(window, cx);
+                return;
+            }
+            if ks.key == "," {
+                self.rule_menu_app = None;
+                self.active_modal = None;
+                self.toggle_settings_menu(cx);
+                return;
+            }
+        }
+
+        // Direct Ctrl+1..6 or Alt+1..6 tab jump
+        if ctrl != alt {
             let target = match ks.key.as_str() {
                 "1" => Some(TabId::Protection),
                 "2" => Some(TabId::Exemptions),
@@ -1740,7 +1938,7 @@ impl OLEDProtectShell {
                 cx.notify();
                 return;
             }
-            window.remove_window();
+            self.hide_window_to_tray(window, cx);
             return;
         }
 
@@ -2821,27 +3019,44 @@ impl OLEDProtectShell {
         );
         let debug_section = glass_section("Diagnostics & debug", palette, debug_rows);
 
+        let window_tray_section = self.render_window_tray_section(palette, cx);
         let updates_section = self.render_updates_section(palette, cx);
 
         let maintenance_section = glass_section(
             "Maintenance",
             palette,
-            vec![self.render_action_row(
-                "settings-reset-defaults",
-                "Reset settings",
-                "Reset timers and toggles. Keeps your rules, tags, filters, and presets.",
-                "Reset…",
-                "Resets timers, toggles, and exemption settings to defaults. Leaves all Apps & Rules, category tags, filters, and presets untouched.",
-                false,
-                false,
-                palette,
-                |this, _win, cx| {
-                    this.settings_menu_open = false;
-                    this.active_modal = Some(ModalKind::ResetDefaults);
-                    cx.notify();
-                },
-                cx,
-            )],
+            vec![
+                self.render_action_row(
+                    "settings-reset-defaults",
+                    "Reset settings",
+                    "Reset timers and toggles. Keeps your rules, tags, filters, and presets.",
+                    "Reset…",
+                    "Resets timers, toggles, window controls, and exemption settings to defaults. Leaves all Apps & Rules, category tags, filters, and presets untouched.",
+                    false,
+                    false,
+                    palette,
+                    |this, _win, cx| {
+                        this.settings_menu_open = false;
+                        this.active_modal = Some(ModalKind::ResetDefaults);
+                        cx.notify();
+                    },
+                    cx,
+                ),
+                self.render_action_row(
+                    "settings-quit-app",
+                    "Quit OLEDProtect",
+                    "Stop the tray daemon and close this window (Ctrl+Q).",
+                    "Quit",
+                    "Cleanly stops background OLED protection, removes the tray icon, and closes this window without hunting in the system tray overflow. Shortcut: Ctrl+Q.",
+                    false,
+                    true,
+                    palette,
+                    |this, win, cx| {
+                        this.quit_application_completely(win, cx);
+                    },
+                    cx,
+                ),
+            ],
         );
 
         let drawer = div()
@@ -2906,6 +3121,7 @@ impl OLEDProtectShell {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
+                    .child(window_tray_section)
                     .child(runtime_section)
                     .child(updates_section)
                     .child(debug_section)
@@ -2931,6 +3147,225 @@ impl OLEDProtectShell {
             )
             .child(drawer)
             .into_any_element()
+    }
+
+    fn render_window_tray_section(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *palette;
+        let close_to_quit = self.config.close_to_quit;
+        let close_sub = if close_to_quit {
+            "Clicking × stops the tray daemon and exits completely."
+        } else {
+            "Clicking × hides to the tray at 0 MB GPU VRAM."
+        };
+
+        let close_action_row = div()
+            .id("settings-close-action-row")
+            .mx(px(6.0))
+            .my(px(2.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(tokens::RADIUS_CONTROL)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .tooltip(build_tooltip(
+                "Close (×) button action",
+                "Hide to tray closes this GPU window (0 MB VRAM) while protection continues in the background. Quit app stops the tray daemon and exits OLEDProtect completely.",
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child("Close (×) action"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(close_sub),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .p(px(2.0))
+                    .rounded(tokens::RADIUS_CONTROL)
+                    .bg(p.bg_window)
+                    .border_1()
+                    .border_color(p.border_whisper)
+                    .child(
+                        div()
+                            .id("settings-close-hide")
+                            .flex_1()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .when(!close_to_quit, |d| {
+                                d.bg(p.bg_surface_raised).text_color(p.text_primary)
+                            })
+                            .when(close_to_quit, |d| {
+                                d.text_color(p.text_tertiary)
+                                    .hover(move |s| s.text_color(p.text_primary))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.config.close_to_quit {
+                                    this.commit_config_change(
+                                        "Close (×) -> Hide to tray",
+                                        |cfg| cfg.close_to_quit = false,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child("Hide to tray"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-close-quit")
+                            .flex_1()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(tokens::RADIUS_CHIP)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .when(close_to_quit, |d| {
+                                d.bg(p.danger_soft).text_color(p.danger_text)
+                            })
+                            .when(!close_to_quit, |d| {
+                                d.text_color(p.text_tertiary)
+                                    .hover(move |s| s.text_color(p.danger_text))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.config.close_to_quit {
+                                    this.commit_config_change(
+                                        "Close (×) -> Quit app",
+                                        |cfg| cfg.close_to_quit = true,
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child("Quit app"),
+                    ),
+            )
+            .into_any_element();
+
+        let minimize_to_tray_row = self.render_toggle_row(
+            "settings-minimize-to-tray",
+            "Minimize to tray",
+            "Clicking _ hides to tray (0 MB VRAM) instead of taskbar.",
+            "When enabled, clicking the Minimize (_) caption button dismisses this GPU window cleanly to the system tray with 0 MB VRAM and no taskbar icon.",
+            self.config.minimize_to_tray,
+            palette,
+            |this, _win, cx| {
+                let next = !this.config.minimize_to_tray;
+                this.commit_config_change(
+                    if next {
+                        "Minimize to tray ON"
+                    } else {
+                        "Minimize to tray OFF"
+                    },
+                    move |cfg| cfg.minimize_to_tray = next,
+                    cx,
+                );
+            },
+            cx,
+        );
+
+        let start_minimized_row = self.render_toggle_row(
+            "settings-start-minimized",
+            "Start minimized to tray",
+            "Launch silently in the tray even when opened manually.",
+            "Skips opening this window on fresh manual launches (Windows logon auto-start already stays silent). Launching OLEDProtect again while running still opens Settings.",
+            self.config.start_minimized_to_tray,
+            palette,
+            |this, _win, cx| {
+                let next = !this.config.start_minimized_to_tray;
+                this.commit_config_change(
+                    if next {
+                        "Start minimized to tray ON"
+                    } else {
+                        "Start minimized to tray OFF"
+                    },
+                    move |cfg| cfg.start_minimized_to_tray = next,
+                    cx,
+                );
+            },
+            cx,
+        );
+
+        let always_on_top_row = self.render_toggle_row(
+            "settings-always-on-top",
+            "Always on top",
+            "Keep this settings window pinned above other apps.",
+            "Uses native Win32 HWND_TOPMOST to float this window above other apps live without restarting. Click the Pinned on top badge in the titlebar anytime to unpin.",
+            self.config.always_on_top,
+            palette,
+            |this, _win, cx| {
+                this.toggle_always_on_top(cx);
+            },
+            cx,
+        );
+
+        let remember_bounds_row = self.render_toggle_row(
+            "settings-remember-bounds",
+            "Remember window size",
+            "Restore window size & position safely across displays.",
+            "Saves window geometry on close only when moved or resized (zero idle disk writes) and clamps automatically onto connected displays if a monitor is unplugged.",
+            self.config.remember_window_bounds,
+            palette,
+            |this, _win, cx| {
+                let next = !this.config.remember_window_bounds;
+                this.commit_config_change(
+                    if next {
+                        "Remember window size ON"
+                    } else {
+                        "Remember window size OFF"
+                    },
+                    move |cfg| {
+                        cfg.remember_window_bounds = next;
+                        if !next {
+                            cfg.window_bounds = None;
+                        }
+                    },
+                    cx,
+                );
+            },
+            cx,
+        );
+
+        glass_section(
+            "Window & tray",
+            palette,
+            vec![
+                close_action_row,
+                minimize_to_tray_row,
+                start_minimized_row,
+                always_on_top_row,
+                remember_bounds_row,
+            ],
+        )
     }
 
     fn render_updates_section(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -4411,6 +4846,9 @@ impl Render for OLEDProtectShell {
             self.input_selected_all,
             self.settings_menu_open,
             self.has_available_update(),
+            self.config.always_on_top,
+            self.config.minimize_to_tray,
+            self.config.close_to_quit,
             |_win, cx| {
                 Self::with_shell(cx, |this, cx| {
                     this.rail_expanded = !this.rail_expanded;
@@ -4420,6 +4858,21 @@ impl Render for OLEDProtectShell {
             |_win, cx| {
                 Self::with_shell(cx, |this, cx| {
                     this.toggle_settings_menu(cx);
+                });
+            },
+            |_win, cx| {
+                Self::with_shell(cx, |this, cx| {
+                    this.toggle_always_on_top(cx);
+                });
+            },
+            |win, cx| {
+                Self::with_shell(cx, |this, cx| {
+                    this.handle_minimize_button(win, cx);
+                });
+            },
+            |win, cx| {
+                Self::with_shell(cx, |this, cx| {
+                    this.handle_close_button(win, cx);
                 });
             },
             |win, cx| {
@@ -4761,9 +5214,53 @@ pub fn format_with_caret(text: &str, cursor: usize) -> String {
     out
 }
 
+/// Returns `true` only when window geometry changed beyond 2 px DWM/DPI rounding jitter or
+/// maximized state changed, avoiding unnecessary disk writes on open-and-close.
+fn bounds_differ_meaningfully(prev: SavedWindowBounds, next: SavedWindowBounds) -> bool {
+    prev.maximized != next.maximized
+        || prev.x.abs_diff(next.x) > 2
+        || prev.y.abs_diff(next.y) > 2
+        || prev.width.abs_diff(next.width) > 2
+        || prev.height.abs_diff(next.height) > 2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_diff_ignores_sub_2px_dpi_rounding_but_detects_real_moves() {
+        let base = SavedWindowBounds {
+            x: 240,
+            y: 160,
+            width: 1040,
+            height: 720,
+            maximized: false,
+        };
+        let jitter = SavedWindowBounds {
+            x: 241,
+            y: 159,
+            width: 1042,
+            height: 719,
+            maximized: false,
+        };
+        assert!(!bounds_differ_meaningfully(base, jitter));
+
+        let moved = SavedWindowBounds { x: 260, ..base };
+        assert!(bounds_differ_meaningfully(base, moved));
+
+        let resized = SavedWindowBounds {
+            width: 1120,
+            ..base
+        };
+        assert!(bounds_differ_meaningfully(base, resized));
+
+        let max_toggled = SavedWindowBounds {
+            maximized: true,
+            ..base
+        };
+        assert!(bounds_differ_meaningfully(base, max_toggled));
+    }
 
     #[test]
     fn utf8_cursor_navigation_and_word_delete_never_panic() {

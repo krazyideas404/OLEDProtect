@@ -39,6 +39,19 @@ impl UpdateChannel {
     }
 }
 
+/// Persisted Settings window geometry (physical screen coordinates) restored safely across
+/// monitor topology changes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// Named snapshot of per-app rules and category tags stored in the Presets tab.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -61,6 +74,22 @@ pub struct AppConfig {
     pub recheck_minimize_cooldown_seconds: u32,
     pub audio_peak_threshold: f64,
     pub show_tray_icon: bool,
+    /// When true, clicking Close (X) on the Settings window quits OLEDProtect completely
+    /// (stopping the tray daemon too) instead of hiding to the tray at 0 MB GPU VRAM.
+    pub close_to_quit: bool,
+    /// When true, clicking Minimize (_) hides the Settings window to the system tray
+    /// (0 MB GPU VRAM, no taskbar button) instead of minimizing to the Windows taskbar.
+    pub minimize_to_tray: bool,
+    /// When true, even manual interactive launches start silently in the system tray without
+    /// opening the Settings window (Windows logon auto-start already uses --background).
+    pub start_minimized_to_tray: bool,
+    /// When true, pins the Settings window above other windows via Win32 HWND_TOPMOST.
+    pub always_on_top: bool,
+    /// When true, remembers the Settings window's size and position across sessions.
+    pub remember_window_bounds: bool,
+    /// Last saved Settings window bounds (omitted from JSON until user moves or resizes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<SavedWindowBounds>,
     pub log_enabled: bool,
     #[serde(rename = "maxLogSizeKB")]
     pub max_log_size_kb: u32,
@@ -204,6 +233,12 @@ impl Default for AppConfig {
             recheck_minimize_cooldown_seconds: 60,
             audio_peak_threshold: 0.001,
             show_tray_icon: true,
+            close_to_quit: false,
+            minimize_to_tray: false,
+            start_minimized_to_tray: false,
+            always_on_top: false,
+            remember_window_bounds: true,
+            window_bounds: None,
             log_enabled: false,
             max_log_size_kb: 512,
             update_channel: UpdateChannel::Stable,
@@ -311,12 +346,20 @@ impl AppConfig {
             self.audio_peak_threshold = 0.001;
         }
         self.max_log_size_kb = self.max_log_size_kb.clamp(32, 16_384);
+        if let Some(bounds) = self.window_bounds
+            && (bounds.width < 200
+                || bounds.height < 200
+                || bounds.width > 16_384
+                || bounds.height > 16_384)
+        {
+            self.window_bounds = None;
+        }
         self.presets_initialized = true;
     }
 
     /// Resets ONLY application settings (timers, exemption toggles, audio sensitivity, tray icon,
-    /// and debug logging) to defaults. Preserves all app rules, category tags, filters, and presets,
-    /// and never resurrects deleted presets.
+    /// window behavior, and debug logging) to defaults. Preserves all app rules, category tags,
+    /// filters, and presets, and never resurrects deleted presets.
     pub fn reset_settings_only(&mut self) {
         let def = Self::default();
         self.idle_timeout_seconds = def.idle_timeout_seconds;
@@ -324,6 +367,12 @@ impl AppConfig {
         self.recheck_minimize_cooldown_seconds = def.recheck_minimize_cooldown_seconds;
         self.audio_peak_threshold = def.audio_peak_threshold;
         self.show_tray_icon = def.show_tray_icon;
+        self.close_to_quit = def.close_to_quit;
+        self.minimize_to_tray = def.minimize_to_tray;
+        self.start_minimized_to_tray = def.start_minimized_to_tray;
+        self.always_on_top = def.always_on_top;
+        self.remember_window_bounds = def.remember_window_bounds;
+        self.window_bounds = def.window_bounds;
         self.log_enabled = def.log_enabled;
         self.max_log_size_kb = def.max_log_size_kb;
         self.update_channel = def.update_channel;
@@ -514,12 +563,18 @@ struct PendingWrite {
     notify_profile: Option<RuntimeProfile>,
 }
 
+struct WriterState {
+    pending: Option<PendingWrite>,
+    in_flight: bool,
+    shutdown: bool,
+}
+
 struct WriterShared {
-    pending: Mutex<Option<PendingWrite>>,
-    shutdown: Mutex<bool>,
+    state: Mutex<WriterState>,
     last_error: Mutex<Option<String>>,
     completed_writes: AtomicU64,
     cv: Condvar,
+    done_cv: Condvar,
 }
 
 /// Single serialized background persistence worker with latest-revision coalescing.
@@ -533,11 +588,15 @@ pub struct ConfigWriter {
 impl ConfigWriter {
     pub fn spawn() -> Self {
         let shared = Arc::new(WriterShared {
-            pending: Mutex::new(None),
-            shutdown: Mutex::new(false),
+            state: Mutex::new(WriterState {
+                pending: None,
+                in_flight: false,
+                shutdown: false,
+            }),
             last_error: Mutex::new(None),
             completed_writes: AtomicU64::new(0),
             cv: Condvar::new(),
+            done_cv: Condvar::new(),
         });
         let worker_shared = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
@@ -546,15 +605,12 @@ impl ConfigWriter {
                 loop {
                     let next = {
                         let mut guard = worker_shared
-                            .pending
+                            .state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        while guard.is_none() {
-                            if *worker_shared
-                                .shutdown
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                            {
+                        while guard.pending.is_none() {
+                            if guard.shutdown {
+                                worker_shared.done_cv.notify_all();
                                 return;
                             }
                             guard = worker_shared
@@ -562,7 +618,8 @@ impl ConfigWriter {
                                 .wait(guard)
                                 .unwrap_or_else(|e| e.into_inner());
                         }
-                        guard.take()
+                        guard.in_flight = true;
+                        guard.pending.take()
                     };
 
                     if let Some(job) = next {
@@ -586,6 +643,15 @@ impl ConfigWriter {
                             }
                         }
                     }
+
+                    let mut guard = worker_shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.in_flight = false;
+                    if guard.pending.is_none() {
+                        worker_shared.done_cv.notify_all();
+                    }
                 }
             });
         Self { shared }
@@ -597,14 +663,13 @@ impl ConfigWriter {
         path: PathBuf,
         notify_profile: Option<RuntimeProfile>,
     ) {
-        if let Ok(mut guard) = self.shared.pending.lock() {
-            *guard = Some(PendingWrite {
-                config,
-                path,
-                notify_profile,
-            });
-            self.shared.cv.notify_one();
-        }
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some(PendingWrite {
+            config,
+            path,
+            notify_profile,
+        });
+        self.shared.cv.notify_one();
     }
 
     pub fn take_last_error(&self) -> Option<String> {
@@ -620,10 +685,35 @@ impl ConfigWriter {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut s) = self.shared.shutdown.lock() {
-            *s = true;
-        }
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
         self.shared.cv.notify_all();
+    }
+
+    /// Signals shutdown and waits up to `timeout` for any queued or in-flight config write to
+    /// finish so closing the Settings window immediately after a change never drops persistence.
+    pub fn flush_and_shutdown(&self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        self.shared.cv.notify_all();
+        while guard.pending.is_some() || guard.in_flight {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = self
+                .shared
+                .done_cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
     }
 }
 
@@ -903,5 +993,87 @@ mod tests {
         assert!(cfg.delete_preset(&id));
         assert_eq!(cfg.presets.len(), 1);
         assert!(cfg.active_preset_id.is_none());
+    }
+
+    #[test]
+    fn window_and_tray_defaults_roundtrip_normalize_and_reset() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.close_to_quit);
+        assert!(!cfg.minimize_to_tray);
+        assert!(!cfg.start_minimized_to_tray);
+        assert!(!cfg.always_on_top);
+        assert!(cfg.remember_window_bounds);
+        assert!(cfg.window_bounds.is_none());
+
+        // None window_bounds is omitted cleanly from serialized JSON.
+        let default_json = serde_json::to_string_pretty(&cfg).expect("serialize default");
+        assert!(!default_json.contains("windowBounds"));
+
+        // Degenerate bounds are cleared by normalize().
+        cfg.window_bounds = Some(SavedWindowBounds {
+            x: 100,
+            y: 100,
+            width: 50,
+            height: 50,
+            maximized: false,
+        });
+        cfg.normalize();
+        assert!(cfg.window_bounds.is_none());
+
+        // Valid bounds round-trip cleanly and reset_settings_only restores defaults.
+        cfg.close_to_quit = true;
+        cfg.minimize_to_tray = true;
+        cfg.start_minimized_to_tray = true;
+        cfg.always_on_top = true;
+        cfg.remember_window_bounds = false;
+        cfg.window_bounds = Some(SavedWindowBounds {
+            x: -1400,
+            y: 120,
+            width: 1120,
+            height: 760,
+            maximized: true,
+        });
+
+        let json = serde_json::to_string_pretty(&cfg).expect("serialize custom");
+        let reloaded: AppConfig = serde_json::from_str(&json).expect("deserialize custom");
+        assert_eq!(reloaded, cfg);
+
+        cfg.reset_settings_only();
+        assert!(!cfg.close_to_quit);
+        assert!(!cfg.minimize_to_tray);
+        assert!(!cfg.start_minimized_to_tray);
+        assert!(!cfg.always_on_top);
+        assert!(cfg.remember_window_bounds);
+        assert!(cfg.window_bounds.is_none());
+    }
+
+    #[test]
+    fn flush_and_shutdown_completes_queued_write_before_returning() {
+        let dir = std::env::temp_dir().join(format!(
+            "oledprotect_flush_test_{}_{}",
+            std::process::id(),
+            ipc::now_unix_ms()
+        ));
+        let path = dir.join("config.json");
+        let writer = ConfigWriter::spawn();
+
+        let cfg = AppConfig {
+            always_on_top: true,
+            window_bounds: Some(SavedWindowBounds {
+                x: 240,
+                y: 160,
+                width: 1080,
+                height: 740,
+                maximized: false,
+            }),
+            ..AppConfig::default()
+        };
+        writer.enqueue(cfg.clone(), path.clone(), None);
+        writer.flush_and_shutdown(Duration::from_secs(2));
+
+        let loaded = AppConfig::load_from_file(&path).expect("flushed config must exist");
+        assert!(loaded.always_on_top);
+        assert_eq!(loaded.window_bounds, cfg.window_bounds);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

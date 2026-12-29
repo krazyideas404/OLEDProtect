@@ -1213,6 +1213,11 @@ mod win_tray {
             false
         };
 
+        let initial_open_ui = open_ui_on_start
+            && !crate::config::AppConfig::load_from_file(&profile.config_path)
+                .map(|cfg| cfg.start_minimized_to_tray)
+                .unwrap_or(false);
+
         TRAY_STATE.with(|cell| {
             *cell.borrow_mut() = Some(TrayState {
                 profile: profile.clone(),
@@ -1230,7 +1235,7 @@ mod win_tray {
                 no_tray,
                 tray_icon_added,
                 tray_retry_count: 0,
-                last_settings_open: if open_ui_on_start {
+                last_settings_open: if initial_open_ui {
                     Some(Instant::now())
                 } else {
                     None
@@ -1268,8 +1273,9 @@ mod win_tray {
         }
 
         // On interactive launch (Start Menu / double-click EXE), open the Settings window right
-        // away so the app doesn't vanish silently into the Windows 11 tray overflow.
-        if open_ui_on_start {
+        // away unless the user opted into `start_minimized_to_tray` (in which case launching a
+        // second time while already running still opens/focuses Settings).
+        if initial_open_ui {
             launch_settings_off_thread(profile.clone(), false);
         }
 
