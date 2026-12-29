@@ -996,7 +996,7 @@ mod transport {
             if !self.0.is_null() {
                 // SAFETY: `self.0` is a live WinHTTP session/connect/request handle owned by self.
                 unsafe {
-                    let _ = WinHttpCloseHandle(self.0.cast_const());
+                    let _ = WinHttpCloseHandle(self.0);
                 }
             }
         }
