@@ -147,10 +147,24 @@ jobs:
           IS_TAG=false
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             IS_TAG=true
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            echo "OLEDPROTECT_BUILD_VERSION=${TAG_VER}" >> "$GITHUB_ENV"
+            echo "Resolved tag build version: v${TAG_VER}"
           fi
 
           if [ -n "${OLEDPROTECT_RELEASE_SIGNING_KEY:-}" ]; then
-            PUBKEY="$(cargo run --release -p oledprotect-core --example release_sign -- pubkey)"
+            PUB_LOG="${RUNNER_TEMP}/release-sign-pubkey.log"
+            set +e
+            PUBKEY="$(cargo run --release -p oledprotect-core --example release_sign -- pubkey 2>"$PUB_LOG")"
+            CODE=$?
+            set -e
+            cat "$PUB_LOG"
+            if [ "$CODE" -ne 0 ]; then
+              TAIL_PUB="$(tail -n 20 "$PUB_LOG" | tr '\r\n' '  ')"
+              echo "::error::release_sign pubkey failed (exit $CODE): $TAIL_PUB"
+              exit "$CODE"
+            fi
+            PUBKEY="$(printf '%s' "$PUBKEY" | tr -d '\r\n')"
             echo "OLEDPROTECT_RELEASE_PUBKEY_HEX=${PUBKEY}" >> "$GITHUB_ENV"
             echo "Pinned Ed25519 release public key derived (${PUBKEY:0:12}...)."
           elif [ "$IS_TAG" = "true" ]; then
@@ -267,13 +281,23 @@ jobs:
 
           if [ -n "${OLEDPROTECT_RELEASE_SIGNING_KEY:-}" ]; then
             PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            SIGN_LOG="${RUNNER_TEMP}/release-sign-manifest.log"
+            set +e
             cargo run --release -p oledprotect-core --example release_sign -- sign \
               --version "$REL_VER" \
               --channel "$REL_CHANNEL" \
               --setup dist/OLEDProtect-Setup.exe \
               --portable dist/OLEDProtect-Portable.exe \
               --out-dir dist \
-              --published-at "$PUBLISHED_AT"
+              --published-at "$PUBLISHED_AT" >"$SIGN_LOG" 2>&1
+            CODE=$?
+            set -e
+            cat "$SIGN_LOG"
+            if [ "$CODE" -ne 0 ]; then
+              TAIL_SIGN="$(tail -n 20 "$SIGN_LOG" | tr '\r\n' '  ')"
+              echo "::error::release_sign sign failed (exit $CODE): $TAIL_SIGN"
+              exit "$CODE"
+            fi
           fi
 
           ls -lh dist/
