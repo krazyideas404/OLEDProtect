@@ -36,17 +36,25 @@ fn main() -> ExitCode {
     installer::prune_stale_temp_cleanup_helpers();
 
     let has_install = has_flag(&args, "--install");
+    let has_update = has_flag(&args, "--update");
     let has_uninstall = has_flag(&args, "--uninstall");
     let is_quiet = has_flag(&args, "--quiet");
 
-    // 2. Headless CLI install (ZERO GPUI init)
-    if has_install {
-        platform::attach_parent_console();
+    // 2. Headless CLI install or in-app --update (ZERO GPUI init)
+    if has_install || has_update {
+        if !is_quiet {
+            platform::attach_parent_console();
+        }
         if !HAS_EMBEDDED_PAYLOAD && EMBEDDED_APP_EXE.is_empty() {
             eprintln!(
                 "OLEDProtect-Setup: no embedded OLEDProtect.exe payload in this development build."
             );
             return ExitCode::FAILURE;
+        }
+
+        if let Some(wait_pid) = flag_value(&args, "--wait-pid").and_then(|v| v.parse::<u32>().ok())
+        {
+            oledprotect_core::updater::wait_for_pid_exit(wait_pid, 15_000);
         }
 
         let install_dir = flag_value(&args, "--install-dir")
@@ -56,14 +64,29 @@ fn main() -> ExitCode {
             .map(PathBuf::from)
             .unwrap_or_else(default_data_dir);
 
+        let enable_startup = if has_update {
+            installer::is_startup_enabled()
+        } else {
+            !has_flag(&args, "--no-start")
+        };
+        let enable_taskbar_autohide = if has_update {
+            false
+        } else {
+            !has_flag(&args, "--skip-taskbar")
+        };
+        let cleanup_staging_dir = flag_value(&args, "--cleanup-staging").map(PathBuf::from);
+        let reopen_settings_after_install = has_flag(&args, "--reopen-settings");
+
         let opts = InstallOptions {
             install_dir,
             data_dir,
-            enable_startup: !has_flag(&args, "--no-start"),
-            enable_taskbar_autohide: !has_flag(&args, "--skip-taskbar"),
+            enable_startup,
+            enable_taskbar_autohide,
             create_start_menu: true,
             launch_after_install: !has_flag(&args, "--no-start"),
-            clean_install: has_flag(&args, "--clean"),
+            reopen_settings_after_install,
+            cleanup_staging_dir,
+            clean_install: !has_update && has_flag(&args, "--clean"),
             initial_idle_timeout_secs: None,
         };
 

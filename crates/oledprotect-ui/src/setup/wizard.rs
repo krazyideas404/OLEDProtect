@@ -333,6 +333,8 @@ impl SetupWizard {
                 true
             },
             launch_after_install: true,
+            reopen_settings_after_install: false,
+            cleanup_staging_dir: None,
             clean_install: use_custom && self.clean_install,
             initial_idle_timeout_secs: if use_custom {
                 Some(IDLE_PRESET_SECONDS[self.idle_preset_idx])

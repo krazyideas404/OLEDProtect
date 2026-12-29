@@ -21,12 +21,17 @@ use oledprotect_core::platform;
 use oledprotect_core::profile::RuntimeProfile;
 
 /// Launches the Pure `#000000` OLED Settings window for the resolved runtime profile.
-///
-/// Acquires the per-profile single-instance guard first (focusing the existing Settings window if
-/// already open). Does NOT start Raw Input synchronously on the main thread; `OLEDProtectShell`
-/// reads lock-free shared memory first and lazily starts Raw Input off-thread only when the daemon
-/// is disconnected.
 pub fn launch_settings_window(profile: RuntimeProfile) {
+    launch_settings_window_with_options(profile, false, false);
+}
+
+/// Launches the Pure `#000000` OLED Settings window with optional startup flags
+/// (e.g. opening directly to the Settings/Updates drawer or displaying a post-update toast).
+pub fn launch_settings_window_with_options(
+    profile: RuntimeProfile,
+    open_updates_drawer: bool,
+    show_updated_toast: bool,
+) {
     let Some(_guard) = platform::acquire_settings_instance_guard(&profile) else {
         return;
     };
@@ -64,7 +69,17 @@ pub fn launch_settings_window(profile: RuntimeProfile) {
                 app_id: Some(app_id.clone()),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| OLEDProtectShell::new(prof, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| {
+                    OLEDProtectShell::new_with_options(
+                        prof,
+                        open_updates_drawer,
+                        show_updated_toast,
+                        window,
+                        cx,
+                    )
+                })
+            },
         )
         .detach_and_log_err(cx);
 

@@ -14,12 +14,21 @@ use oledprotect_core::engine::MonitorEngine;
 use oledprotect_core::platform;
 use oledprotect_core::profile::{AppMode, RuntimeProfile};
 use oledprotect_core::tray;
+use oledprotect_core::updater;
 use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    let mut apply_portable_update = false;
+    let mut update_target: Option<PathBuf> = None;
+    let mut wait_pid: u32 = 0;
+    let mut reopen_settings = false;
+    let mut cleanup_old_files: Vec<PathBuf> = Vec::new();
+
     let mut open_settings = false;
+    let mut open_updates = false;
+    let mut show_updated_toast = false;
     let mut debug_cli = false;
     let mut dry_run = false;
     let mut no_tray = false;
@@ -28,7 +37,26 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--apply-portable-update" => apply_portable_update = true,
+            "--target" if i + 1 < args.len() => {
+                i += 1;
+                update_target = Some(PathBuf::from(&args[i]));
+            }
+            "--wait-pid" if i + 1 < args.len() => {
+                i += 1;
+                wait_pid = args[i].parse::<u32>().unwrap_or(0);
+            }
+            "--reopen-settings" => reopen_settings = true,
+            "--cleanup-old-portable" if i + 1 < args.len() => {
+                i += 1;
+                cleanup_old_files.push(PathBuf::from(&args[i]));
+            }
             "--settings" => open_settings = true,
+            "--open-updates" => {
+                open_settings = true;
+                open_updates = true;
+            }
+            "--updated" => show_updated_toast = true,
             "--debug" => debug_cli = true,
             "--dry-run" => dry_run = true,
             "--no-tray" => no_tray = true,
@@ -41,6 +69,23 @@ fn main() {
         i += 1;
     }
 
+    // Headless zero-GPUI Portable atomic self-swap (zero registry/AppData writes).
+    if apply_portable_update {
+        if let Some(target) = update_target {
+            let _ = updater::run_portable_update_helper(&target, wait_pid, reopen_settings);
+        }
+        return;
+    }
+
+    if !cleanup_old_files.is_empty() {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            for p in cleanup_old_files {
+                updater::cleanup_portable_update_file(&p);
+            }
+        });
+    }
+
     let profile = RuntimeProfile::resolve(AppMode::Portable, config_override, debug_cli);
 
     if dry_run {
@@ -51,7 +96,11 @@ fn main() {
     }
 
     if open_settings {
-        oledprotect_ui::launch_settings_window(profile);
+        oledprotect_ui::launch_settings_window_with_options(
+            profile,
+            open_updates,
+            show_updated_toast,
+        );
         return;
     }
 
