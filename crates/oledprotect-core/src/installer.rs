@@ -686,6 +686,9 @@ mod win_installer {
                     .SetPath(&BSTR::from(exe.to_string_lossy().as_ref()))
                     .map_err(|e| format!("Failed to set ExecAction path: {e}"))?;
                 exec_action
+                    .SetArguments(&BSTR::from("--background"))
+                    .map_err(|e| format!("Failed to set ExecAction arguments: {e}"))?;
+                exec_action
                     .SetWorkingDirectory(&BSTR::from(work_dir.to_string_lossy().as_ref()))
                     .map_err(|e| format!("Failed to set ExecAction working directory: {e}"))?;
 
@@ -775,7 +778,7 @@ mod win_installer {
             app_exe,
             "",
             install_dir,
-            "Start OLEDProtect OLED panel protection in the system tray",
+            "Open OLEDProtect OLED panel protection and system tray guard",
         )?;
         create_single_shortcut(
             &menu_dir.join("OLEDProtect Settings.lnk"),
@@ -1462,7 +1465,7 @@ mod win_installer {
         );
         if opts.launch_after_install {
             let mut daemon_cmd = Command::new(&target_exe);
-            daemon_cmd.current_dir(&install_dir);
+            daemon_cmd.current_dir(&install_dir).arg("--background");
             if let Some(ref staging_dir) = opts.cleanup_staging_dir {
                 daemon_cmd.arg("--cleanup-staging").arg(staging_dir);
             }

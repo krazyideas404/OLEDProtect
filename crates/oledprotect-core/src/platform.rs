@@ -218,6 +218,7 @@ mod win_impl {
 
     const JOY_RETURNALL: u32 = 0x0000_00FF;
     const WM_ACTIVATE_MSG: u32 = 0x0006;
+    const WM_CLOSE_MSG: u32 = 0x0010;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const TASKBAR_CURSOR_PADDING_PX: i32 = 14;
     const MAX_REG_BINARY_BYTES: u32 = 64 * 1024;
@@ -642,14 +643,25 @@ mod win_impl {
         Some(InstanceGuard { handle })
     }
 
-    pub fn try_focus_existing_settings_window(
+    pub fn is_named_window_present(class_name: &str) -> bool {
+        let wide = to_wide(class_name);
+        // SAFETY: `wide` is NUL-terminated UTF-16; FindWindowW is non-blocking and read-only.
+        unsafe {
+            FindWindowW(PCWSTR(wide.as_ptr()), PCWSTR::null())
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false)
+        }
+    }
+
+    fn find_existing_settings_windows(
         window_title: &str,
         expected_process_stem: &str,
-    ) -> bool {
+    ) -> Vec<HWND> {
         struct SearchCtx<'a> {
             title: &'a str,
             expected_stem: &'a str,
-            found: HWND,
+            my_pid: u32,
+            found: Vec<HWND>,
         }
 
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -662,6 +674,9 @@ mod win_impl {
                 }
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == 0 || pid == ctx.my_pid {
+                    return BOOL(1);
+                }
                 let proc_name = get_process_name_safe(pid);
                 if !proc_name.eq_ignore_ascii_case(ctx.expected_stem) {
                     return BOOL(1);
@@ -669,12 +684,12 @@ mod win_impl {
                 let cls = get_window_class(hwnd);
                 if cls.eq_ignore_ascii_case("CabinetWClass")
                     || cls.eq_ignore_ascii_case("ExploreWClass")
+                    || is_shell_class(&cls)
                 {
                     return BOOL(1);
                 }
-                if get_window_title(hwnd) == ctx.title {
-                    ctx.found = hwnd;
-                    return BOOL(0);
+                if get_window_title(hwnd) == ctx.title || cls.starts_with("Zed") {
+                    ctx.found.push(hwnd);
                 }
             }
             BOOL(1)
@@ -683,25 +698,54 @@ mod win_impl {
         let mut ctx = SearchCtx {
             title: window_title,
             expected_stem: expected_process_stem,
-            found: HWND::default(),
+            my_pid: std::process::id(),
+            found: Vec::new(),
         };
 
-        // SAFETY: `ctx` lives on the stack for the entire synchronous EnumWindows call;
-        // ShowWindowAsync and PostMessageW are strictly non-blocking cross-process calls.
+        // SAFETY: `ctx` lives on the stack for the entire synchronous EnumWindows call.
         unsafe {
             let _ = EnumWindows(
                 Some(enum_cb),
                 LPARAM((&mut ctx as *mut SearchCtx<'_>) as isize),
             );
-            if !ctx.found.0.is_null() {
-                if IsIconic(ctx.found).as_bool() {
-                    let _ = ShowWindowAsync(ctx.found, SW_RESTORE);
-                }
-                let _ = PostMessageW(Some(ctx.found), WM_OP_FOCUS_SETTINGS, WPARAM(0), LPARAM(0));
-                return SetForegroundWindow(ctx.found).as_bool();
+        }
+        ctx.found
+    }
+
+    pub fn try_focus_existing_settings_window(
+        window_title: &str,
+        expected_process_stem: &str,
+    ) -> bool {
+        let windows = find_existing_settings_windows(window_title, expected_process_stem);
+        let Some(&hwnd) = windows.first() else {
+            return false;
+        };
+        // SAFETY: `hwnd` is a verified visible Settings window owned by the same app profile;
+        // ShowWindowAsync, PostMessageW, and SetForegroundWindow are non-blocking.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            let _ = PostMessageW(Some(hwnd), WM_OP_FOCUS_SETTINGS, WPARAM(0), LPARAM(0));
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
+    /// Gracefully closes any open GPUI Settings window belonging to this runtime profile by
+    /// posting `WM_CLOSE` (allowing GPUI to run `on_window_closed`, flush config, and exit cleanly).
+    pub fn close_existing_settings_window(window_title: &str, expected_process_stem: &str) -> bool {
+        let windows = find_existing_settings_windows(window_title, expected_process_stem);
+        if windows.is_empty() {
+            return false;
+        }
+        for hwnd in windows {
+            // SAFETY: Non-blocking WM_CLOSE to verified Settings window owned by our profile.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE_MSG, WPARAM(0), LPARAM(0));
             }
         }
-        false
+        true
     }
 
     pub fn acquire_settings_instance_guard(profile: &RuntimeProfile) -> Option<InstanceGuard> {
@@ -2578,7 +2622,13 @@ mod win_impl {
     pub fn acquire_single_instance_guard(_: &str) -> Option<InstanceGuard> {
         Some(InstanceGuard)
     }
+    pub fn is_named_window_present(_: &str) -> bool {
+        false
+    }
     pub fn try_focus_existing_settings_window(_: &str, _: &str) -> bool {
+        false
+    }
+    pub fn close_existing_settings_window(_: &str, _: &str) -> bool {
         false
     }
     pub fn acquire_settings_instance_guard(_: &RuntimeProfile) -> Option<InstanceGuard> {
