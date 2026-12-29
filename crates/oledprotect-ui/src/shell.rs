@@ -3048,11 +3048,25 @@ impl OLEDProtectShell {
             .items_center()
             .justify_between()
             .gap(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.bg_row_hover))
             .tooltip(build_tooltip(
                 "Check automatically",
                 "Performs a quiet in-memory check over TLS 1.2/1.3 once per 24 hours. Writes zero files to disk and never restarts without your click.",
                 p,
             ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = !this.config.auto_check_updates;
+                this.commit_config_change(
+                    if next {
+                        "Auto-check updates enabled"
+                    } else {
+                        "Auto-check updates disabled"
+                    },
+                    move |cfg| cfg.auto_check_updates = next,
+                    cx,
+                );
+            }))
             .child(
                 div()
                     .flex()
@@ -3073,28 +3087,7 @@ impl OLEDProtectShell {
                             .child("Quiet 24h check · never auto-restarts"),
                     ),
             )
-            .child(render_toggle_switch(
-                "toggle-auto-check-updates",
-                auto_check,
-                false,
-                palette,
-                "Check automatically",
-                "Check quietly for signed releases once per 24 hours without writing to disk.",
-                Self::on_component_hover,
-                |next, _win, cx| {
-                    Self::with_shell(cx, |this, cx| {
-                        this.commit_config_change(
-                            if next {
-                                "Auto-check updates enabled".to_string()
-                            } else {
-                                "Auto-check updates disabled".to_string()
-                            },
-                            move |cfg| cfg.auto_check_updates = next,
-                            cx,
-                        );
-                    });
-                },
-            ))
+            .child(render_toggle_switch(auto_check, palette))
             .into_any_element();
 
         let status_body: AnyElement = match &self.update_state {
@@ -3254,6 +3247,7 @@ impl OLEDProtectShell {
                             )
                             .child(
                                 div()
+                                    .id("settings-update-ed25519-badge")
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
