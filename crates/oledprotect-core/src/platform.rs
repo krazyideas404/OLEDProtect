@@ -257,8 +257,8 @@ mod win_impl {
     use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
     use windows::Win32::Media::Audio::{
         AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
-        IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-        IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eRender,
+        IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, IMMNotificationClient,
+        IMMNotificationClient_Impl, MMDeviceEnumerator, eRender,
     };
     use windows::Win32::Media::Multimedia::{JOYINFOEX, joyGetNumDevs, joyGetPosEx};
     use windows::Win32::System::Com::{
@@ -2058,7 +2058,10 @@ mod win_impl {
             let dirty = Arc::new(AtomicBool::new(true));
             let mut enumerator: Option<IMMDeviceEnumerator> = None;
             let mut notify_client: Option<IMMNotificationClient> = None;
-            let mut cached_devices: Vec<IMMDevice> = Vec::new();
+            // Cache IAudioSessionManager2 handles per endpoint so we never repeatedly call
+            // IMMDevice::Activate on every probe (avoiding RPC/COM churn into audiosrv/audiodg
+            // that can cause crackle on low-latency USB DACs and Discord voice streams).
+            let mut cached_managers: Vec<IAudioSessionManager2> = Vec::new();
 
             while let Ok(reply_tx) = rx.recv() {
                 if enumerator.is_none()
@@ -2081,13 +2084,16 @@ mod win_impl {
                 let mut sessions = Vec::new();
                 if let Some(ref en) = enumerator {
                     if dirty.swap(false, Ordering::AcqRel) {
-                        cached_devices.clear();
+                        cached_managers.clear();
                         match en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
                             Ok(coll) => {
                                 let count = coll.GetCount().unwrap_or(0);
                                 for d in 0..count {
-                                    if let Ok(dev) = coll.Item(d) {
-                                        cached_devices.push(dev);
+                                    if let Ok(dev) = coll.Item(d)
+                                        && let Ok(mgr) =
+                                            dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+                                    {
+                                        cached_managers.push(mgr);
                                     }
                                 }
                             }
@@ -2106,12 +2112,7 @@ mod win_impl {
                     }
 
                     let mut endpoint_error = false;
-                    for device in &cached_devices {
-                        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-                        else {
-                            endpoint_error = true;
-                            continue;
-                        };
+                    for mgr in &cached_managers {
                         let Ok(session_enum) = mgr.GetSessionEnumerator() else {
                             endpoint_error = true;
                             continue;
@@ -2152,7 +2153,7 @@ mod win_impl {
                 let _ = reply_tx.try_send(sessions);
             }
 
-            cached_devices.clear();
+            cached_managers.clear();
             if let (Some(en), Some(client)) = (enumerator.take(), notify_client.take()) {
                 let _ = en.UnregisterEndpointNotificationCallback(&client);
             }

@@ -139,17 +139,11 @@ pub fn render_diagnostics_page(
     );
 
     // ── 2. Clean Status Hero Panel (Zero extra explanation under Guarding) ──
-    let idle = shell.smooth_idle_secs();
-    let timeout_u = shell.config.idle_timeout_seconds.max(10);
-    let timeout_f = f64::from(timeout_u);
+    let gp = shell.guard_progress();
     let is_paused = shell.local_paused;
     let is_exempt = !is_paused && shell.telemetry.report.exempt;
     let paused_or_exempt = is_paused || is_exempt;
-    let ratio = if is_paused {
-        0.0
-    } else {
-        (idle / timeout_f).clamp(0.0, 1.0) as f32
-    };
+    let ratio = if is_paused { 0.0 } else { gp.ratio };
     let pulse_phase = shell.live_pulse_phase();
 
     let audio_entries: Vec<(String, String)> = if daemon_connected {
@@ -192,6 +186,14 @@ pub fn render_diagnostics_page(
                 Some(first),
                 p.warning,
                 p.warning,
+            )
+        } else if gp.in_buffer {
+            (
+                "ACTIVITY BUFFER",
+                "Buffer",
+                None,
+                p.live_accent,
+                p.text_primary,
             )
         } else {
             // Minimalist: zero unnecessary explanation text under Guarding.
@@ -328,14 +330,14 @@ pub fn render_diagnostics_page(
                                         .text_xl()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
-                                        .child(format_mm_ss(idle as u32)),
+                                        .child(format_mm_ss(gp.elapsed_secs)),
                                 )
                                 .child(
                                     div()
                                         .font_family(tokens::FONT_MONO)
                                         .text_xs()
                                         .text_color(p.text_tertiary)
-                                        .child(format!("/ {}", format_mm_ss(timeout_u))),
+                                        .child(format!("/ {}", format_mm_ss(gp.target_secs))),
                                 ),
                         ),
                 )
@@ -419,7 +421,7 @@ pub fn render_diagnostics_page(
                         .gap(px(4.0))
                         .tooltip(build_tooltip(
                             "Active audio",
-                            "Active Windows audio sessions currently playing sound.",
+                            "Audio interfaces are only checked once the idle timer completes (zero continuous background polling).",
                             p,
                         ))
                         .child(

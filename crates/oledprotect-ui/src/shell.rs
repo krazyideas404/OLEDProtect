@@ -29,7 +29,8 @@ use oledprotect_core::config::{
     AppConfig, ConfigWriter, SavedWindowBounds, UpdateChannel, clean_process_name,
 };
 use oledprotect_core::engine::{
-    evaluate_activity_from_daemon, evaluate_activity_with_config, minimize_all_apps_with_config,
+    evaluate_activity_from_daemon, evaluate_activity_with_config, evaluate_activity_without_audio,
+    minimize_all_apps_with_config,
 };
 use oledprotect_core::installer;
 use oledprotect_core::ipc::{
@@ -58,6 +59,14 @@ static TELEMETRY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct ShellHandle(WeakEntity<OLEDProtectShell>);
 impl Global for ShellHandle {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GuardProgress {
+    pub in_buffer: bool,
+    pub elapsed_secs: u32,
+    pub target_secs: u32,
+    pub ratio: f32,
+}
 
 struct StartupInitBatch {
     is_installed: bool,
@@ -267,6 +276,8 @@ pub struct OLEDProtectShell {
 
     // Sliders
     pub idle_slider_bounds: SliderTrackBounds,
+    pub buffer_slider_bounds: SliderTrackBounds,
+    pub idle_tb_slider_bounds: SliderTrackBounds,
     pub poll_slider_bounds: SliderTrackBounds,
     pub cooldown_slider_bounds: SliderTrackBounds,
     slider_drag_snapshot: Option<AppConfig>,
@@ -437,9 +448,13 @@ impl OLEDProtectShell {
                     if let Some(err) = view.config_writer.take_last_error() {
                         view.show_status_toast(format!("Save error: {err}"), cx);
                     }
-                    (view.profile.clone(), view.config.clone())
+                    (
+                        view.profile.clone(),
+                        view.config.clone(),
+                        view.active_tab == TabId::LiveActivity,
+                    )
                 });
-                let Ok((prof, cfg_snapshot)) = inputs else {
+                let Ok((prof, cfg_snapshot, allow_local_audio)) = inputs else {
                     break;
                 };
 
@@ -465,7 +480,10 @@ impl OLEDProtectShell {
                         } else {
                             None
                         };
-                        (collect_telemetry_snapshot(&prof, &cfg_snapshot), bounds)
+                        (
+                            collect_telemetry_snapshot(&prof, &cfg_snapshot, allow_local_audio),
+                            bounds,
+                        )
                     })
                     .await;
 
@@ -536,6 +554,8 @@ impl OLEDProtectShell {
             expand_adv_signals: false,
             expanded_filters: [false; 5],
             idle_slider_bounds: new_slider_track_bounds(),
+            buffer_slider_bounds: new_slider_track_bounds(),
+            idle_tb_slider_bounds: new_slider_track_bounds(),
             poll_slider_bounds: new_slider_track_bounds(),
             cooldown_slider_bounds: new_slider_track_bounds(),
             slider_drag_snapshot: None,
@@ -913,11 +933,44 @@ impl OLEDProtectShell {
         self.telemetry.idle_secs
     }
 
+    /// Total idle seconds across the quiet activity buffer plus the guarding countdown.
+    fn total_idle_window_secs(&self) -> f64 {
+        f64::from(
+            self.config
+                .activity_buffer_seconds
+                .saturating_add(self.config.idle_timeout_seconds.max(10)),
+        )
+    }
+
     /// Smoothly interpolated idle seconds (30 Hz) between 5-second daemon pings so the Guarding
     /// progress bar and `MM:SS` readout glide seamlessly and snap cleanly on genuine user input.
     pub fn smooth_idle_secs(&self) -> f64 {
-        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        let max_secs = self.total_idle_window_secs();
         self.idle_clock.current_secs(max_secs, Instant::now())
+    }
+
+    /// Splits the smooth idle clock into either the quiet Activity Buffer phase or the active
+    /// Guarding countdown phase (`00:00 / timeout`).
+    pub fn guard_progress(&self) -> GuardProgress {
+        let idle = self.smooth_idle_secs();
+        let buffer_u = self.config.activity_buffer_seconds;
+        let timeout_u = self.config.idle_timeout_seconds.max(10);
+        if buffer_u > 0 && idle < f64::from(buffer_u) {
+            GuardProgress {
+                in_buffer: true,
+                elapsed_secs: idle.floor() as u32,
+                target_secs: buffer_u,
+                ratio: (idle / f64::from(buffer_u)).clamp(0.0, 1.0) as f32,
+            }
+        } else {
+            let countdown = (idle - f64::from(buffer_u)).clamp(0.0, f64::from(timeout_u));
+            GuardProgress {
+                in_buffer: false,
+                elapsed_secs: countdown.floor() as u32,
+                target_secs: timeout_u,
+                ratio: (countdown / f64::from(timeout_u)).clamp(0.0, 1.0) as f32,
+            }
+        }
     }
 
     /// Normalized `[0.0, 1.0)` phase for the 2-second Android Live Activities cobalt pulse ring.
@@ -962,7 +1015,7 @@ impl OLEDProtectShell {
         self.telemetry = snap;
 
         let now = Instant::now();
-        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        let max_secs = self.total_idle_window_secs();
         let frozen = self.local_paused || self.telemetry.report.exempt;
 
         if self.telemetry.daemon_connected
@@ -1170,7 +1223,7 @@ impl OLEDProtectShell {
             .unwrap_or(0);
         self.pending_pause_guard = Some((current_epoch, Instant::now()));
         self.local_paused = next_paused;
-        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        let max_secs = self.total_idle_window_secs();
         self.idle_clock.set_frozen(
             next_paused || self.telemetry.report.exempt,
             max_secs,
@@ -1387,7 +1440,7 @@ impl OLEDProtectShell {
                         }
                     }
                     let _reset = ResetGuard;
-                    collect_telemetry_snapshot(&prof, &cfg)
+                    collect_telemetry_snapshot(&prof, &cfg, true)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -4569,17 +4622,11 @@ impl OLEDProtectShell {
     // -------------------------------------------------------------------------
     fn render_floating_dock(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let p = *palette;
-        let idle = self.smooth_idle_secs();
-        let timeout_u = self.config.idle_timeout_seconds.max(10);
-        let timeout_f = f64::from(timeout_u);
+        let gp = self.guard_progress();
         let is_paused = self.local_paused;
         let is_exempt = !is_paused && self.telemetry.report.exempt;
         let paused_or_exempt = is_paused || is_exempt;
-        let ratio = if is_paused {
-            0.0
-        } else {
-            (idle / timeout_f).clamp(0.0, 1.0) as f32
-        };
+        let ratio = if is_paused { 0.0 } else { gp.ratio };
 
         let (dot_col, state_label, readout) = if is_paused {
             (
@@ -4600,8 +4647,18 @@ impl OLEDProtectShell {
                 format!("Exempt · {reason}"),
                 format!(
                     "{} / {}",
-                    format_mm_ss(idle as u32),
-                    format_mm_ss(timeout_u)
+                    format_mm_ss(gp.elapsed_secs),
+                    format_mm_ss(gp.target_secs)
+                ),
+            )
+        } else if gp.in_buffer {
+            (
+                p.live_accent,
+                "Buffer".to_string(),
+                format!(
+                    "{} / {}",
+                    format_mm_ss(gp.elapsed_secs),
+                    format_mm_ss(gp.target_secs)
                 ),
             )
         } else {
@@ -4610,8 +4667,8 @@ impl OLEDProtectShell {
                 "Guarding".to_string(),
                 format!(
                     "{} / {}",
-                    format_mm_ss(idle as u32),
-                    format_mm_ss(timeout_u)
+                    format_mm_ss(gp.elapsed_secs),
+                    format_mm_ss(gp.target_secs)
                 ),
             )
         };
@@ -5085,7 +5142,11 @@ fn path_like_to_string(p: impl AsRef<Path>) -> String {
     p.as_ref().to_string_lossy().into_owned()
 }
 
-fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> TelemetrySnapshot {
+fn collect_telemetry_snapshot(
+    profile: &RuntimeProfile,
+    cfg: &AppConfig,
+    allow_local_audio: bool,
+) -> TelemetrySnapshot {
     let daemon_state = ipc::read_runtime_state(profile);
     let daemon_connected = daemon_state
         .as_ref()
@@ -5098,9 +5159,14 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
 
     let (report, taskbar_auto_hide) = if daemon_connected && let Some(ref st) = daemon_state {
         (evaluate_activity_from_daemon(cfg, st), st.taskbar_auto_hide)
-    } else {
+    } else if allow_local_audio {
         (
             evaluate_activity_with_config(cfg),
+            platform::get_taskbar_auto_hide(),
+        )
+    } else {
+        (
+            evaluate_activity_without_audio(cfg),
             platform::get_taskbar_auto_hide(),
         )
     };
