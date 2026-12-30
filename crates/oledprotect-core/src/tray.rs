@@ -34,14 +34,14 @@ mod win_tray {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetSystemMetrics, HICON, ICONINFO, KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-        MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetTimer,
-        TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-        WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
-        WS_OVERLAPPED,
+        DeregisterShellHookWindow, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+        GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, KillTimer, MF_CHECKED,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+        SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+        WM_DEVICECHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::{PCSTR, PCWSTR};
 
@@ -49,11 +49,17 @@ mod win_tray {
     const TRAY_RETRY_TIMER_ID: usize = 2;
     const TRAY_RETRY_INTERVAL_MS: u32 = 500;
     const TRAY_RETRY_MAX_ATTEMPTS: u8 = 5;
+    const FLASH_CHECK_TIMER_ID: usize = 3;
+    const FLASH_CHECK_DELAY_MS: u32 = 1500;
     const TRAY_UID: u32 = 1001;
     const DBT_DEVICEARRIVAL: usize = 0x8000;
     const WM_POWERBROADCAST_MSG: u32 = 0x0218;
     const PBT_APMRESUMESUSPEND: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const HSHELL_WINDOWDESTROYED: usize = 2;
+    const HSHELL_WINDOWACTIVATED: usize = 4;
+    const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
+    const HSHELL_FLASH: usize = 0x8006;
     const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
     const TRAY_CLICK_DEBOUNCE: Duration = Duration::from_millis(450);
 
@@ -70,6 +76,7 @@ mod win_tray {
     const CMD_CHECK_UPDATES: usize = 2010;
 
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static WM_SHELLHOOK: AtomicU32 = AtomicU32::new(0);
     static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -79,6 +86,7 @@ mod win_tray {
         MinimizeNow,
         ReloadConfig,
         ResetControllerBackoff,
+        CheckTaskbarNow,
         Shutdown,
     }
 
@@ -108,6 +116,7 @@ mod win_tray {
         no_tray: bool,
         tray_icon_added: bool,
         tray_retry_count: u8,
+        flash_check_armed: bool,
         last_settings_open: Option<Instant>,
     }
 
@@ -848,6 +857,17 @@ mod win_tray {
                             }
                         }
                     });
+                } else if wparam.0 == FLASH_CHECK_TIMER_ID {
+                    // SAFETY: Cancels our one-shot debounced shell-flash timer on the tray window.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), FLASH_CHECK_TIMER_ID);
+                    }
+                    TRAY_STATE.with(|cell| {
+                        if let Some(ref mut state) = *cell.borrow_mut() {
+                            state.flash_check_armed = false;
+                        }
+                    });
+                    send_engine_cmd(EngineCmd::CheckTaskbarNow);
                 }
                 LRESULT(0)
             }
@@ -895,6 +915,11 @@ mod win_tray {
             }
             WM_DESTROY => {
                 cancel_tray_retry_timer(hwnd);
+                // SAFETY: Cleans up the debounced flash timer and shell-hook registration on destroy.
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), FLASH_CHECK_TIMER_ID);
+                    let _ = DeregisterShellHookWindow(hwnd);
+                }
                 remove_tray_icon(hwnd);
                 close_settings_for_current_profile();
                 send_engine_cmd(EngineCmd::Shutdown);
@@ -906,6 +931,42 @@ mod win_tray {
                 LRESULT(0)
             }
             _ => {
+                let shellhook_msg = WM_SHELLHOOK.load(Ordering::Acquire);
+                if shellhook_msg != 0 && msg == shellhook_msg {
+                    match wparam.0 {
+                        HSHELL_FLASH => {
+                            platform::record_flashing_hwnd(lparam.0);
+                            let should_arm = TRAY_STATE.with(|cell| {
+                                if let Some(ref mut state) = *cell.borrow_mut()
+                                    && !state.flash_check_armed
+                                {
+                                    state.flash_check_armed = true;
+                                    return true;
+                                }
+                                false
+                            });
+                            if should_arm {
+                                // SAFETY: Arms a 1.5s one-shot timer so Explorer latches the flash
+                                // before our engine worker clears it cleanly if idle-protected.
+                                unsafe {
+                                    let _ = SetTimer(
+                                        Some(hwnd),
+                                        FLASH_CHECK_TIMER_ID,
+                                        FLASH_CHECK_DELAY_MS,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        HSHELL_WINDOWACTIVATED
+                        | HSHELL_RUDEAPPACTIVATED
+                        | HSHELL_WINDOWDESTROYED => {
+                            platform::clear_flashing_hwnd(lparam.0);
+                        }
+                        _ => {}
+                    }
+                    return LRESULT(0);
+                }
                 let taskbar_msg = WM_TASKBAR_CREATED.load(Ordering::Acquire);
                 if taskbar_msg != 0 && msg == taskbar_msg {
                     TRAY_STATE.with(|cell| {
@@ -1067,6 +1128,9 @@ mod win_tray {
                 Ok(EngineCmd::ResetControllerBackoff) => {
                     engine.reset_controller_backoff();
                 }
+                Ok(EngineCmd::CheckTaskbarNow) => {
+                    engine.handle_shell_flash_check();
+                }
                 Ok(EngineCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     engine.log("INFO Daemon shutting down cleanly.");
                     break;
@@ -1130,13 +1194,18 @@ mod win_tray {
         // 2. Start dedicated Raw Input idle tracker thread.
         platform::start_real_input_tracker(profile.raw_input_wnd_class());
 
-        // 3. Enable Win11 dark context menus and register Explorer TaskbarCreated broadcast.
+        // 3. Enable Win11 dark context menus and register Explorer TaskbarCreated + SHELLHOOK messages.
         enable_native_dark_menus();
         let taskbar_created_name = to_wide("TaskbarCreated");
         // SAFETY: `taskbar_created_name` is a valid NUL-terminated UTF-16 message name.
         let taskbar_created_msg =
             unsafe { RegisterWindowMessageW(PCWSTR(taskbar_created_name.as_ptr())) };
         WM_TASKBAR_CREATED.store(taskbar_created_msg, Ordering::Release);
+
+        let shellhook_name = to_wide("SHELLHOOK");
+        // SAFETY: `shellhook_name` is a valid NUL-terminated UTF-16 message name.
+        let shellhook_msg = unsafe { RegisterWindowMessageW(PCWSTR(shellhook_name.as_ptr())) };
+        WM_SHELLHOOK.store(shellhook_msg, Ordering::Release);
 
         // 4. Create hidden top-level WS_OVERLAPPED tray host window.
         let hinst: HINSTANCE =
@@ -1154,8 +1223,8 @@ mod win_tray {
             let _ = RegisterClassW(&wc);
         }
 
-        // SAFETY: Creates hidden top-level WS_OVERLAPPED window so TaskbarCreated broadcasts
-        // and Settings IPC PostMessageW(FindWindowW(class)) are delivered reliably.
+        // SAFETY: Creates hidden top-level WS_OVERLAPPED window so TaskbarCreated broadcasts,
+        // SHELLHOOK (HSHELL_FLASH), and Settings IPC PostMessageW are delivered reliably.
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -1177,6 +1246,12 @@ mod win_tray {
             platform::stop_real_input_tracker();
             return;
         };
+
+        // SAFETY: Registers our top-level tray host window to receive real-time HSHELL_FLASH
+        // notifications so orange taskbar alerts (Steam, Discord, etc.) are tracked by exact HWND.
+        unsafe {
+            let _ = RegisterShellHookWindow(hwnd);
+        }
 
         // SAFETY: Queries standard small-icon metrics for HiDPI tray icon rendering.
         let (icon_w, icon_h) = unsafe {
@@ -1235,6 +1310,7 @@ mod win_tray {
                 no_tray,
                 tray_icon_added,
                 tray_retry_count: 0,
+                flash_check_armed: false,
                 last_settings_open: if initial_open_ui {
                     Some(Instant::now())
                 } else {
