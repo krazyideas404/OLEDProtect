@@ -5,12 +5,12 @@
 // telemetry, slide-over Add App drawer, zero-jump Rule Picker, Tag Editor, Save Preset modal,
 // Settings menu (with settings-only Reset), 20-step Ctrl+Z Undo, and zero bottom Inspector Dock.
 
-use crate::components::glass_card::glass_section;
+use crate::components::glass_card::{disclosure_chevron, glass_section};
 use crate::components::modal::render_confirm_modal;
 use crate::components::slider::{SliderTrackBounds, new_slider_track_bounds, render_glass_slider};
 use crate::components::titlebar::render_titlebar;
 use crate::components::toggle::render_toggle_switch;
-use crate::components::tooltip::{build_tooltip, build_tooltip_owned, info_badge};
+use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
 use crate::icons::{self, IconKind};
 use crate::pages;
 use crate::pages::apps_rules::rule_colors;
@@ -188,6 +188,24 @@ fn filter_idx(field: FilterField) -> usize {
     }
 }
 
+/// Toggles a filter disclosure row and collapses any dependent child when its parent collapses.
+pub(crate) fn toggle_filter_expand_state(state: &mut [bool; 5], field: FilterField) {
+    let idx = filter_idx(field);
+    let next = !state[idx];
+    state[idx] = next;
+    if field == FilterField::MusicTabs && !next {
+        state[filter_idx(FilterField::Browsers)] = false;
+    }
+}
+
+/// Expands a target filter row (and its parent if it is a dependent child) for search navigation.
+pub(crate) fn expand_filter_state_for_nav(state: &mut [bool; 5], field: FilterField) {
+    if field == FilterField::Browsers {
+        state[filter_idx(FilterField::MusicTabs)] = true;
+    }
+    state[filter_idx(field)] = true;
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateUiState {
     Idle,
@@ -245,6 +263,7 @@ pub struct OLEDProtectShell {
     // Expandable drawers
     pub expand_timing: bool,
     pub expand_adv_signals: bool,
+    pub expanded_filters: [bool; 5],
 
     // Sliders
     pub idle_slider_bounds: SliderTrackBounds,
@@ -515,6 +534,7 @@ impl OLEDProtectShell {
             preset_name_input: String::new(),
             expand_timing: false,
             expand_adv_signals: false,
+            expanded_filters: [false; 5],
             idle_slider_bounds: new_slider_track_bounds(),
             poll_slider_bounds: new_slider_track_bounds(),
             cooldown_slider_bounds: new_slider_track_bounds(),
@@ -1601,6 +1621,41 @@ impl OLEDProtectShell {
         self.toggle_tag_for_app(&app, &tag, cx);
     }
 
+    pub fn is_filter_expanded(&self, field: FilterField) -> bool {
+        self.expanded_filters[filter_idx(field)]
+    }
+
+    pub fn any_filter_expanded(&self) -> bool {
+        self.expanded_filters.iter().any(|&v| v)
+    }
+
+    pub fn toggle_filter_expanded(&mut self, field: FilterField, cx: &mut Context<Self>) {
+        toggle_filter_expand_state(&mut self.expanded_filters, field);
+        if let ActiveInput::FilterAdd(active_field) = self.active_input
+            && !self.is_filter_expanded(active_field)
+        {
+            self.active_input = ActiveInput::None;
+            self.input_cursor = 0;
+            self.input_selected_all = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_all_filters_expanded(&mut self, cx: &mut Context<Self>) {
+        let next = !self.any_filter_expanded();
+        self.expanded_filters = [next; 5];
+        if !next && matches!(self.active_input, ActiveInput::FilterAdd(_)) {
+            self.active_input = ActiveInput::None;
+            self.input_cursor = 0;
+            self.input_selected_all = false;
+        }
+        cx.notify();
+    }
+
+    pub fn expand_filter_for_navigation(&mut self, field: FilterField) {
+        expand_filter_state_for_nav(&mut self.expanded_filters, field);
+    }
+
     pub fn filter_input_for(&self, field: FilterField) -> &str {
         &self.filter_inputs[filter_idx(field)]
     }
@@ -2173,17 +2228,10 @@ impl OLEDProtectShell {
                     .flex_1()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(title),
-                            )
-                            .child(info_badge(p)),
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(title),
                     )
                     .child(div().text_xs().text_color(p.text_secondary).child(subtitle)),
             )
@@ -2435,7 +2483,7 @@ impl OLEDProtectShell {
             .child(
                 div()
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_primary)
                     .child(title),
             )
@@ -2447,17 +2495,12 @@ impl OLEDProtectShell {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .font_family(tokens::FONT_MONO)
                             .text_xs()
                             .text_color(p.text_tertiary)
+                            .whitespace_nowrap()
                             .child(summary),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(if expanded { "▾" } else { "▸" }),
-                    ),
+                    .child(disclosure_chevron(expanded, false, palette)),
             )
             .into_any_element()
     }
@@ -4587,13 +4630,26 @@ impl OLEDProtectShell {
         let sweep_title = "Minimize now";
         let sweep_body = "Minimize open windows right away.";
 
+        // Hide the Live Activities pill on Protection & Live Activity tabs (already shown in hero).
+        let hide_pill = self.global_search.trim().is_empty()
+            && matches!(self.active_tab, TabId::Protection | TabId::LiveActivity);
+
         // Passive centering wrapper — NEVER put `.occlude()` here so scroll passes through cleanly.
         let mut stack = div()
             .absolute()
-            .bottom(px(14.0))
+            .bottom_0()
             .left_0()
             .right_0()
+            .pt(px(22.0))
+            .pb(px(14.0))
             .px(px(16.0))
+            .when(!hide_pill, |d| {
+                d.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(p.transparent(), 0.0),
+                    linear_color_stop(Hsla::from(p.bg_stage), 0.72),
+                ))
+            })
             .flex()
             .flex_col()
             .items_center()
@@ -4674,9 +4730,6 @@ impl OLEDProtectShell {
             );
         }
 
-        // Hide the Live Activities pill on Live Activity tab (already shown in its hero)
-        let hide_pill =
-            self.active_tab == TabId::LiveActivity && self.global_search.trim().is_empty();
         if hide_pill {
             return stack.into_any_element();
         }
@@ -5390,5 +5443,32 @@ mod tests {
             clock.current_secs(300.0, t1) >= 11.0 - 1e-6,
             "minor jitter must never pull idle timer backwards"
         );
+    }
+
+    #[test]
+    fn collapsing_parent_music_tabs_automatically_collapses_dependent_browsers() {
+        let mut expanded = [false; 5];
+        // Expand parent and then dependent child
+        toggle_filter_expand_state(&mut expanded, FilterField::MusicTabs);
+        toggle_filter_expand_state(&mut expanded, FilterField::Browsers);
+        toggle_filter_expand_state(&mut expanded, FilterField::ScreenShare);
+        assert!(expanded[filter_idx(FilterField::MusicTabs)]);
+        assert!(expanded[filter_idx(FilterField::Browsers)]);
+        assert!(expanded[filter_idx(FilterField::ScreenShare)]);
+
+        // Collapsing parent collapses dependent child while leaving unrelated filters untouched
+        toggle_filter_expand_state(&mut expanded, FilterField::MusicTabs);
+        assert!(!expanded[filter_idx(FilterField::MusicTabs)]);
+        assert!(!expanded[filter_idx(FilterField::Browsers)]);
+        assert!(expanded[filter_idx(FilterField::ScreenShare)]);
+    }
+
+    #[test]
+    fn navigating_to_dependent_browsers_expands_parent_and_child() {
+        let mut expanded = [false; 5];
+        expand_filter_state_for_nav(&mut expanded, FilterField::Browsers);
+        assert!(expanded[filter_idx(FilterField::MusicTabs)]);
+        assert!(expanded[filter_idx(FilterField::Browsers)]);
+        assert!(!expanded[filter_idx(FilterField::ScreenShare)]);
     }
 }

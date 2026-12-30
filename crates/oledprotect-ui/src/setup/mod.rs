@@ -17,6 +17,8 @@ pub fn launch_setup_window(embedded_payload: &'static [u8], force_uninstall: boo
     };
 
     application().run(move |cx: &mut App| {
+        crate::register_embedded_fonts(cx);
+
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();

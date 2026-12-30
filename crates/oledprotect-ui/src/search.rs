@@ -713,6 +713,7 @@ pub fn render_search_results(
         let p_copy = *palette;
         for (idx, item) in matches.into_iter().enumerate() {
             let item_tab = item.tab;
+            let item_rule_category = item.rule_category;
             let item_rule_filter = item.app_rule_filter;
             let item_expand = item.expand;
             let item_modal = item.opens_modal;
@@ -757,6 +758,27 @@ pub fn render_search_results(
                         if let Some(rf) = item_rule_filter {
                             this.app_rule_filter = Some(rf);
                             this.app_scope = crate::state::AppScope::All;
+                        }
+                        if let Some(cat) = item_rule_category {
+                            let target_filter = match cat {
+                                RuleCategory::MusicBrowserTitles => {
+                                    Some(crate::state::FilterField::MusicTabs)
+                                }
+                                RuleCategory::Browsers => Some(crate::state::FilterField::Browsers),
+                                RuleCategory::ScreenShareTitles => {
+                                    Some(crate::state::FilterField::ScreenShare)
+                                }
+                                RuleCategory::IgnoreMicApps => {
+                                    Some(crate::state::FilterField::IgnoredMics)
+                                }
+                                RuleCategory::VideoPlayers => {
+                                    Some(crate::state::FilterField::VideoPlayers)
+                                }
+                                _ => None,
+                            };
+                            if let Some(field) = target_filter {
+                                this.expand_filter_for_navigation(field);
+                            }
                         }
                         if opens_picker {
                             this.open_add_app_picker(window, cx);
@@ -818,15 +840,13 @@ pub fn render_search_results(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        .child(
-            div()
-                .font_family(tokens::FONT_DISPLAY)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_primary)
-                .child("Search settings"),
-        )
+        .gap(px(18.0))
+        .child(crate::components::glass_card::page_header(
+            "Search settings",
+            None,
+            None,
+            palette,
+        ))
         .child(glass_section(&header, palette, rows))
         .into_any_element()
 }

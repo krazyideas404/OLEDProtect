@@ -2,7 +2,7 @@
 // Tab 1: Protection — Minimal OLED Guard Hero, unified Idle Timer card with 2m/5m/10m presets,
 // Auto-Hide Taskbar toggle, and collapsed Timing drawer (all explanations strictly on 10s hover).
 
-use crate::components::glass_card::{glass_card, glass_section, hairline_divider};
+use crate::components::glass_card::{glass_section, page_header};
 use crate::components::segmented::render_preset_pills;
 use crate::components::slider::render_glass_slider;
 use crate::components::toggle::render_toggle_switch;
@@ -466,7 +466,7 @@ pub fn render_protection_page(
     let timing_header = shell.render_expander_header(
         "expander-timing-header",
         "Timing",
-        format!("{poll}s · {cooldown}s"),
+        format!("{poll}s check · {cooldown}s cooldown"),
         "Adjust how often OLEDProtect checks idle sensors and how long it waits before re-sweeping if a popup appears while away.",
         shell.expand_timing,
         palette,
@@ -477,10 +477,9 @@ pub fn render_protection_page(
         cx,
     );
 
-    let mut timing_children: Vec<AnyElement> = vec![timing_header];
+    let mut timing_rows: Vec<AnyElement> = vec![timing_header];
     if shell.expand_timing {
-        timing_children.push(hairline_divider(palette));
-        timing_children.push(shell.render_compact_slider_row(
+        timing_rows.push(shell.render_compact_slider_row(
             "slider-poll-interval",
             "Check interval",
             "How often the background daemon evaluates idle time, audio, controllers, webcam, and microphone state. Default: 5 seconds (~0% CPU).",
@@ -523,11 +522,10 @@ pub fn render_protection_page(
             },
             cx,
         ));
-        timing_children.push(hairline_divider(palette));
-        timing_children.push(shell.render_compact_slider_row(
+        timing_rows.push(shell.render_compact_slider_row(
             "slider-remin-cooldown",
             "Re-minimize cooldown",
-            "Minimum wait before running another sweep if a popup restores a window while you remain idle. Taskbar flashes are cleared automatically on the next poll tick. Default: 60 seconds.",
+            "Minimum wait before running another sweep if a popup restores a window while you remain idle. Taskbar flashes are cleared automatically. Default: 60 seconds.",
             format!("{cooldown} sec"),
             cooldown_ratio,
             shell.cooldown_slider_bounds.clone(),
@@ -574,21 +572,14 @@ pub fn render_protection_page(
         ));
     }
 
-    let timing_drawer = glass_card(palette, timing_children);
+    let timing_drawer = glass_section("Advanced", palette, timing_rows);
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        .child(
-            div()
-                .font_family(tokens::FONT_DISPLAY)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_primary)
-                .child("Protection"),
-        )
+        .gap(px(18.0))
+        .child(page_header("Protection", None, None, palette))
         .child(hero_card)
         .child(protection_section)
         .child(timing_drawer)

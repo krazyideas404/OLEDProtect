@@ -3,7 +3,9 @@
 // Guarding hero (zero unnecessary explanation under Guarding), 3-column summary strip,
 // active audio streams, and single-line visible windows (zero double naming; .exe on hover only).
 
-use crate::components::glass_card::{glass_card, hairline_divider, quiet_tag};
+use crate::components::glass_card::{
+    glass_card, glass_section_with_meta, hairline_divider, page_header, quiet_tag,
+};
 use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
 use crate::icons::{self, IconKind};
 use crate::shell::{OLEDProtectShell, format_mm_ss, render_live_dot};
@@ -41,7 +43,7 @@ pub fn render_diagnostics_page(
 ) -> AnyElement {
     let p = *palette;
 
-    // ── 1. Top Heading + Quiet Service Status + Refresh ─────────────────────
+    // ── 1. Unified Page Header + Quiet Service Status + 30px Secondary Refresh ──
     let daemon_connected = shell.telemetry.daemon_connected;
     let daemon_pid = shell
         .telemetry
@@ -65,89 +67,76 @@ pub fn render_diagnostics_page(
         "Background tray daemon is offline. Live monitor is sampling locally.".to_string()
     };
 
-    let top_header =
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .font_family(tokens::FONT_DISPLAY)
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Live Activity"),
-                    )
-                    .child(
-                        div()
-                            .id("diag-service-status")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .tooltip(build_tooltip_owned(
-                                "Protection service".to_string(),
-                                service_tip_body,
-                                p,
-                            ))
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
-                                if daemon_connected {
-                                    p.live_accent
-                                } else {
-                                    p.text_tertiary
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_secondary)
-                                    .child(if daemon_connected {
-                                        "Service active"
-                                    } else {
-                                        "Local monitor"
-                                    }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("diag-refresh-btn")
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(tokens::RADIUS_CHIP)
-                    .bg(p.bg_control)
-                    .border_1()
-                    .border_color(p.border_whisper)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
-                    .cursor_pointer()
-                    .hover(move |s| {
-                        s.bg(p.bg_control_hover)
-                            .border_color(p.border_subtle)
-                            .text_color(p.text_primary)
-                    })
-                    .tooltip(build_tooltip(
-                        "Refresh",
-                        "Re-scan live idle timer, visible windows, and active audio streams.",
-                        p,
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_telemetry_now(cx);
-                    }))
-                    .child(icons::icon(IconKind::Refresh, 13.0, p.text_secondary))
-                    .child("Refresh"),
-            );
+    let service_status = div()
+        .id("diag-service-status")
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .tooltip(build_tooltip_owned(
+            "Protection service".to_string(),
+            service_tip_body,
+            p,
+        ))
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(if daemon_connected {
+                    p.live_accent
+                } else {
+                    p.text_tertiary
+                }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .whitespace_nowrap()
+                .child(if daemon_connected {
+                    "Service active"
+                } else {
+                    "Local monitor"
+                }),
+        )
+        .into_any_element();
+
+    let refresh_btn = div()
+        .id("diag-refresh-btn")
+        .h(tokens::BTN_REGULAR_H)
+        .px(px(12.0))
+        .rounded(tokens::RADIUS_CONTROL)
+        .bg(p.bg_control)
+        .border_1()
+        .border_color(p.border_subtle)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.text_primary)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.bg_control_hover).border_color(p.border_strong))
+        .tooltip(build_tooltip(
+            "Refresh",
+            "Re-scan live idle timer, visible windows, and active audio streams.",
+            p,
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.refresh_telemetry_now(cx);
+        }))
+        .child(icons::icon(IconKind::Refresh, 13.0, p.text_secondary))
+        .child("Refresh")
+        .into_any_element();
+
+    let top_header = page_header(
+        "Live Activity",
+        Some(service_status),
+        Some(refresh_btn),
+        palette,
+    );
 
     // ── 2. Clean Status Hero Panel (Zero extra explanation under Guarding) ──
     let idle = shell.smooth_idle_secs();
@@ -516,9 +505,6 @@ pub fn render_diagnostics_page(
         } else {
             let shown = audio_entries.len().min(8);
             for (idx, (name, peak)) in audio_entries.iter().take(shown).enumerate() {
-                if idx > 0 {
-                    rows.push(hairline_divider(palette));
-                }
                 let peak_str = peak.clone();
                 let name_owned = name.clone();
                 let row_tip = format!(
@@ -581,32 +567,12 @@ pub fn render_diagnostics_page(
             }
         }
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .px(px(2.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_tertiary)
-                            .child("AUDIO STREAMS"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(format!("{} active", audio_entries.len())),
-                    ),
-            )
-            .child(glass_card(palette, rows))
+        glass_section_with_meta(
+            "Audio streams",
+            Some(format!("{} active", audio_entries.len())),
+            palette,
+            rows,
+        )
     };
 
     // ── 4. Visible Windows (Single-line only — ZERO double naming; .exe on hover!) ──
@@ -632,9 +598,6 @@ pub fn render_diagnostics_page(
                 .take(shown)
                 .enumerate()
             {
-                if idx > 0 {
-                    rows.push(hairline_divider(palette));
-                }
                 let is_fg = fg_proc.eq_ignore_ascii_case(&w.process_name)
                     && fg_title_opt.as_deref() == Some(w.title.as_str());
                 let proc_name = w.process_name.clone();
@@ -689,7 +652,6 @@ pub fn render_diagnostics_page(
             }
 
             if win_count > shown {
-                rows.push(hairline_divider(palette));
                 rows.push(
                     div()
                         .px(px(16.0))
@@ -702,37 +664,22 @@ pub fn render_diagnostics_page(
             }
         }
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .px(px(2.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_tertiary)
-                            .child("VISIBLE WINDOWS"),
-                    )
-                    .child(div().text_xs().text_color(p.text_tertiary).child(format!(
-                        "{win_count} window{}",
-                        if win_count == 1 { "" } else { "s" }
-                    ))),
-            )
-            .child(glass_card(palette, rows))
+        glass_section_with_meta(
+            "Visible windows",
+            Some(format!(
+                "{win_count} window{}",
+                if win_count == 1 { "" } else { "s" }
+            )),
+            palette,
+            rows,
+        )
     };
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(18.0))
         .child(top_header)
         .child(status_hero)
         .child(audio_section)

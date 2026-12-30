@@ -19,6 +19,16 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*
 use gpui_platform::application;
 use oledprotect_core::platform;
 use oledprotect_core::profile::RuntimeProfile;
+use std::borrow::Cow;
+
+static INTER_VARIABLE_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter.ttf");
+
+/// Registers embedded UI typography (Inter, SIL OFL 1.1) in GPUI's text system without disk I/O.
+pub(crate) fn register_embedded_fonts(cx: &mut App) {
+    let _ = cx
+        .text_system()
+        .add_fonts(vec![Cow::Borrowed(INTER_VARIABLE_TTF)]);
+}
 
 /// Launches the Pure `#000000` OLED Settings window for the resolved runtime profile.
 pub fn launch_settings_window(profile: RuntimeProfile) {
@@ -40,6 +50,8 @@ pub fn launch_settings_window_with_options(
     let app_id = profile.app_id().to_string();
 
     application().run(move |cx: &mut App| {
+        register_embedded_fonts(cx);
+
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
