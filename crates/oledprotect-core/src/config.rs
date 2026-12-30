@@ -70,6 +70,12 @@ pub struct RulePreset {
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub idle_timeout_seconds: u32,
+    /// Quiet buffer after genuine user input before the idle guarding countdown begins
+    /// (default: 600 s = 10 min). Prevents continuous audio/sensor checks during active usage.
+    pub activity_buffer_seconds: u32,
+    /// Interval between lightweight orange-badge / taskbar re-hide checks while already in the
+    /// idle Guarding state (default: 900 s = 15 min).
+    pub idle_taskbar_check_seconds: u32,
     pub poll_interval_seconds: u32,
     pub recheck_minimize_cooldown_seconds: u32,
     pub audio_peak_threshold: f64,
@@ -229,6 +235,8 @@ impl Default for AppConfig {
 
         Self {
             idle_timeout_seconds: 300,
+            activity_buffer_seconds: 600,
+            idle_taskbar_check_seconds: 900,
             poll_interval_seconds: 5,
             recheck_minimize_cooldown_seconds: 60,
             audio_peak_threshold: 0.001,
@@ -336,6 +344,8 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn normalize(&mut self) {
         self.idle_timeout_seconds = self.idle_timeout_seconds.clamp(10, 86_400);
+        self.activity_buffer_seconds = self.activity_buffer_seconds.clamp(0, 1_800);
+        self.idle_taskbar_check_seconds = self.idle_taskbar_check_seconds.clamp(60, 3_600);
         self.poll_interval_seconds = self.poll_interval_seconds.clamp(1, 300);
         self.recheck_minimize_cooldown_seconds =
             self.recheck_minimize_cooldown_seconds.clamp(5, 3_600);
@@ -363,6 +373,8 @@ impl AppConfig {
     pub fn reset_settings_only(&mut self) {
         let def = Self::default();
         self.idle_timeout_seconds = def.idle_timeout_seconds;
+        self.activity_buffer_seconds = def.activity_buffer_seconds;
+        self.idle_taskbar_check_seconds = def.idle_taskbar_check_seconds;
         self.poll_interval_seconds = def.poll_interval_seconds;
         self.recheck_minimize_cooldown_seconds = def.recheck_minimize_cooldown_seconds;
         self.audio_peak_threshold = def.audio_peak_threshold;
@@ -1075,5 +1087,38 @@ mod tests {
         assert!(loaded.always_on_top);
         assert_eq!(loaded.window_bounds, cfg.window_bounds);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quiet_buffer_and_idle_taskbar_check_config_defaults_clamp_and_reset() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.activity_buffer_seconds, 600);
+        assert_eq!(cfg.idle_taskbar_check_seconds, 900);
+
+        // Old JSON without the new fields deserializes cleanly with defaults.
+        let legacy_json = r#"{"idleTimeoutSeconds": 180}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy_json).expect("deserialize");
+        assert_eq!(parsed.idle_timeout_seconds, 180);
+        assert_eq!(parsed.activity_buffer_seconds, 600);
+        assert_eq!(parsed.idle_taskbar_check_seconds, 900);
+
+        // Out-of-range values clamp cleanly.
+        cfg.activity_buffer_seconds = 9_999;
+        cfg.idle_taskbar_check_seconds = 10;
+        cfg.normalize();
+        assert_eq!(cfg.activity_buffer_seconds, 1_800);
+        assert_eq!(cfg.idle_taskbar_check_seconds, 60);
+
+        // Zero activity buffer is allowed (immediate countdown).
+        cfg.activity_buffer_seconds = 0;
+        cfg.idle_taskbar_check_seconds = 9_999;
+        cfg.normalize();
+        assert_eq!(cfg.activity_buffer_seconds, 0);
+        assert_eq!(cfg.idle_taskbar_check_seconds, 3_600);
+
+        // reset_settings_only restores defaults.
+        cfg.reset_settings_only();
+        assert_eq!(cfg.activity_buffer_seconds, 600);
+        assert_eq!(cfg.idle_taskbar_check_seconds, 900);
     }
 }

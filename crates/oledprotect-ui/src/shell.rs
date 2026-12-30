@@ -5,12 +5,12 @@
 // telemetry, slide-over Add App drawer, zero-jump Rule Picker, Tag Editor, Save Preset modal,
 // Settings menu (with settings-only Reset), 20-step Ctrl+Z Undo, and zero bottom Inspector Dock.
 
-use crate::components::glass_card::glass_section;
+use crate::components::glass_card::{disclosure_chevron, glass_section};
 use crate::components::modal::render_confirm_modal;
 use crate::components::slider::{SliderTrackBounds, new_slider_track_bounds, render_glass_slider};
 use crate::components::titlebar::render_titlebar;
 use crate::components::toggle::render_toggle_switch;
-use crate::components::tooltip::{build_tooltip, build_tooltip_owned, info_badge};
+use crate::components::tooltip::{build_tooltip, build_tooltip_owned};
 use crate::icons::{self, IconKind};
 use crate::pages;
 use crate::pages::apps_rules::rule_colors;
@@ -29,7 +29,8 @@ use oledprotect_core::config::{
     AppConfig, ConfigWriter, SavedWindowBounds, UpdateChannel, clean_process_name,
 };
 use oledprotect_core::engine::{
-    evaluate_activity_from_daemon, evaluate_activity_with_config, minimize_all_apps_with_config,
+    evaluate_activity_from_daemon, evaluate_activity_with_config, evaluate_activity_without_audio,
+    minimize_all_apps_with_config,
 };
 use oledprotect_core::installer;
 use oledprotect_core::ipc::{
@@ -58,6 +59,14 @@ static TELEMETRY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct ShellHandle(WeakEntity<OLEDProtectShell>);
 impl Global for ShellHandle {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GuardProgress {
+    pub in_buffer: bool,
+    pub elapsed_secs: u32,
+    pub target_secs: u32,
+    pub ratio: f32,
+}
 
 struct StartupInitBatch {
     is_installed: bool,
@@ -188,6 +197,24 @@ fn filter_idx(field: FilterField) -> usize {
     }
 }
 
+/// Toggles a filter disclosure row and collapses any dependent child when its parent collapses.
+pub(crate) fn toggle_filter_expand_state(state: &mut [bool; 5], field: FilterField) {
+    let idx = filter_idx(field);
+    let next = !state[idx];
+    state[idx] = next;
+    if field == FilterField::MusicTabs && !next {
+        state[filter_idx(FilterField::Browsers)] = false;
+    }
+}
+
+/// Expands a target filter row (and its parent if it is a dependent child) for search navigation.
+pub(crate) fn expand_filter_state_for_nav(state: &mut [bool; 5], field: FilterField) {
+    if field == FilterField::Browsers {
+        state[filter_idx(FilterField::MusicTabs)] = true;
+    }
+    state[filter_idx(field)] = true;
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateUiState {
     Idle,
@@ -245,9 +272,12 @@ pub struct OLEDProtectShell {
     // Expandable drawers
     pub expand_timing: bool,
     pub expand_adv_signals: bool,
+    pub expanded_filters: [bool; 5],
 
     // Sliders
     pub idle_slider_bounds: SliderTrackBounds,
+    pub buffer_slider_bounds: SliderTrackBounds,
+    pub idle_tb_slider_bounds: SliderTrackBounds,
     pub poll_slider_bounds: SliderTrackBounds,
     pub cooldown_slider_bounds: SliderTrackBounds,
     slider_drag_snapshot: Option<AppConfig>,
@@ -418,9 +448,13 @@ impl OLEDProtectShell {
                     if let Some(err) = view.config_writer.take_last_error() {
                         view.show_status_toast(format!("Save error: {err}"), cx);
                     }
-                    (view.profile.clone(), view.config.clone())
+                    (
+                        view.profile.clone(),
+                        view.config.clone(),
+                        view.active_tab == TabId::LiveActivity,
+                    )
                 });
-                let Ok((prof, cfg_snapshot)) = inputs else {
+                let Ok((prof, cfg_snapshot, allow_local_audio)) = inputs else {
                     break;
                 };
 
@@ -446,7 +480,10 @@ impl OLEDProtectShell {
                         } else {
                             None
                         };
-                        (collect_telemetry_snapshot(&prof, &cfg_snapshot), bounds)
+                        (
+                            collect_telemetry_snapshot(&prof, &cfg_snapshot, allow_local_audio),
+                            bounds,
+                        )
                     })
                     .await;
 
@@ -515,7 +552,10 @@ impl OLEDProtectShell {
             preset_name_input: String::new(),
             expand_timing: false,
             expand_adv_signals: false,
+            expanded_filters: [false; 5],
             idle_slider_bounds: new_slider_track_bounds(),
+            buffer_slider_bounds: new_slider_track_bounds(),
+            idle_tb_slider_bounds: new_slider_track_bounds(),
             poll_slider_bounds: new_slider_track_bounds(),
             cooldown_slider_bounds: new_slider_track_bounds(),
             slider_drag_snapshot: None,
@@ -893,11 +933,44 @@ impl OLEDProtectShell {
         self.telemetry.idle_secs
     }
 
+    /// Total idle seconds across the quiet activity buffer plus the guarding countdown.
+    fn total_idle_window_secs(&self) -> f64 {
+        f64::from(
+            self.config
+                .activity_buffer_seconds
+                .saturating_add(self.config.idle_timeout_seconds.max(10)),
+        )
+    }
+
     /// Smoothly interpolated idle seconds (30 Hz) between 5-second daemon pings so the Guarding
     /// progress bar and `MM:SS` readout glide seamlessly and snap cleanly on genuine user input.
     pub fn smooth_idle_secs(&self) -> f64 {
-        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        let max_secs = self.total_idle_window_secs();
         self.idle_clock.current_secs(max_secs, Instant::now())
+    }
+
+    /// Splits the smooth idle clock into either the quiet Activity Buffer phase or the active
+    /// Guarding countdown phase (`00:00 / timeout`).
+    pub fn guard_progress(&self) -> GuardProgress {
+        let idle = self.smooth_idle_secs();
+        let buffer_u = self.config.activity_buffer_seconds;
+        let timeout_u = self.config.idle_timeout_seconds.max(10);
+        if buffer_u > 0 && idle < f64::from(buffer_u) {
+            GuardProgress {
+                in_buffer: true,
+                elapsed_secs: idle.floor() as u32,
+                target_secs: buffer_u,
+                ratio: (idle / f64::from(buffer_u)).clamp(0.0, 1.0) as f32,
+            }
+        } else {
+            let countdown = (idle - f64::from(buffer_u)).clamp(0.0, f64::from(timeout_u));
+            GuardProgress {
+                in_buffer: false,
+                elapsed_secs: countdown.floor() as u32,
+                target_secs: timeout_u,
+                ratio: (countdown / f64::from(timeout_u)).clamp(0.0, 1.0) as f32,
+            }
+        }
     }
 
     /// Normalized `[0.0, 1.0)` phase for the 2-second Android Live Activities cobalt pulse ring.
@@ -942,7 +1015,7 @@ impl OLEDProtectShell {
         self.telemetry = snap;
 
         let now = Instant::now();
-        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        let max_secs = self.total_idle_window_secs();
         let frozen = self.local_paused || self.telemetry.report.exempt;
 
         if self.telemetry.daemon_connected
@@ -1150,7 +1223,7 @@ impl OLEDProtectShell {
             .unwrap_or(0);
         self.pending_pause_guard = Some((current_epoch, Instant::now()));
         self.local_paused = next_paused;
-        let max_secs = f64::from(self.config.idle_timeout_seconds.max(10));
+        let max_secs = self.total_idle_window_secs();
         self.idle_clock.set_frozen(
             next_paused || self.telemetry.report.exempt,
             max_secs,
@@ -1367,7 +1440,7 @@ impl OLEDProtectShell {
                         }
                     }
                     let _reset = ResetGuard;
-                    collect_telemetry_snapshot(&prof, &cfg)
+                    collect_telemetry_snapshot(&prof, &cfg, true)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -1599,6 +1672,41 @@ impl OLEDProtectShell {
         self.input_cursor = 0;
         self.input_selected_all = false;
         self.toggle_tag_for_app(&app, &tag, cx);
+    }
+
+    pub fn is_filter_expanded(&self, field: FilterField) -> bool {
+        self.expanded_filters[filter_idx(field)]
+    }
+
+    pub fn any_filter_expanded(&self) -> bool {
+        self.expanded_filters.iter().any(|&v| v)
+    }
+
+    pub fn toggle_filter_expanded(&mut self, field: FilterField, cx: &mut Context<Self>) {
+        toggle_filter_expand_state(&mut self.expanded_filters, field);
+        if let ActiveInput::FilterAdd(active_field) = self.active_input
+            && !self.is_filter_expanded(active_field)
+        {
+            self.active_input = ActiveInput::None;
+            self.input_cursor = 0;
+            self.input_selected_all = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_all_filters_expanded(&mut self, cx: &mut Context<Self>) {
+        let next = !self.any_filter_expanded();
+        self.expanded_filters = [next; 5];
+        if !next && matches!(self.active_input, ActiveInput::FilterAdd(_)) {
+            self.active_input = ActiveInput::None;
+            self.input_cursor = 0;
+            self.input_selected_all = false;
+        }
+        cx.notify();
+    }
+
+    pub fn expand_filter_for_navigation(&mut self, field: FilterField) {
+        expand_filter_state_for_nav(&mut self.expanded_filters, field);
     }
 
     pub fn filter_input_for(&self, field: FilterField) -> &str {
@@ -2173,17 +2281,10 @@ impl OLEDProtectShell {
                     .flex_1()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(title),
-                            )
-                            .child(info_badge(p)),
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(title),
                     )
                     .child(div().text_xs().text_color(p.text_secondary).child(subtitle)),
             )
@@ -2435,7 +2536,7 @@ impl OLEDProtectShell {
             .child(
                 div()
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_primary)
                     .child(title),
             )
@@ -2447,17 +2548,12 @@ impl OLEDProtectShell {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .font_family(tokens::FONT_MONO)
                             .text_xs()
                             .text_color(p.text_tertiary)
+                            .whitespace_nowrap()
                             .child(summary),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(if expanded { "▾" } else { "▸" }),
-                    ),
+                    .child(disclosure_chevron(expanded, false, palette)),
             )
             .into_any_element()
     }
@@ -4526,17 +4622,11 @@ impl OLEDProtectShell {
     // -------------------------------------------------------------------------
     fn render_floating_dock(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let p = *palette;
-        let idle = self.smooth_idle_secs();
-        let timeout_u = self.config.idle_timeout_seconds.max(10);
-        let timeout_f = f64::from(timeout_u);
+        let gp = self.guard_progress();
         let is_paused = self.local_paused;
         let is_exempt = !is_paused && self.telemetry.report.exempt;
         let paused_or_exempt = is_paused || is_exempt;
-        let ratio = if is_paused {
-            0.0
-        } else {
-            (idle / timeout_f).clamp(0.0, 1.0) as f32
-        };
+        let ratio = if is_paused { 0.0 } else { gp.ratio };
 
         let (dot_col, state_label, readout) = if is_paused {
             (
@@ -4557,8 +4647,18 @@ impl OLEDProtectShell {
                 format!("Exempt · {reason}"),
                 format!(
                     "{} / {}",
-                    format_mm_ss(idle as u32),
-                    format_mm_ss(timeout_u)
+                    format_mm_ss(gp.elapsed_secs),
+                    format_mm_ss(gp.target_secs)
+                ),
+            )
+        } else if gp.in_buffer {
+            (
+                p.live_accent,
+                "Buffer".to_string(),
+                format!(
+                    "{} / {}",
+                    format_mm_ss(gp.elapsed_secs),
+                    format_mm_ss(gp.target_secs)
                 ),
             )
         } else {
@@ -4567,8 +4667,8 @@ impl OLEDProtectShell {
                 "Guarding".to_string(),
                 format!(
                     "{} / {}",
-                    format_mm_ss(idle as u32),
-                    format_mm_ss(timeout_u)
+                    format_mm_ss(gp.elapsed_secs),
+                    format_mm_ss(gp.target_secs)
                 ),
             )
         };
@@ -4587,13 +4687,26 @@ impl OLEDProtectShell {
         let sweep_title = "Minimize now";
         let sweep_body = "Minimize open windows right away.";
 
+        // Hide the Live Activities pill on Protection & Live Activity tabs (already shown in hero).
+        let hide_pill = self.global_search.trim().is_empty()
+            && matches!(self.active_tab, TabId::Protection | TabId::LiveActivity);
+
         // Passive centering wrapper — NEVER put `.occlude()` here so scroll passes through cleanly.
         let mut stack = div()
             .absolute()
-            .bottom(px(14.0))
+            .bottom_0()
             .left_0()
             .right_0()
+            .pt(px(22.0))
+            .pb(px(14.0))
             .px(px(16.0))
+            .when(!hide_pill, |d| {
+                d.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(p.transparent(), 0.0),
+                    linear_color_stop(Hsla::from(p.bg_stage), 0.72),
+                ))
+            })
             .flex()
             .flex_col()
             .items_center()
@@ -4674,9 +4787,6 @@ impl OLEDProtectShell {
             );
         }
 
-        // Hide the Live Activities pill on Live Activity tab (already shown in its hero)
-        let hide_pill =
-            self.active_tab == TabId::LiveActivity && self.global_search.trim().is_empty();
         if hide_pill {
             return stack.into_any_element();
         }
@@ -5032,7 +5142,11 @@ fn path_like_to_string(p: impl AsRef<Path>) -> String {
     p.as_ref().to_string_lossy().into_owned()
 }
 
-fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> TelemetrySnapshot {
+fn collect_telemetry_snapshot(
+    profile: &RuntimeProfile,
+    cfg: &AppConfig,
+    allow_local_audio: bool,
+) -> TelemetrySnapshot {
     let daemon_state = ipc::read_runtime_state(profile);
     let daemon_connected = daemon_state
         .as_ref()
@@ -5045,9 +5159,14 @@ fn collect_telemetry_snapshot(profile: &RuntimeProfile, cfg: &AppConfig) -> Tele
 
     let (report, taskbar_auto_hide) = if daemon_connected && let Some(ref st) = daemon_state {
         (evaluate_activity_from_daemon(cfg, st), st.taskbar_auto_hide)
-    } else {
+    } else if allow_local_audio {
         (
             evaluate_activity_with_config(cfg),
+            platform::get_taskbar_auto_hide(),
+        )
+    } else {
+        (
+            evaluate_activity_without_audio(cfg),
             platform::get_taskbar_auto_hide(),
         )
     };
@@ -5390,5 +5509,32 @@ mod tests {
             clock.current_secs(300.0, t1) >= 11.0 - 1e-6,
             "minor jitter must never pull idle timer backwards"
         );
+    }
+
+    #[test]
+    fn collapsing_parent_music_tabs_automatically_collapses_dependent_browsers() {
+        let mut expanded = [false; 5];
+        // Expand parent and then dependent child
+        toggle_filter_expand_state(&mut expanded, FilterField::MusicTabs);
+        toggle_filter_expand_state(&mut expanded, FilterField::Browsers);
+        toggle_filter_expand_state(&mut expanded, FilterField::ScreenShare);
+        assert!(expanded[filter_idx(FilterField::MusicTabs)]);
+        assert!(expanded[filter_idx(FilterField::Browsers)]);
+        assert!(expanded[filter_idx(FilterField::ScreenShare)]);
+
+        // Collapsing parent collapses dependent child while leaving unrelated filters untouched
+        toggle_filter_expand_state(&mut expanded, FilterField::MusicTabs);
+        assert!(!expanded[filter_idx(FilterField::MusicTabs)]);
+        assert!(!expanded[filter_idx(FilterField::Browsers)]);
+        assert!(expanded[filter_idx(FilterField::ScreenShare)]);
+    }
+
+    #[test]
+    fn navigating_to_dependent_browsers_expands_parent_and_child() {
+        let mut expanded = [false; 5];
+        expand_filter_state_for_nav(&mut expanded, FilterField::Browsers);
+        assert!(expanded[filter_idx(FilterField::MusicTabs)]);
+        assert!(expanded[filter_idx(FilterField::Browsers)]);
+        assert!(!expanded[filter_idx(FilterField::ScreenShare)]);
     }
 }

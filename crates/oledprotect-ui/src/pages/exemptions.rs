@@ -2,9 +2,9 @@
 // Tab 2: Exemptions — Plain-English switches for Gaming & controllers, Visible video & audio,
 // Voice & video calls, Screen recording & sharing, plus collapsed Advanced signals drawer.
 
-use crate::components::glass_card::{glass_card, glass_section};
+use crate::components::glass_card::{glass_section, page_header};
 use crate::components::segmented::render_segmented_bar;
-use crate::components::tooltip::{build_tooltip, info_badge};
+use crate::components::tooltip::build_tooltip;
 use crate::shell::OLEDProtectShell;
 use crate::theme::ThemePalette;
 use crate::tokens;
@@ -242,18 +242,9 @@ pub fn render_exemptions_page(
         cx,
     );
 
-    let mut adv_children: Vec<AnyElement> = vec![adv_header];
+    let mut adv_rows: Vec<AnyElement> = vec![adv_header];
     if shell.expand_adv_signals {
-        let divider = || {
-            div()
-                .mx(px(16.0))
-                .h(px(1.0))
-                .bg(p.border_subtle)
-                .into_any_element()
-        };
-
-        adv_children.push(divider());
-        adv_children.push(shell.render_toggle_row(
+        adv_rows.push(shell.render_toggle_row(
             "ex-pres",
             "Presentation mode",
             "Pause while Windows Presentation Mode is active.",
@@ -275,8 +266,7 @@ pub fn render_exemptions_page(
             cx,
         ));
 
-        adv_children.push(divider());
-        adv_children.push(shell.render_toggle_row(
+        adv_rows.push(shell.render_toggle_row(
             "ex-dispreq",
             "Keep-awake requests",
             "Honor apps requesting the display to stay awake.",
@@ -298,8 +288,7 @@ pub fn render_exemptions_page(
             cx,
         ));
 
-        adv_children.push(divider());
-        adv_children.push(shell.render_toggle_row(
+        adv_rows.push(shell.render_toggle_row(
             "ex-silent-video",
             "Silent fullscreen video",
             "Keep fullscreen video players open even when muted.",
@@ -320,8 +309,6 @@ pub fn render_exemptions_page(
             },
             cx,
         ));
-
-        adv_children.push(divider());
 
         let sens_options: &[(&str, &str)] = &[
             (
@@ -346,7 +333,7 @@ pub fn render_exemptions_page(
         let sens_sub = "Minimum volume level needed to count as active video.";
         let sens_tip = "Controls the Windows Core Audio (WASAPI) peak meter threshold (audioPeakThreshold). Default (0.001) catches quiet movie dialogue while ignoring silent streams.";
 
-        adv_children.push(
+        adv_rows.push(
             div()
                 .id("ex-audio-sensitivity-row")
                 .mx(px(6.0))
@@ -371,17 +358,10 @@ pub fn render_exemptions_page(
                         .gap(px(3.0))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(sens_title),
-                                )
-                                .child(info_badge(p)),
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(sens_title),
                         )
                         .child(div().text_xs().text_color(p.text_secondary).child(sens_sub)),
                 )
@@ -407,21 +387,14 @@ pub fn render_exemptions_page(
         );
     }
 
-    let adv_drawer = glass_card(palette, adv_children);
+    let adv_drawer = glass_section("Advanced", palette, adv_rows);
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        .child(
-            div()
-                .font_family(tokens::FONT_DISPLAY)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_primary)
-                .child("Exemptions"),
-        )
+        .gap(px(18.0))
+        .child(page_header("Exemptions", None, None, palette))
         .child(gaming_card)
         .child(media_card)
         .child(calls_recording_card)

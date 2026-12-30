@@ -6,7 +6,7 @@ use crate::config::{AppConfig, clean_process_name, name_in_list, title_matches_a
 use crate::ipc::{self, AUDIO_SUMMARY_CAP, RuntimeState};
 use crate::logger;
 use crate::platform::{
-    self, ActiveAudioSessionInfo, ControllerTracker, ForegroundInfo, TaskbarProbe, WindowItemInfo,
+    self, ActiveAudioSessionInfo, ControllerTracker, ForegroundInfo, WindowItemInfo,
 };
 use crate::profile::RuntimeProfile;
 use std::collections::HashSet;
@@ -27,159 +27,67 @@ pub struct ActivityReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TaskbarWatchdogAction {
-    None,
-    SoftDismiss { focus_desktop: bool },
-    HardRehideCycle { focus_desktop: bool },
+pub(crate) enum QuietGuardPhase {
+    /// User was recently active within `activity_buffer_seconds`; zero audio or exemption checks.
+    ActiveBuffer,
+    /// Confirmed sustained exemption (video/game/call); stay quiet until the re-buffer expires.
+    ExemptionQuiet,
+    /// Past the activity buffer; counting down toward `idle_timeout_seconds` with zero audio checks.
+    Countdown { elapsed_secs: u32 },
+    /// Countdown reached `idle_timeout_seconds`; run one exemption check and either arm quiet
+    /// exemption re-buffer or minimize windows and enter idle guarding.
+    EvaluateThreshold,
+    /// Already in idle-protected Guarding state; stay silent with zero audio checks.
+    IdleProtectedSilent,
+    /// Already in idle-protected Guarding state and `idle_taskbar_check_seconds` elapsed; check
+    /// for orange flashing taskbar alerts or popped-up windows without probing audio.
+    IdleProtectedTaskbarCheck,
 }
 
-/// Stateful, pure-logic retroactive taskbar watchdog that detects when Windows 11's auto-hidden
-/// taskbar pops back up and stays stuck visible (e.g. from notifications, Explorer glitches, or
-/// sleep/wake drift), while respecting active mouse hover, Start Menu/flyouts, and recent clicks.
-#[derive(Debug)]
-pub(crate) struct TaskbarWatchdog {
-    stuck_since: Option<Instant>,
-    last_soft_attempt: Option<Instant>,
-    last_hard_attempt: Option<Instant>,
-    hard_backoff_secs: u64,
-}
-
-impl Default for TaskbarWatchdog {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TaskbarWatchdog {
-    const SOFT_COOLDOWN_SECS: f64 = 10.0;
-    const IDLE_FLASH_SOFT_COOLDOWN_SECS: f64 = 2.0;
-    const ACTIVE_SOFT_DELAY_SECS: f64 = 4.0;
-    const IDLE_HARD_DELAY_SECS: f64 = 10.0;
-    const ACTIVE_HARD_DELAY_SECS: f64 = 20.0;
-    const IDLE_FLYOUT_GRACE_SECS: f64 = 15.0;
-    const INITIAL_HARD_BACKOFF_SECS: u64 = 60;
-    const MAX_HARD_BACKOFF_SECS: u64 = 300;
-
-    pub(crate) fn new() -> Self {
-        Self {
-            stuck_since: None,
-            last_soft_attempt: None,
-            last_hard_attempt: None,
-            hard_backoff_secs: Self::INITIAL_HARD_BACKOFF_SECS,
-        }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.stuck_since = None;
-        self.last_soft_attempt = None;
-        self.last_hard_attempt = None;
-        self.hard_backoff_secs = Self::INITIAL_HARD_BACKOFF_SECS;
-    }
-
-    pub(crate) fn note_sweep_dismiss(&mut self, now: Instant, popped_up: bool) {
-        if popped_up {
-            self.stuck_since.get_or_insert(now);
-            self.last_soft_attempt = Some(now);
+/// Pure phase classifier for the quiet 3-phase OLED protection lifecycle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_quiet_guard_phase(
+    now: Instant,
+    effective_idle_secs: f64,
+    buffer_secs: u32,
+    timeout_secs: u32,
+    idle_taskbar_check_secs: u32,
+    has_minimized_current_idle: bool,
+    last_idle_taskbar_check: Option<Instant>,
+    exemption_quiet_until: Option<Instant>,
+) -> QuietGuardPhase {
+    if has_minimized_current_idle {
+        let check_due = last_idle_taskbar_check
+            .map(|t| {
+                now.saturating_duration_since(t).as_secs_f64()
+                    >= f64::from(idle_taskbar_check_secs.max(60))
+            })
+            .unwrap_or(true);
+        return if check_due {
+            QuietGuardPhase::IdleProtectedTaskbarCheck
         } else {
-            self.reset();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn evaluate(
-        &mut self,
-        now: Instant,
-        auto_hide_enabled: bool,
-        probe: TaskbarProbe,
-        input_idle_secs: f64,
-        is_idle_protected: bool,
-        is_d3d_fullscreen: bool,
-        has_new_flash: bool,
-    ) -> TaskbarWatchdogAction {
-        if !auto_hide_enabled || !probe.any_popped_up {
-            self.reset();
-            return TaskbarWatchdogAction::None;
-        }
-
-        // Never yank the taskbar away while the pointer is hovering over it.
-        if probe.cursor_over_taskbar {
-            self.stuck_since = None;
-            self.last_soft_attempt = None;
-            return TaskbarWatchdogAction::None;
-        }
-
-        // Never dismiss an actively-used Start Menu / Search / Quick Settings / Tray flyout.
-        if probe.shell_flyout_foreground && !is_idle_protected {
-            self.stuck_since = None;
-            self.last_soft_attempt = None;
-            return TaskbarWatchdogAction::None;
-        }
-
-        // Respect recent explicit clicks on the taskbar while the user is active.
-        if probe.taskbar_foreground && !is_idle_protected && input_idle_secs < 8.0 {
-            self.stuck_since = None;
-            self.last_soft_attempt = None;
-            return TaskbarWatchdogAction::None;
-        }
-
-        let first_seen = *self.stuck_since.get_or_insert(now);
-        let stuck_for = now.saturating_duration_since(first_seen).as_secs_f64();
-
-        if probe.shell_flyout_foreground && stuck_for < Self::IDLE_FLYOUT_GRACE_SECS {
-            return TaskbarWatchdogAction::None;
-        }
-
-        // Stage 2: Verified Explorer auto-hide cycle if Stage 1 already ran and taskbar is STILL stuck.
-        let hard_delay = if is_idle_protected {
-            Self::IDLE_HARD_DELAY_SECS
-        } else {
-            Self::ACTIVE_HARD_DELAY_SECS
+            QuietGuardPhase::IdleProtectedSilent
         };
-        if self.last_soft_attempt.is_some() && !is_d3d_fullscreen && stuck_for >= hard_delay {
-            let hard_ready = self
-                .last_hard_attempt
-                .map(|t| {
-                    now.saturating_duration_since(t).as_secs_f64() >= self.hard_backoff_secs as f64
-                })
-                .unwrap_or(true);
-            if hard_ready {
-                self.last_hard_attempt = Some(now);
-                self.last_soft_attempt = Some(now);
-                self.hard_backoff_secs = self
-                    .hard_backoff_secs
-                    .saturating_mul(2)
-                    .min(Self::MAX_HARD_BACKOFF_SECS);
-                return TaskbarWatchdogAction::HardRehideCycle {
-                    focus_desktop: is_idle_protected,
-                };
-            }
-        }
+    }
 
-        // Stage 1: Zero-flicker flash clear + ITaskbarList reset + XAML/Explorer dismiss messages.
-        let soft_delay = if is_idle_protected {
-            0.0
-        } else {
-            Self::ACTIVE_SOFT_DELAY_SECS
-        };
-        let soft_cooldown = if is_idle_protected && has_new_flash {
-            Self::IDLE_FLASH_SOFT_COOLDOWN_SECS
-        } else {
-            Self::SOFT_COOLDOWN_SECS
-        };
-        if stuck_for >= soft_delay {
-            let soft_ready = self
-                .last_soft_attempt
-                .map(|t| now.saturating_duration_since(t).as_secs_f64() >= soft_cooldown)
-                .unwrap_or(true);
-            if soft_ready {
-                self.last_soft_attempt = Some(now);
-                return TaskbarWatchdogAction::SoftDismiss {
-                    focus_desktop: is_idle_protected,
-                };
-            }
-        }
+    if let Some(until) = exemption_quiet_until
+        && now < until
+    {
+        return QuietGuardPhase::ExemptionQuiet;
+    }
 
-        TaskbarWatchdogAction::None
+    let buffer_f = f64::from(buffer_secs);
+    if buffer_secs > 0 && effective_idle_secs < buffer_f {
+        return QuietGuardPhase::ActiveBuffer;
+    }
+
+    let countdown_secs = (effective_idle_secs - buffer_f).max(0.0);
+    if countdown_secs >= f64::from(timeout_secs.max(10)) {
+        QuietGuardPhase::EvaluateThreshold
+    } else {
+        QuietGuardPhase::Countdown {
+            elapsed_secs: countdown_secs.floor() as u32,
+        }
     }
 }
 
@@ -188,7 +96,6 @@ pub struct MonitorEngine {
     config_last_write: Option<SystemTime>,
     pub config: AppConfig,
     controllers: ControllerTracker,
-    taskbar_watchdog: TaskbarWatchdog,
 
     pub last_media_or_gamepad_time: Option<Instant>,
     pub last_minimize_time: Option<Instant>,
@@ -197,9 +104,12 @@ pub struct MonitorEngine {
     pub paused_until: Option<Instant>,
     pub last_sweep_unix_secs: Option<u64>,
     pub last_sweep_count: usize,
+    last_idle_taskbar_check: Option<Instant>,
+    exemption_quiet_until: Option<Instant>,
     consecutive_audio_only_ticks: u32,
     action_epoch: u64,
     status_text: String,
+    last_exempt_summary: String,
     last_audio_summary: String,
     last_audio_degraded: bool,
     last_exempt_active: bool,
@@ -212,7 +122,6 @@ impl MonitorEngine {
             config_last_write: None,
             config: AppConfig::default(),
             controllers: ControllerTracker::new(),
-            taskbar_watchdog: TaskbarWatchdog::new(),
             last_media_or_gamepad_time: None,
             last_minimize_time: None,
             has_minimized_current_idle: false,
@@ -220,9 +129,12 @@ impl MonitorEngine {
             paused_until: None,
             last_sweep_unix_secs: None,
             last_sweep_count: 0,
+            last_idle_taskbar_check: None,
+            exemption_quiet_until: None,
             consecutive_audio_only_ticks: 0,
             action_epoch: 0,
             status_text: "Starting".to_string(),
+            last_exempt_summary: String::new(),
             last_audio_summary: String::new(),
             last_audio_degraded: false,
             last_exempt_active: false,
@@ -267,6 +179,7 @@ impl MonitorEngine {
             Ok(parsed) => {
                 self.config = parsed;
                 self.config_last_write = Some(mtime);
+                self.exemption_quiet_until = None;
                 true
             }
             Err(err) => {
@@ -286,6 +199,7 @@ impl MonitorEngine {
             Ok(parsed) => {
                 self.config = parsed;
                 self.config_last_write = mtime;
+                self.exemption_quiet_until = None;
                 self.action_epoch = self.action_epoch.saturating_add(1);
                 true
             }
@@ -300,6 +214,8 @@ impl MonitorEngine {
         let clamped = hours.clamp(1, 24);
         self.is_manual_paused = true;
         self.paused_until = Some(Instant::now() + Duration::from_secs(clamped * 3600));
+        self.exemption_quiet_until = None;
+        self.last_exempt_active = false;
         self.action_epoch = self.action_epoch.saturating_add(1);
         self.status_text = format!("Paused ({}m left)", clamped * 60);
         self.log(&format!(
@@ -310,6 +226,11 @@ impl MonitorEngine {
     pub fn resume(&mut self) {
         self.is_manual_paused = false;
         self.paused_until = None;
+        self.exemption_quiet_until = None;
+        self.last_exempt_active = false;
+        if !self.has_minimized_current_idle {
+            self.last_idle_taskbar_check = None;
+        }
         self.action_epoch = self.action_epoch.saturating_add(1);
         self.status_text = "Active".to_string();
         self.log("INFO User resumed protection.");
@@ -368,12 +289,29 @@ impl MonitorEngine {
         }
     }
 
+    fn reset_active_usage_state(&mut self) {
+        self.exemption_quiet_until = None;
+        self.last_exempt_active = false;
+        self.last_exempt_summary.clear();
+        self.last_audio_summary.clear();
+        self.last_audio_degraded = false;
+        self.consecutive_audio_only_ticks = 0;
+        if self.has_minimized_current_idle {
+            self.has_minimized_current_idle = false;
+            self.last_idle_taskbar_check = None;
+            self.log("INFO User activity detected; reset idle state.");
+        }
+    }
+
     pub fn tick(&mut self) -> String {
         if self.load_config_if_changed() {
             self.action_epoch = self.action_epoch.saturating_add(1);
             self.log(&format!(
-                "INFO Reloaded config (idleTimeout={}s, poll={}s)",
-                self.config.idle_timeout_seconds, self.config.poll_interval_seconds
+                "INFO Reloaded config (buffer={}s, idleTimeout={}s, idleCheck={}s, poll={}s)",
+                self.config.activity_buffer_seconds,
+                self.config.idle_timeout_seconds,
+                self.config.idle_taskbar_check_seconds,
+                self.config.poll_interval_seconds
             ));
         }
 
@@ -387,14 +325,12 @@ impl MonitorEngine {
                     self.action_epoch = self.action_epoch.saturating_add(1);
                     self.log("INFO Pause timer expired; protection resumed.");
                 } else {
-                    self.taskbar_watchdog.reset();
                     let mins_left = (until - now).as_secs().div_ceil(60);
                     let status = format!("Paused ({mins_left}m left)");
                     self.status_text = status.clone();
                     return status;
                 }
             } else {
-                self.taskbar_watchdog.reset();
                 let status = "Paused".to_string();
                 self.status_text = status.clone();
                 return status;
@@ -402,150 +338,195 @@ impl MonitorEngine {
         }
 
         let input_idle = platform::get_input_idle_seconds();
+        let reset_threshold = f64::from(self.config.poll_interval_seconds.max(3));
 
-        if self.controllers.has_controller_activity(
-            self.config.check_gamepad_input,
-            self.config.check_direct_input_controllers,
-        ) {
-            self.last_media_or_gamepad_time = Some(now);
+        // Genuine mouse/keyboard activity immediately clears protected/exemption state so we
+        // stay completely quiet throughout the activity buffer.
+        if input_idle < reset_threshold {
+            self.reset_active_usage_state();
         }
 
-        if input_idle < f64::from(self.config.poll_interval_seconds.max(3))
-            && self.has_minimized_current_idle
+        let buffer_f = f64::from(self.config.activity_buffer_seconds);
+        let in_exemption_quiet = self
+            .exemption_quiet_until
+            .map(|until| now < until)
+            .unwrap_or(false);
+
+        // Only poll controllers once mouse/keyboard idle passes the activity buffer (never touches
+        // WASAPI or audio endpoints).
+        if input_idle >= buffer_f
+            && !in_exemption_quiet
+            && self.controllers.has_controller_activity(
+                self.config.check_gamepad_input,
+                self.config.check_direct_input_controllers,
+            )
         {
-            self.has_minimized_current_idle = false;
-            self.log("INFO User activity detected; reset idle state.");
+            self.last_media_or_gamepad_time = Some(now);
+            self.reset_active_usage_state();
         }
-
-        let activity = self.evaluate_activity();
-        let is_d3d_fullscreen = activity.user_notification_state == 3;
-        self.last_exempt_active = activity.exempt;
-        self.last_audio_degraded = activity.audio_degraded;
-        self.last_audio_summary = encode_audio_summary(&activity.active_audio_sessions);
-
-        if activity.exempt {
-            if should_reset_idle_for_exemption(
-                &activity.reasons,
-                &mut self.consecutive_audio_only_ticks,
-            ) {
-                self.last_media_or_gamepad_time = Some(now);
-                self.has_minimized_current_idle = false;
-            }
-            self.enforce_taskbar_autohide(now, input_idle, false, is_d3d_fullscreen);
-            let summary = activity
-                .reasons
-                .iter()
-                .take(2)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let status = format!("Exempt ({summary})");
-            self.status_text = status.clone();
-            return status;
-        }
-        self.consecutive_audio_only_ticks = 0;
 
         let media_idle = self
             .last_media_or_gamepad_time
             .map(|t| now.saturating_duration_since(t).as_secs_f64())
             .unwrap_or(f64::MAX);
-
         let effective_idle = input_idle.min(media_idle);
-        let timeout_f = f64::from(self.config.idle_timeout_seconds);
 
-        if effective_idle >= timeout_f {
-            let since_min = self
-                .last_minimize_time
-                .map(|t| now.saturating_duration_since(t).as_secs_f64())
-                .unwrap_or(f64::MAX);
+        let phase = classify_quiet_guard_phase(
+            now,
+            effective_idle,
+            self.config.activity_buffer_seconds,
+            self.config.idle_timeout_seconds,
+            self.config.idle_taskbar_check_seconds,
+            self.has_minimized_current_idle,
+            self.last_idle_taskbar_check,
+            self.exemption_quiet_until,
+        );
 
-            if !self.has_minimized_current_idle
-                || since_min >= f64::from(self.config.recheck_minimize_cooldown_seconds)
-            {
+        match phase {
+            QuietGuardPhase::ActiveBuffer => {
+                let status = format!(
+                    "Buffer (idle {effective_idle:.0}s / {}s)",
+                    self.config.activity_buffer_seconds
+                );
+                self.status_text = status.clone();
+                status
+            }
+            QuietGuardPhase::ExemptionQuiet => {
+                self.last_exempt_active = true;
+                let summary = if self.last_exempt_summary.is_empty() {
+                    "Active session"
+                } else {
+                    self.last_exempt_summary.as_str()
+                };
+                let status = format!("Exempt ({summary})");
+                self.status_text = status.clone();
+                status
+            }
+            QuietGuardPhase::Countdown { elapsed_secs } => {
+                // Zero WASAPI or exemption polling during countdown — audio interfaces stay
+                // completely untouched until the countdown finishes.
+                self.last_exempt_active = false;
+                let status = format!(
+                    "Active (idle {elapsed_secs}s / {}s)",
+                    self.config.idle_timeout_seconds
+                );
+                self.status_text = status.clone();
+                status
+            }
+            QuietGuardPhase::EvaluateThreshold => {
+                // Single lazy exemption check right as the guarding countdown completes.
+                let activity = self.evaluate_activity();
+                self.last_exempt_active = activity.exempt;
+                self.last_audio_degraded = activity.audio_degraded;
+                self.last_audio_summary = encode_audio_summary(&activity.active_audio_sessions);
+
+                if activity.exempt {
+                    let summary = activity
+                        .reasons
+                        .iter()
+                        .take(2)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.last_exempt_summary = summary.clone();
+                    if should_reset_idle_for_exemption(
+                        &activity.reasons,
+                        &mut self.consecutive_audio_only_ticks,
+                    ) {
+                        let rebuffer_secs = u64::from(
+                            self.config
+                                .activity_buffer_seconds
+                                .max(self.config.idle_timeout_seconds),
+                        )
+                        .max(60);
+                        self.exemption_quiet_until = Some(now + Duration::from_secs(rebuffer_secs));
+                    }
+                    let status = format!("Exempt ({summary})");
+                    self.status_text = status.clone();
+                    return status;
+                }
+
+                self.consecutive_audio_only_ticks = 0;
+                self.exemption_quiet_until = None;
+                self.last_exempt_summary.clear();
+
                 let minimized = self.run_minimize_sweep();
                 self.last_minimize_time = Some(now);
+                self.last_idle_taskbar_check = Some(now);
                 self.has_minimized_current_idle = true;
-                let auto_hide = platform::get_taskbar_auto_hide();
-                self.taskbar_watchdog
-                    .note_sweep_dismiss(now, auto_hide && platform::is_taskbar_popped_up());
+
                 if minimized > 0 {
                     self.log(&format!(
                         "INFO Idle for {effective_idle:.0}s -> minimized {minimized} window(s) and cleared taskbar alerts."
                     ));
                     self.status_text = "Protected (apps minimized)".to_string();
-                    return self.status_text.clone();
+                } else {
+                    self.status_text = "Protected (desktop clear)".to_string();
                 }
-                self.status_text = "Protected (desktop clear)".to_string();
-                return self.status_text.clone();
+                self.status_text.clone()
             }
-            self.enforce_taskbar_autohide(now, input_idle, true, is_d3d_fullscreen);
-            self.status_text = "Protected (apps minimized)".to_string();
-            return self.status_text.clone();
+            QuietGuardPhase::IdleProtectedSilent => {
+                if !self.status_text.starts_with("Protected") {
+                    self.status_text = "Protected (apps minimized)".to_string();
+                }
+                self.status_text.clone()
+            }
+            QuietGuardPhase::IdleProtectedTaskbarCheck => {
+                self.last_idle_taskbar_check = Some(now);
+                self.run_periodic_idle_cleanup(now);
+                if !self.status_text.starts_with("Protected") {
+                    self.status_text = "Protected (apps minimized)".to_string();
+                }
+                self.status_text.clone()
+            }
         }
-
-        self.enforce_taskbar_autohide(now, input_idle, false, is_d3d_fullscreen);
-        let status = format!(
-            "Active (idle {effective_idle:.0}s / {}s)",
-            self.config.idle_timeout_seconds
-        );
-        self.status_text = status.clone();
-        status
     }
 
-    /// Proactively clears a flashing orange taskbar button (e.g. Steam/Discord message) that
-    /// popped up the auto-hidden taskbar while OLEDProtect is already in Guarding (idle-protected)
-    /// state, without waiting for the next poll tick or window re-minimize cooldown.
-    pub fn handle_shell_flash_check(&mut self) {
-        if self.is_manual_paused || !self.has_minimized_current_idle || self.last_exempt_active {
-            return;
-        }
-        let input_idle = platform::get_input_idle_seconds();
-        if input_idle < f64::from(self.config.poll_interval_seconds.max(3)) {
-            return;
-        }
-        let is_d3d_fullscreen =
-            self.config.check_d3d_fullscreen && platform::get_user_notification_state() == 3;
-        self.enforce_taskbar_autohide(Instant::now(), input_idle, true, is_d3d_fullscreen);
-    }
+    /// Periodic quiet cleanup while already in idle-protected Guarding state (default every 15 min).
+    /// Clears any orange flashing taskbar badges (Steam/Discord/notifications) that popped the
+    /// taskbar back up and re-minimizes any newly popped-up eligible windows without touching WASAPI.
+    fn run_periodic_idle_cleanup(&mut self, now: Instant) {
+        let since_min = self
+            .last_minimize_time
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .unwrap_or(f64::MAX);
 
-    fn enforce_taskbar_autohide(
-        &mut self,
-        now: Instant,
-        input_idle_secs: f64,
-        is_idle_protected: bool,
-        is_d3d_fullscreen: bool,
-    ) {
-        let auto_hide_enabled = platform::get_taskbar_auto_hide();
-        if !auto_hide_enabled {
-            self.taskbar_watchdog.reset();
+        if since_min >= f64::from(self.config.recheck_minimize_cooldown_seconds) {
+            let has_eligible_window = platform::get_visible_app_windows()
+                .iter()
+                .any(|w| !name_in_list(&w.process_name, &self.config.never_minimize_processes));
+            if has_eligible_window {
+                let minimized = self.run_minimize_sweep();
+                self.last_minimize_time = Some(now);
+                if minimized > 0 {
+                    self.log(&format!(
+                        "INFO Periodic idle check: re-minimized {minimized} popped-up window(s) and cleared taskbar alerts."
+                    ));
+                }
+            }
+        }
+
+        if !platform::get_taskbar_auto_hide() {
             return;
         }
         let probe = platform::probe_taskbar();
-        let has_new_flash = platform::has_tracked_flashing_hwnds();
-        match self.taskbar_watchdog.evaluate(
-            now,
-            auto_hide_enabled,
-            probe,
-            input_idle_secs,
-            is_idle_protected,
-            is_d3d_fullscreen,
-            has_new_flash,
-        ) {
-            TaskbarWatchdogAction::None => {}
-            TaskbarWatchdogAction::SoftDismiss { focus_desktop } => {
-                platform::dismiss_popped_up_taskbar(focus_desktop);
-                self.log(if is_idle_protected {
-                    "INFO Taskbar popped up while idle; cleared orange attention badges and dismissed taskbar."
-                } else {
-                    "INFO Taskbar stayed popped up without hover; cleared flashes and dismissed taskbar."
-                });
-            }
-            TaskbarWatchdogAction::HardRehideCycle { focus_desktop } => {
-                platform::force_rehide_stuck_taskbar(focus_desktop);
-                self.log(
-                    "INFO Taskbar remained stuck popped up after soft dismiss; reset taskbar tabs and cycled Explorer auto-hide state.",
-                );
-            }
+        let has_flash = platform::has_tracked_flashing_hwnds();
+        if probe.cursor_over_taskbar || (!probe.any_popped_up && !has_flash) {
+            return;
+        }
+
+        platform::dismiss_popped_up_taskbar(true);
+        thread::sleep(Duration::from_millis(150));
+        let after = platform::probe_taskbar();
+        if after.any_popped_up && !after.cursor_over_taskbar {
+            platform::force_rehide_stuck_taskbar(true);
+            self.log(
+                "INFO Periodic idle check: taskbar remained stuck on orange attention badge; reset taskbar tabs and cycled auto-hide.",
+            );
+        } else {
+            self.log(
+                "INFO Periodic idle check: cleared orange taskbar attention badges and dismissed taskbar.",
+            );
         }
     }
 
@@ -577,9 +558,19 @@ impl MonitorEngine {
             self.profile.config_path.display()
         );
         println!(
+            "Activity Buffer    : {}s ({:.1} min)",
+            self.config.activity_buffer_seconds,
+            f64::from(self.config.activity_buffer_seconds) / 60.0
+        );
+        println!(
             "Idle Timeout       : {}s ({:.1} min)",
             self.config.idle_timeout_seconds,
             f64::from(self.config.idle_timeout_seconds) / 60.0
+        );
+        println!(
+            "Idle Taskbar Check : {}s ({:.1} min)",
+            self.config.idle_taskbar_check_seconds,
+            f64::from(self.config.idle_taskbar_check_seconds) / 60.0
         );
         if self.profile.allow_os_integration() {
             let startup_enabled = crate::installer::is_startup_enabled();
@@ -648,7 +639,11 @@ impl MonitorEngine {
             println!("  ... and {} more", report.visible_windows.len() - 10);
         }
 
-        let would_minimize = input_idle >= f64::from(self.config.idle_timeout_seconds)
+        let total_idle_needed = self
+            .config
+            .activity_buffer_seconds
+            .saturating_add(self.config.idle_timeout_seconds);
+        let would_minimize = input_idle >= f64::from(total_idle_needed)
             && !report.exempt
             && !report.visible_windows.is_empty();
         println!("Would Minimize Now : {would_minimize}");
@@ -858,6 +853,12 @@ pub fn evaluate_activity_from_daemon(
     evaluate_activity_inner(cfg, active_audio_sessions, daemon_state.audio_degraded)
 }
 
+/// Evaluates non-audio exemptions without probing WASAPI (used by the Settings UI when the
+/// daemon is offline on non-Live-Activity tabs so audio interfaces stay untouched).
+pub fn evaluate_activity_without_audio(cfg: &AppConfig) -> ActivityReport {
+    evaluate_activity_inner(cfg, Vec::new(), false)
+}
+
 /// Returns `true` if active exemptions should reset `last_media_or_gamepad_time`.
 /// Brief single-poll notification chimes defer minimization for one poll without wiping out
 /// a multi-minute idle countdown; sustained audio (2+ consecutive polls) or any non-audio
@@ -1048,226 +1049,136 @@ mod tests {
     }
 
     #[test]
-    fn taskbar_watchdog_active_waits_soft_then_escalates_and_resets_when_hidden() {
-        let mut wd = TaskbarWatchdog::new();
+    fn quiet_guard_phase_buffers_active_use_then_counts_down_before_probing() {
         let t0 = Instant::now();
-        let stuck = TaskbarProbe {
-            any_popped_up: true,
-            cursor_over_taskbar: false,
-            shell_flyout_foreground: false,
-            taskbar_foreground: false,
-        };
-        let hidden = TaskbarProbe::default();
-
-        // First sighting while active waits for Windows' own hide animation (4s grace).
+        // Default 10m buffer (600s), 5m idle timeout (300s), 15m idle taskbar check (900s).
         assert_eq!(
-            wd.evaluate(t0, true, stuck, 10.0, false, false, false),
-            TaskbarWatchdogAction::None
-        );
-        // After 5s continuously stuck with cursor away -> Stage 1 SoftDismiss (no focus steal).
-        assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(5),
-                true,
-                stuck,
-                15.0,
-                false,
-                false,
-                false
-            ),
-            TaskbarWatchdogAction::SoftDismiss {
-                focus_desktop: false
-            }
-        );
-        // Within 10s cooldown -> None.
-        assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(10),
-                true,
-                stuck,
-                20.0,
-                false,
-                false,
-                false
-            ),
-            TaskbarWatchdogAction::None
-        );
-        // Still stuck at 21s -> Stage 2 HardRehideCycle (Explorer state-machine reset).
-        assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(21),
-                true,
-                stuck,
-                31.0,
-                false,
-                false,
-                false
-            ),
-            TaskbarWatchdogAction::HardRehideCycle {
-                focus_desktop: false
-            }
-        );
-        // Backoff prevents rapid re-cycling; next tick at 35s falls back to SoftDismiss only.
-        assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(35),
-                true,
-                stuck,
-                45.0,
-                false,
-                false,
-                false
-            ),
-            TaskbarWatchdogAction::SoftDismiss {
-                focus_desktop: false
-            }
-        );
-        // Once taskbar hides, watchdog resets backoff completely.
-        assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(40),
-                true,
-                hidden,
-                50.0,
-                false,
-                false,
-                false
-            ),
-            TaskbarWatchdogAction::None
+            classify_quiet_guard_phase(t0, 0.0, 600, 300, 900, false, None, None),
+            QuietGuardPhase::ActiveBuffer
         );
         assert_eq!(
-            wd.hard_backoff_secs,
-            TaskbarWatchdog::INITIAL_HARD_BACKOFF_SECS
+            classify_quiet_guard_phase(t0, 599.0, 600, 300, 900, false, None, None),
+            QuietGuardPhase::ActiveBuffer
+        );
+        // Past 10m buffer -> enters Countdown without probing WASAPI yet.
+        assert_eq!(
+            classify_quiet_guard_phase(t0, 600.0, 600, 300, 900, false, None, None),
+            QuietGuardPhase::Countdown { elapsed_secs: 0 }
+        );
+        assert_eq!(
+            classify_quiet_guard_phase(t0, 725.5, 600, 300, 900, false, None, None),
+            QuietGuardPhase::Countdown { elapsed_secs: 125 }
+        );
+        assert_eq!(
+            classify_quiet_guard_phase(t0, 899.0, 600, 300, 900, false, None, None),
+            QuietGuardPhase::Countdown { elapsed_secs: 299 }
+        );
+        // Only once buffer + timeout elapses does EvaluateThreshold run.
+        assert_eq!(
+            classify_quiet_guard_phase(t0, 900.0, 600, 300, 900, false, None, None),
+            QuietGuardPhase::EvaluateThreshold
         );
     }
 
     #[test]
-    fn taskbar_watchdog_idle_dismisses_immediately_and_escalates_after_10s() {
-        let mut wd = TaskbarWatchdog::new();
+    fn quiet_guard_phase_zero_buffer_still_skips_probes_during_countdown() {
         let t0 = Instant::now();
-        let stuck = TaskbarProbe {
-            any_popped_up: true,
-            cursor_over_taskbar: false,
-            shell_flyout_foreground: false,
-            taskbar_foreground: false,
-        };
-
-        // Idle-protected triggers Stage 1 immediately with desktop focus.
         assert_eq!(
-            wd.evaluate(t0, true, stuck, 300.0, true, false, false),
-            TaskbarWatchdogAction::SoftDismiss {
-                focus_desktop: true
-            }
+            classify_quiet_guard_phase(t0, 0.0, 0, 300, 900, false, None, None),
+            QuietGuardPhase::Countdown { elapsed_secs: 0 }
         );
-        // New HSHELL_FLASH arriving 3s later while idle-protected fast-tracks SoftDismiss
-        // instead of waiting for the full 10s cooldown.
         assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(3),
-                true,
-                stuck,
-                303.0,
-                true,
-                false,
-                true
-            ),
-            TaskbarWatchdogAction::SoftDismiss {
-                focus_desktop: true
-            }
+            classify_quiet_guard_phase(t0, 299.0, 0, 300, 900, false, None, None),
+            QuietGuardPhase::Countdown { elapsed_secs: 299 }
         );
-        // If Explorer stayed stuck 11s after first detection -> Stage 2 HardRehideCycle.
         assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(11),
-                true,
-                stuck,
-                311.0,
-                true,
-                false,
-                false
-            ),
-            TaskbarWatchdogAction::HardRehideCycle {
-                focus_desktop: true
-            }
+            classify_quiet_guard_phase(t0, 300.0, 0, 300, 900, false, None, None),
+            QuietGuardPhase::EvaluateThreshold
         );
     }
 
     #[test]
-    fn taskbar_watchdog_respects_hover_flyout_recent_click_and_d3d_fullscreen() {
-        let mut wd = TaskbarWatchdog::new();
+    fn quiet_guard_phase_honors_exemption_quiet_rebuffer_until_expiry() {
         let t0 = Instant::now();
-
-        let hovered = TaskbarProbe {
-            any_popped_up: true,
-            cursor_over_taskbar: true,
-            shell_flyout_foreground: false,
-            taskbar_foreground: false,
-        };
+        let until = t0 + Duration::from_secs(600);
+        // Even with idle > 15m, stay completely silent while inside the exemption quiet window.
         assert_eq!(
-            wd.evaluate(t0, true, hovered, 300.0, true, false, true),
-            TaskbarWatchdogAction::None
-        );
-
-        let start_open = TaskbarProbe {
-            any_popped_up: true,
-            cursor_over_taskbar: false,
-            shell_flyout_foreground: true,
-            taskbar_foreground: false,
-        };
-        assert_eq!(
-            wd.evaluate(t0, true, start_open, 10.0, false, false, false),
-            TaskbarWatchdogAction::None
-        );
-
-        let clicked_tb = TaskbarProbe {
-            any_popped_up: true,
-            cursor_over_taskbar: false,
-            shell_flyout_foreground: false,
-            taskbar_foreground: true,
-        };
-        assert_eq!(
-            wd.evaluate(t0, true, clicked_tb, 3.0, false, false, false),
-            TaskbarWatchdogAction::None
-        );
-
-        // D3D fullscreen game: allows non-disruptive SoftDismiss, never runs HardRehideCycle.
-        let stuck = TaskbarProbe {
-            any_popped_up: true,
-            cursor_over_taskbar: false,
-            shell_flyout_foreground: false,
-            taskbar_foreground: false,
-        };
-        assert_eq!(
-            wd.evaluate(t0, true, stuck, 10.0, false, true, false),
-            TaskbarWatchdogAction::None
-        );
-        assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(5),
-                true,
-                stuck,
-                15.0,
+            classify_quiet_guard_phase(
+                t0 + Duration::from_secs(300),
+                1200.0,
+                600,
+                300,
+                900,
                 false,
-                true,
-                false
+                None,
+                Some(until),
             ),
-            TaskbarWatchdogAction::SoftDismiss {
-                focus_desktop: false
-            }
+            QuietGuardPhase::ExemptionQuiet
+        );
+        // Once the quiet exemption window expires, re-evaluate once at threshold.
+        assert_eq!(
+            classify_quiet_guard_phase(until, 1500.0, 600, 300, 900, false, None, Some(until)),
+            QuietGuardPhase::EvaluateThreshold
+        );
+    }
+
+    #[test]
+    fn quiet_guard_phase_idle_protected_checks_taskbar_only_at_configured_interval() {
+        let t0 = Instant::now();
+        // Right after minimizing, stay silent until idle_taskbar_check_seconds (900s) elapses.
+        assert_eq!(
+            classify_quiet_guard_phase(
+                t0 + Duration::from_secs(60),
+                960.0,
+                600,
+                300,
+                900,
+                true,
+                Some(t0),
+                None,
+            ),
+            QuietGuardPhase::IdleProtectedSilent
         );
         assert_eq!(
-            wd.evaluate(
-                t0 + Duration::from_secs(25),
+            classify_quiet_guard_phase(
+                t0 + Duration::from_secs(899),
+                1799.0,
+                600,
+                300,
+                900,
                 true,
-                stuck,
-                35.0,
-                false,
-                true,
-                false
+                Some(t0),
+                None,
             ),
-            TaskbarWatchdogAction::SoftDismiss {
-                focus_desktop: false
-            }
+            QuietGuardPhase::IdleProtectedSilent
+        );
+        // At 15 minutes (900s), run the periodic taskbar orange-alert cleanup.
+        assert_eq!(
+            classify_quiet_guard_phase(
+                t0 + Duration::from_secs(900),
+                1800.0,
+                600,
+                300,
+                900,
+                true,
+                Some(t0),
+                None,
+            ),
+            QuietGuardPhase::IdleProtectedTaskbarCheck
+        );
+        // Respects custom configured interval (e.g. 5 min = 300s).
+        assert_eq!(
+            classify_quiet_guard_phase(
+                t0 + Duration::from_secs(300),
+                1200.0,
+                600,
+                300,
+                300,
+                true,
+                Some(t0),
+                None,
+            ),
+            QuietGuardPhase::IdleProtectedTaskbarCheck
         );
     }
 }

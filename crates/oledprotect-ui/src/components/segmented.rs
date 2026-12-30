@@ -4,11 +4,10 @@
 
 use crate::components::tooltip::build_tooltip;
 use crate::theme::ThemePalette;
-use crate::tokens::{PRESET_PILL_H, RADIUS_CONTROL, SEGMENTED_H};
+use crate::tokens::{PRESET_PILL_H, RADIUS_CHIP, RADIUS_CONTROL, SEGMENTED_H};
 use gpui::{AnyElement, App, FontWeight, SharedString, Window, div, prelude::*, px};
 
-/// Renders a full-width recessed segmented bar where each option provides dual hover explanations.
-/// The active segment uses a calm raised neutral surface (no neon fill, no glow).
+/// Renders a full-width recessed segmented bar with uniform raised neutral active thumb.
 pub fn render_segmented_bar(
     id: &'static str,
     options: &[(&'static str, &'static str)],
@@ -22,8 +21,8 @@ pub fn render_segmented_bar(
     let mut track = div()
         .id(id)
         .w_full()
-        .rounded(px(10.0))
-        .p(px(3.0))
+        .rounded(RADIUS_CONTROL)
+        .p(px(2.0))
         .bg(p.bg_card_recessed)
         .border_1()
         .border_color(p.border_whisper)
@@ -42,7 +41,7 @@ pub fn render_segmented_bar(
                 .min_w_0()
                 .h(SEGMENTED_H)
                 .px(px(10.0))
-                .rounded(RADIUS_CONTROL)
+                .rounded(RADIUS_CHIP)
                 .border_1()
                 .flex()
                 .items_center()
@@ -50,7 +49,7 @@ pub fn render_segmented_bar(
                 .text_xs()
                 .cursor_pointer()
                 .when(is_active, |d| {
-                    d.bg(p.bg_control_hover)
+                    d.bg(p.bg_surface_raised)
                         .border_color(p.border_subtle)
                         .text_color(p.text_primary)
                         .font_weight(FontWeight::SEMIBOLD)
@@ -77,9 +76,8 @@ pub fn render_segmented_bar(
     track.into_any_element()
 }
 
-/// Renders a compact, auto-width inline preset pill group (e.g. `2m · 5m · 10m`) designed to sit
-/// right-aligned in a card header row. Total width stays ~140-165px for three short labels.
-/// The active pill gets a calm neutral raised surface with a tiny accent underline dot.
+/// Renders a compact, auto-width inline segmented selector (e.g. `2m · 5m · 10m`) using the exact
+/// same recessed track and raised neutral active thumb as every other segmented bar in the app.
 pub fn render_preset_pills(
     id: &'static str,
     options: &[(&'static str, &'static str)],
@@ -94,7 +92,7 @@ pub fn render_preset_pills(
         .id(id)
         .flex_shrink_0()
         .p(px(2.0))
-        .rounded_full()
+        .rounded(RADIUS_CONTROL)
         .bg(p.bg_card_recessed)
         .border_1()
         .border_color(p.border_whisper)
@@ -112,22 +110,23 @@ pub fn render_preset_pills(
                 .h(PRESET_PILL_H)
                 .min_w(px(44.0))
                 .px(px(10.0))
-                .rounded_full()
+                .rounded(RADIUS_CHIP)
+                .border_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.0))
                 .text_xs()
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .when(is_active, |d| {
-                    d.bg(p.bg_control_hover)
+                    d.bg(p.bg_surface_raised)
+                        .border_color(p.border_subtle)
                         .text_color(p.text_primary)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(div().w(px(4.0)).h(px(4.0)).rounded_full().bg(p.accent))
                 })
                 .when(!is_active, |d| {
-                    d.text_color(p.text_secondary)
+                    d.border_color(p.transparent())
+                        .text_color(p.text_secondary)
                         .font_weight(FontWeight::MEDIUM)
                         .hover(move |s| s.bg(p.bg_row_hover).text_color(p.text_primary))
                 })

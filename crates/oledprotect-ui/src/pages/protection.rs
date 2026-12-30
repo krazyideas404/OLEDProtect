@@ -2,7 +2,7 @@
 // Tab 1: Protection — Minimal OLED Guard Hero, unified Idle Timer card with 2m/5m/10m presets,
 // Auto-Hide Taskbar toggle, and collapsed Timing drawer (all explanations strictly on 10s hover).
 
-use crate::components::glass_card::{glass_card, glass_section, hairline_divider};
+use crate::components::glass_card::{glass_section, page_header};
 use crate::components::segmented::render_preset_pills;
 use crate::components::slider::render_glass_slider;
 use crate::components::toggle::render_toggle_switch;
@@ -26,17 +26,11 @@ pub fn render_protection_page(
     let p = *palette;
 
     // ── 1. Minimal Live Guarding Hero Card ──────────────────────────────────
-    let idle_secs = shell.smooth_idle_secs();
-    let timeout_u = shell.config.idle_timeout_seconds.max(10);
-    let timeout_f = f64::from(timeout_u);
+    let gp = shell.guard_progress();
     let is_paused = shell.local_paused;
     let is_exempt = !is_paused && shell.telemetry.report.exempt;
     let paused_or_exempt = is_paused || is_exempt;
-    let progress_ratio = if is_paused {
-        0.0
-    } else {
-        (idle_secs / timeout_f).clamp(0.0, 1.0) as f32
-    };
+    let progress_ratio = if is_paused { 0.0 } else { gp.ratio };
 
     let (state_label, dot_col, readout) = if is_paused {
         (
@@ -57,8 +51,18 @@ pub fn render_protection_page(
             p.warning,
             format!(
                 "{} / {}",
-                format_mm_ss(idle_secs as u32),
-                format_mm_ss(timeout_u)
+                format_mm_ss(gp.elapsed_secs),
+                format_mm_ss(gp.target_secs)
+            ),
+        )
+    } else if gp.in_buffer {
+        (
+            "Buffer".to_string(),
+            p.live_accent,
+            format!(
+                "{} / {}",
+                format_mm_ss(gp.elapsed_secs),
+                format_mm_ss(gp.target_secs)
             ),
         )
     } else {
@@ -67,15 +71,15 @@ pub fn render_protection_page(
             p.live_accent,
             format!(
                 "{} / {}",
-                format_mm_ss(idle_secs as u32),
-                format_mm_ss(timeout_u)
+                format_mm_ss(gp.elapsed_secs),
+                format_mm_ss(gp.target_secs)
             ),
         )
     };
     let pulse_phase = shell.live_pulse_phase();
 
     let hero_tip_title = "OLED Protection";
-    let hero_tip_body = "Monitors genuine mouse and keyboard activity via Win32 Raw Input (filtering phantom USB/HID jitter) and sweeps eligible windows once your idle timer completes.";
+    let hero_tip_body = "Waits quietly through your activity buffer after input, then runs the guarding countdown and checks exemptions once at the threshold (zero background audio polling).";
     let pause_title = if is_paused {
         "Resume protection"
     } else {
@@ -455,6 +459,29 @@ pub fn render_protection_page(
     );
 
     // ── 3. Collapsed Timing Advanced Drawer ─────────────────────────────────
+    let buffer_mins = (shell.config.activity_buffer_seconds / 60).min(30);
+    let buffer_ratio = (buffer_mins as f32 / 30.0).clamp(0.0, 1.0);
+    let buffer_value_label = if buffer_mins == 0 {
+        "Off".to_string()
+    } else if buffer_mins == 1 {
+        "1 min".to_string()
+    } else {
+        format!("{buffer_mins} min")
+    };
+    let buffer_short = if buffer_mins == 0 {
+        "Off".to_string()
+    } else {
+        format!("{buffer_mins}m")
+    };
+
+    let idle_tb_mins = (shell.config.idle_taskbar_check_seconds / 60).clamp(1, 60);
+    let idle_tb_ratio = ((idle_tb_mins.saturating_sub(1)) as f32 / 59.0).clamp(0.0, 1.0);
+    let idle_tb_value_label = if idle_tb_mins == 1 {
+        "1 min".to_string()
+    } else {
+        format!("{idle_tb_mins} min")
+    };
+
     let poll = shell.config.poll_interval_seconds.clamp(1, 30);
     let cooldown = shell
         .config
@@ -466,8 +493,8 @@ pub fn render_protection_page(
     let timing_header = shell.render_expander_header(
         "expander-timing-header",
         "Timing",
-        format!("{poll}s · {cooldown}s"),
-        "Adjust how often OLEDProtect checks idle sensors and how long it waits before re-sweeping if a popup appears while away.",
+        format!("{buffer_short} buffer · {idle_tb_mins}m check · {poll}s poll"),
+        "Configure the quiet activity buffer, periodic idle taskbar orange-alert cleanup, check interval, and re-minimize cooldown.",
         shell.expand_timing,
         palette,
         |this, cx| {
@@ -477,13 +504,110 @@ pub fn render_protection_page(
         cx,
     );
 
-    let mut timing_children: Vec<AnyElement> = vec![timing_header];
+    let mut timing_rows: Vec<AnyElement> = vec![timing_header];
     if shell.expand_timing {
-        timing_children.push(hairline_divider(palette));
-        timing_children.push(shell.render_compact_slider_row(
+        timing_rows.push(shell.render_compact_slider_row(
+            "slider-activity-buffer",
+            "Activity buffer",
+            "Quiet wait after active mouse, keyboard, or controller use before starting the guarding countdown. Audio interfaces and exemptions are not checked during this buffer. Default: 10 minutes.",
+            buffer_value_label,
+            buffer_ratio,
+            shell.buffer_slider_bounds.clone(),
+            palette,
+            |this, _win, cx| {
+                let next = (this.config.activity_buffer_seconds / 60).saturating_sub(1);
+                let label = if next == 0 {
+                    "Activity buffer -> Off".to_string()
+                } else {
+                    format!("Activity buffer -> {next} min")
+                };
+                this.commit_config_change(
+                    label,
+                    move |cfg| cfg.activity_buffer_seconds = next * 60,
+                    cx,
+                );
+            },
+            |this, _win, cx| {
+                let next = ((this.config.activity_buffer_seconds / 60) + 1).min(30);
+                this.commit_config_change(
+                    format!("Activity buffer -> {next} min"),
+                    move |cfg| cfg.activity_buffer_seconds = next * 60,
+                    cx,
+                );
+            },
+            |t, commit, _win, cx| {
+                let mins = (t * 30.0).round().clamp(0.0, 30.0) as u32;
+                OLEDProtectShell::with_shell(cx, |this, cx| {
+                    if commit {
+                        let label = if mins == 0 {
+                            "Activity buffer -> Off".to_string()
+                        } else {
+                            format!("Activity buffer -> {mins} min")
+                        };
+                        this.commit_config_change(
+                            label,
+                            move |cfg| cfg.activity_buffer_seconds = mins * 60,
+                            cx,
+                        );
+                    } else {
+                        this.preview_config_change(
+                            move |cfg| cfg.activity_buffer_seconds = mins * 60,
+                            cx,
+                        );
+                    }
+                });
+            },
+            cx,
+        ));
+        timing_rows.push(shell.render_compact_slider_row(
+            "slider-idle-taskbar-check",
+            "Idle taskbar check",
+            "While idle-protected, check once every interval for flashing orange taskbar alerts (such as Steam or Discord messages) and re-hide the taskbar cleanly. Default: 15 minutes.",
+            idle_tb_value_label,
+            idle_tb_ratio,
+            shell.idle_tb_slider_bounds.clone(),
+            palette,
+            |this, _win, cx| {
+                let next = (this.config.idle_taskbar_check_seconds / 60)
+                    .saturating_sub(1)
+                    .max(1);
+                this.commit_config_change(
+                    format!("Idle taskbar check -> {next} min"),
+                    move |cfg| cfg.idle_taskbar_check_seconds = next * 60,
+                    cx,
+                );
+            },
+            |this, _win, cx| {
+                let next = ((this.config.idle_taskbar_check_seconds / 60) + 1).min(60);
+                this.commit_config_change(
+                    format!("Idle taskbar check -> {next} min"),
+                    move |cfg| cfg.idle_taskbar_check_seconds = next * 60,
+                    cx,
+                );
+            },
+            |t, commit, _win, cx| {
+                let mins = (1.0 + (t * 59.0)).round().clamp(1.0, 60.0) as u32;
+                OLEDProtectShell::with_shell(cx, |this, cx| {
+                    if commit {
+                        this.commit_config_change(
+                            format!("Idle taskbar check -> {mins} min"),
+                            move |cfg| cfg.idle_taskbar_check_seconds = mins * 60,
+                            cx,
+                        );
+                    } else {
+                        this.preview_config_change(
+                            move |cfg| cfg.idle_taskbar_check_seconds = mins * 60,
+                            cx,
+                        );
+                    }
+                });
+            },
+            cx,
+        ));
+        timing_rows.push(shell.render_compact_slider_row(
             "slider-poll-interval",
             "Check interval",
-            "How often the background daemon evaluates idle time, audio, controllers, webcam, and microphone state. Default: 5 seconds (~0% CPU).",
+            "How often the background daemon checks idle time once past the buffer. Audio interfaces are only checked once the countdown completes. Default: 5 seconds (~0% CPU).",
             format!("{poll} sec"),
             poll_ratio,
             shell.poll_slider_bounds.clone(),
@@ -523,11 +647,10 @@ pub fn render_protection_page(
             },
             cx,
         ));
-        timing_children.push(hairline_divider(palette));
-        timing_children.push(shell.render_compact_slider_row(
+        timing_rows.push(shell.render_compact_slider_row(
             "slider-remin-cooldown",
             "Re-minimize cooldown",
-            "Minimum wait before running another sweep if a popup restores a window while you remain idle. Taskbar flashes are cleared automatically on the next poll tick. Default: 60 seconds.",
+            "Minimum wait before running another sweep if a popup restores a window while you remain idle. Default: 60 seconds.",
             format!("{cooldown} sec"),
             cooldown_ratio,
             shell.cooldown_slider_bounds.clone(),
@@ -574,21 +697,14 @@ pub fn render_protection_page(
         ));
     }
 
-    let timing_drawer = glass_card(palette, timing_children);
+    let timing_drawer = glass_section("Advanced", palette, timing_rows);
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        .child(
-            div()
-                .font_family(tokens::FONT_DISPLAY)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_primary)
-                .child("Protection"),
-        )
+        .gap(px(18.0))
+        .child(page_header("Protection", None, None, palette))
         .child(hero_card)
         .child(protection_section)
         .child(timing_drawer)

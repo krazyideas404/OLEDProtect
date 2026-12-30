@@ -49,8 +49,6 @@ mod win_tray {
     const TRAY_RETRY_TIMER_ID: usize = 2;
     const TRAY_RETRY_INTERVAL_MS: u32 = 500;
     const TRAY_RETRY_MAX_ATTEMPTS: u8 = 5;
-    const FLASH_CHECK_TIMER_ID: usize = 3;
-    const FLASH_CHECK_DELAY_MS: u32 = 1500;
     const TRAY_UID: u32 = 1001;
     const DBT_DEVICEARRIVAL: usize = 0x8000;
     const WM_POWERBROADCAST_MSG: u32 = 0x0218;
@@ -86,7 +84,6 @@ mod win_tray {
         MinimizeNow,
         ReloadConfig,
         ResetControllerBackoff,
-        CheckTaskbarNow,
         Shutdown,
     }
 
@@ -116,7 +113,6 @@ mod win_tray {
         no_tray: bool,
         tray_icon_added: bool,
         tray_retry_count: u8,
-        flash_check_armed: bool,
         last_settings_open: Option<Instant>,
     }
 
@@ -857,17 +853,6 @@ mod win_tray {
                             }
                         }
                     });
-                } else if wparam.0 == FLASH_CHECK_TIMER_ID {
-                    // SAFETY: Cancels our one-shot debounced shell-flash timer on the tray window.
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), FLASH_CHECK_TIMER_ID);
-                    }
-                    TRAY_STATE.with(|cell| {
-                        if let Some(ref mut state) = *cell.borrow_mut() {
-                            state.flash_check_armed = false;
-                        }
-                    });
-                    send_engine_cmd(EngineCmd::CheckTaskbarNow);
                 }
                 LRESULT(0)
             }
@@ -915,9 +900,8 @@ mod win_tray {
             }
             WM_DESTROY => {
                 cancel_tray_retry_timer(hwnd);
-                // SAFETY: Cleans up the debounced flash timer and shell-hook registration on destroy.
+                // SAFETY: Cleans up shell-hook registration on tray window destroy.
                 unsafe {
-                    let _ = KillTimer(Some(hwnd), FLASH_CHECK_TIMER_ID);
                     let _ = DeregisterShellHookWindow(hwnd);
                 }
                 remove_tray_icon(hwnd);
@@ -935,28 +919,10 @@ mod win_tray {
                 if shellhook_msg != 0 && msg == shellhook_msg {
                     match wparam.0 {
                         HSHELL_FLASH => {
+                            // Passively record the flashing HWND in memory so the periodic idle
+                            // taskbar check clears orange taskbar badges cleanly without waking
+                            // the engine or touching audio interfaces during active usage.
                             platform::record_flashing_hwnd(lparam.0);
-                            let should_arm = TRAY_STATE.with(|cell| {
-                                if let Some(ref mut state) = *cell.borrow_mut()
-                                    && !state.flash_check_armed
-                                {
-                                    state.flash_check_armed = true;
-                                    return true;
-                                }
-                                false
-                            });
-                            if should_arm {
-                                // SAFETY: Arms a 1.5s one-shot timer so Explorer latches the flash
-                                // before our engine worker clears it cleanly if idle-protected.
-                                unsafe {
-                                    let _ = SetTimer(
-                                        Some(hwnd),
-                                        FLASH_CHECK_TIMER_ID,
-                                        FLASH_CHECK_DELAY_MS,
-                                        None,
-                                    );
-                                }
-                            }
                         }
                         HSHELL_WINDOWACTIVATED
                         | HSHELL_RUDEAPPACTIVATED
@@ -1074,10 +1040,12 @@ mod win_tray {
         let shm = ShmWriter::create(profile.shm_mapping_name());
 
         engine.log(&format!(
-            "INFO {} v{} daemon started (idleTimeout={}s, poll={}s)",
+            "INFO {} v{} daemon started (buffer={}s, idleTimeout={}s, idleCheck={}s, poll={}s)",
             profile.window_title(),
             crate::profile::APP_VERSION,
+            engine.config.activity_buffer_seconds,
             engine.config.idle_timeout_seconds,
+            engine.config.idle_taskbar_check_seconds,
             engine.config.poll_interval_seconds,
         ));
 
@@ -1117,8 +1085,10 @@ mod win_tray {
                 Ok(EngineCmd::ReloadConfig) => {
                     if engine.reload_config_now() {
                         engine.log(&format!(
-                            "INFO IPC reloaded config (idleTimeout={}s, poll={}s, tray={})",
+                            "INFO IPC reloaded config (buffer={}s, idleTimeout={}s, idleCheck={}s, poll={}s, tray={})",
+                            engine.config.activity_buffer_seconds,
                             engine.config.idle_timeout_seconds,
+                            engine.config.idle_taskbar_check_seconds,
                             engine.config.poll_interval_seconds,
                             engine.config.show_tray_icon
                         ));
@@ -1127,9 +1097,6 @@ mod win_tray {
                 }
                 Ok(EngineCmd::ResetControllerBackoff) => {
                     engine.reset_controller_backoff();
-                }
-                Ok(EngineCmd::CheckTaskbarNow) => {
-                    engine.handle_shell_flash_check();
                 }
                 Ok(EngineCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     engine.log("INFO Daemon shutting down cleanly.");
@@ -1310,7 +1277,6 @@ mod win_tray {
                 no_tray,
                 tray_icon_added,
                 tray_retry_count: 0,
-                flash_check_armed: false,
                 last_settings_open: if initial_open_ui {
                     Some(Instant::now())
                 } else {

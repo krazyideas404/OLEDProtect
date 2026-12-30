@@ -71,9 +71,37 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
         visibility: CatalogVisibility::All,
     },
     SearchCatalogItem {
+        title: "Activity buffer",
+        subtitle: "Quiet wait after active use before starting the guarding countdown",
+        explanation: "Wait this long after active mouse, keyboard, or controller use before starting the idle countdown. Audio interfaces and exemptions are not checked during this quiet buffer. Default: 10 minutes.",
+        keywords: "activityBufferSeconds buffer quiet audio crackle discord wait timing",
+        tab: TabId::Protection,
+        rule_category: None,
+        app_rule_filter: None,
+        expand: Some(ExpandTarget::Timing),
+        opens_modal: None,
+        opens_task_picker: false,
+        opens_settings_menu: false,
+        visibility: CatalogVisibility::All,
+    },
+    SearchCatalogItem {
+        title: "Idle taskbar check",
+        subtitle: "How often to clear orange flashing taskbar alerts while idle-protected",
+        explanation: "While idle-protected, periodically check for flashing orange taskbar alerts (such as Steam or Discord messages) and re-hide the taskbar cleanly. Default: 15 minutes.",
+        keywords: "idleTaskbarCheckSeconds taskbar orange flash steam discord alert timing",
+        tab: TabId::Protection,
+        rule_category: None,
+        app_rule_filter: None,
+        expand: Some(ExpandTarget::Timing),
+        opens_modal: None,
+        opens_task_picker: false,
+        opens_settings_menu: false,
+        visibility: CatalogVisibility::All,
+    },
+    SearchCatalogItem {
         title: "Check interval",
-        subtitle: "How often OLEDProtect checks idle time and active exemptions",
-        explanation: "Controls how frequently the daemon evaluates idle time, audio, controllers, webcam, and microphone state. Default: 5 seconds (~0% CPU).",
+        subtitle: "How often OLEDProtect checks idle time once past the buffer",
+        explanation: "Controls how frequently the daemon evaluates idle time while counting down. Audio interfaces are only checked once the countdown completes. Default: 5 seconds (~0% CPU).",
         keywords: "pollIntervalSeconds timing cadence interval sweep",
         tab: TabId::Protection,
         rule_category: None,
@@ -87,7 +115,7 @@ pub const SEARCH_CATALOG: &[SearchCatalogItem] = &[
     SearchCatalogItem {
         title: "Re-minimize cooldown",
         subtitle: "Minimum wait before sweeping again if a popup appears while away",
-        explanation: "Minimum wait before running another sweep if a popup restores a window while idle. Taskbar flashes are cleared automatically on the next poll tick. Default: 60 seconds.",
+        explanation: "Minimum wait before running another sweep if a popup restores a window while idle. Default: 60 seconds.",
         keywords: "recheckMinimizeCooldownSeconds popup cooldown timing",
         tab: TabId::Protection,
         rule_category: None,
@@ -713,6 +741,7 @@ pub fn render_search_results(
         let p_copy = *palette;
         for (idx, item) in matches.into_iter().enumerate() {
             let item_tab = item.tab;
+            let item_rule_category = item.rule_category;
             let item_rule_filter = item.app_rule_filter;
             let item_expand = item.expand;
             let item_modal = item.opens_modal;
@@ -757,6 +786,27 @@ pub fn render_search_results(
                         if let Some(rf) = item_rule_filter {
                             this.app_rule_filter = Some(rf);
                             this.app_scope = crate::state::AppScope::All;
+                        }
+                        if let Some(cat) = item_rule_category {
+                            let target_filter = match cat {
+                                RuleCategory::MusicBrowserTitles => {
+                                    Some(crate::state::FilterField::MusicTabs)
+                                }
+                                RuleCategory::Browsers => Some(crate::state::FilterField::Browsers),
+                                RuleCategory::ScreenShareTitles => {
+                                    Some(crate::state::FilterField::ScreenShare)
+                                }
+                                RuleCategory::IgnoreMicApps => {
+                                    Some(crate::state::FilterField::IgnoredMics)
+                                }
+                                RuleCategory::VideoPlayers => {
+                                    Some(crate::state::FilterField::VideoPlayers)
+                                }
+                                _ => None,
+                            };
+                            if let Some(field) = target_filter {
+                                this.expand_filter_for_navigation(field);
+                            }
                         }
                         if opens_picker {
                             this.open_add_app_picker(window, cx);
@@ -818,15 +868,13 @@ pub fn render_search_results(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        .child(
-            div()
-                .font_family(tokens::FONT_DISPLAY)
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.text_primary)
-                .child("Search settings"),
-        )
+        .gap(px(18.0))
+        .child(crate::components::glass_card::page_header(
+            "Search settings",
+            None,
+            None,
+            palette,
+        ))
         .child(glass_section(&header, palette, rows))
         .into_any_element()
 }
@@ -856,6 +904,8 @@ mod tests {
         for query in [
             "idle",
             "taskbar",
+            "activityBufferSeconds",
+            "idleTaskbarCheckSeconds",
             "pollIntervalSeconds",
             "cooldown",
             "audio",
