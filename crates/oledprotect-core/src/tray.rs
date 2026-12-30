@@ -12,7 +12,8 @@ mod win_tray {
     use crate::installer;
     use crate::ipc::{
         ShmWriter, WM_OP_MINIMIZE_NOW, WM_OP_PAUSE_HOURS, WM_OP_QUIT, WM_OP_RELOAD_CONFIG,
-        WM_OP_RESUME, WM_OP_STARTUP_STATE, WM_OP_STATE_CHANGED, WM_OP_TASKBAR_STATE,
+        WM_OP_RESUME, WM_OP_STARTUP_STATE, WM_OP_STATE_CHANGED, WM_OP_SYNC_STATE,
+        WM_OP_TASKBAR_STATE,
     };
     use crate::platform;
     use crate::updater::{self, UpdateCheckOutcome};
@@ -84,6 +85,7 @@ mod win_tray {
         MinimizeNow,
         ReloadConfig,
         ResetControllerBackoff,
+        SyncState,
         Shutdown,
     }
 
@@ -763,6 +765,10 @@ mod win_tray {
                 send_engine_cmd(EngineCmd::ReloadConfig);
                 LRESULT(0)
             }
+            WM_OP_SYNC_STATE => {
+                send_engine_cmd(EngineCmd::SyncState);
+                LRESULT(0)
+            }
             WM_OP_QUIT => {
                 shutdown_tray_and_settings(hwnd);
                 LRESULT(0)
@@ -963,17 +969,29 @@ mod win_tray {
         if let Some(writer) = shm {
             writer.publish(&rt);
         }
+        let mut tray_changed = false;
         if let Ok(mut snap) = shared.lock() {
-            snap.status_text = engine.status_text().to_string();
-            snap.is_manual_paused = engine.is_manual_paused;
-            snap.show_tray_icon = engine.config.show_tray_icon;
-            snap.log_enabled = engine.config.log_enabled;
-            snap.taskbar_auto_hide = rt.taskbar_auto_hide;
+            let next_status = engine.status_text();
+            if snap.status_text != next_status
+                || snap.is_manual_paused != engine.is_manual_paused
+                || snap.show_tray_icon != engine.config.show_tray_icon
+                || snap.log_enabled != engine.config.log_enabled
+                || snap.taskbar_auto_hide != rt.taskbar_auto_hide
+            {
+                snap.status_text = next_status.to_string();
+                snap.is_manual_paused = engine.is_manual_paused;
+                snap.show_tray_icon = engine.config.show_tray_icon;
+                snap.log_enabled = engine.config.log_enabled;
+                snap.taskbar_auto_hide = rt.taskbar_auto_hide;
+                tray_changed = true;
+            }
         }
-        let target = HWND(tray_hwnd_raw as *mut core::ffi::c_void);
-        // SAFETY: Non-blocking PostMessageW notifies the tray thread to refresh icon/tooltip.
-        unsafe {
-            let _ = PostMessageW(Some(target), WM_OP_STATE_CHANGED, WPARAM(0), LPARAM(0));
+        if tray_changed {
+            let target = HWND(tray_hwnd_raw as *mut core::ffi::c_void);
+            // SAFETY: Non-blocking PostMessageW notifies the tray thread to refresh icon/tooltip.
+            unsafe {
+                let _ = PostMessageW(Some(target), WM_OP_STATE_CHANGED, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
@@ -1064,7 +1082,7 @@ mod win_tray {
         }
 
         loop {
-            let wait = Duration::from_secs(u64::from(engine.config.poll_interval_seconds.max(1)));
+            let wait = engine.next_sleep_duration();
             match rx.recv_timeout(wait) {
                 Ok(EngineCmd::PauseHours(hours)) => {
                     engine.pause_for_hours(hours);
@@ -1093,10 +1111,15 @@ mod win_tray {
                             engine.config.show_tray_icon
                         ));
                     }
+                    let _ = engine.tick();
                     publish_engine_update(&engine, shm.as_ref(), &shared, tray_hwnd_raw);
                 }
                 Ok(EngineCmd::ResetControllerBackoff) => {
                     engine.reset_controller_backoff();
+                }
+                Ok(EngineCmd::SyncState) => {
+                    let _ = engine.tick();
+                    publish_engine_update(&engine, shm.as_ref(), &shared, tray_hwnd_raw);
                 }
                 Ok(EngineCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     engine.log("INFO Daemon shutting down cleanly.");

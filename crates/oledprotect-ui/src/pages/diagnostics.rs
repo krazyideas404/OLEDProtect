@@ -142,8 +142,16 @@ pub fn render_diagnostics_page(
     let gp = shell.guard_progress();
     let is_paused = shell.local_paused;
     let is_exempt = !is_paused && shell.telemetry.report.exempt;
-    let paused_or_exempt = is_paused || is_exempt;
-    let ratio = if is_paused { 0.0 } else { gp.ratio };
+    let is_protected = !is_paused && !is_exempt && shell.is_idle_protected();
+    let is_standby = !is_paused && !is_exempt && !is_protected && gp.in_buffer;
+    let is_actively_guarding = !is_paused && !is_exempt && !is_protected && !is_standby;
+    let ratio = if is_paused || is_standby {
+        0.0
+    } else if is_protected {
+        1.0
+    } else {
+        gp.ratio
+    };
     let pulse_phase = shell.live_pulse_phase();
 
     let audio_entries: Vec<(String, String)> = if daemon_connected {
@@ -187,12 +195,20 @@ pub fn render_diagnostics_page(
                 p.warning,
                 p.warning,
             )
-        } else if gp.in_buffer {
+        } else if is_protected {
             (
-                "ACTIVITY BUFFER",
-                "Buffer",
+                "IDLE PROTECTED",
+                "Protected",
                 None,
                 p.live_accent,
+                p.text_primary,
+            )
+        } else if is_standby {
+            (
+                "QUIET STANDBY",
+                "Standby",
+                Some(format!("{}m buffer", gp.buffer_mins)),
+                p.text_secondary,
                 p.text_primary,
             )
         } else {
@@ -283,7 +299,7 @@ pub fn render_diagnostics_page(
                                         .child(render_live_dot(
                                             state_dot_col,
                                             6.5,
-                                            !paused_or_exempt,
+                                            is_actively_guarding,
                                             pulse_phase,
                                         ))
                                         .child(
@@ -329,16 +345,28 @@ pub fn render_diagnostics_page(
                                         .font_family(tokens::FONT_MONO)
                                         .text_xl()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(format_mm_ss(gp.elapsed_secs)),
+                                        .text_color(if is_standby {
+                                            p.text_secondary
+                                        } else {
+                                            p.text_primary
+                                        })
+                                        .child(if is_standby {
+                                            "Quiet".to_string()
+                                        } else if is_protected {
+                                            format_mm_ss(gp.target_secs)
+                                        } else {
+                                            format_mm_ss(gp.elapsed_secs)
+                                        }),
                                 )
-                                .child(
-                                    div()
-                                        .font_family(tokens::FONT_MONO)
-                                        .text_xs()
-                                        .text_color(p.text_tertiary)
-                                        .child(format!("/ {}", format_mm_ss(gp.target_secs))),
-                                ),
+                                .when(!is_standby, |d| {
+                                    d.child(
+                                        div()
+                                            .font_family(tokens::FONT_MONO)
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .child(format!("/ {}", format_mm_ss(gp.target_secs))),
+                                    )
+                                }),
                         ),
                 )
                 .child(
@@ -354,7 +382,7 @@ pub fn render_diagnostics_page(
                                 .w(relative(ratio))
                                 .rounded_full()
                                 .when(is_exempt, |d| d.bg(p.warning))
-                                .when(!paused_or_exempt, |d| {
+                                .when(is_actively_guarding || is_protected, |d| {
                                     d.bg(linear_gradient(
                                         90.0,
                                         linear_color_stop(Hsla::from(p.live_bar_start), 0.0),
