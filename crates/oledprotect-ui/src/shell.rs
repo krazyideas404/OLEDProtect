@@ -29,12 +29,12 @@ use oledprotect_core::config::{
     AppConfig, ConfigWriter, SavedWindowBounds, UpdateChannel, clean_process_name,
 };
 use oledprotect_core::engine::{
-    evaluate_activity_from_daemon, evaluate_activity_with_config, evaluate_activity_without_audio,
-    minimize_all_apps_with_config,
+    ActivityReport, evaluate_activity_from_daemon, evaluate_activity_with_config,
+    evaluate_activity_without_audio, minimize_all_apps_with_config,
 };
 use oledprotect_core::installer;
 use oledprotect_core::ipc::{
-    self, WM_OP_MINIMIZE_NOW, WM_OP_PAUSE_HOURS, WM_OP_QUIT, WM_OP_RESUME,
+    self, WM_OP_MINIMIZE_NOW, WM_OP_PAUSE_HOURS, WM_OP_QUIT, WM_OP_RESUME, WM_OP_SYNC_STATE,
 };
 use oledprotect_core::platform;
 use oledprotect_core::profile::{APP_VERSION, RuntimeProfile};
@@ -63,6 +63,7 @@ impl Global for ShellHandle {}
 #[derive(Debug, Clone, Copy)]
 pub struct GuardProgress {
     pub in_buffer: bool,
+    pub buffer_mins: u32,
     pub elapsed_secs: u32,
     pub target_secs: u32,
     pub ratio: f32,
@@ -347,6 +348,8 @@ impl OLEDProtectShell {
             let batch = cx
                 .background_executor()
                 .spawn(async move {
+                    // Wake a quietly sleeping daemon once so SHM reflects current state on open.
+                    let _ = ipc::send_daemon_command(&init_profile, WM_OP_SYNC_STATE, 0);
                     let is_installed = if init_profile.allow_os_integration() {
                         installer::is_installed()
                     } else {
@@ -435,12 +438,15 @@ impl OLEDProtectShell {
         })
         .detach();
 
-        // 1-second off-thread single-flight telemetry poll (syncs SHM state from 0 MB VRAM daemon).
+        // Off-thread single-flight telemetry poll: lightweight SHM-only check every 3s during
+        // quiet Standby buffer (zero window/registry/process/WASAPI scans), and 1s while viewing
+        // Live Activity, Add App picker, or an active Guarding countdown.
         cx.spawn(async move |this, cx| {
             let mut first = true;
+            let mut next_delay = Duration::from_secs(1);
             loop {
                 if !first {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    cx.background_executor().timer(next_delay).await;
                 }
                 first = false;
 
@@ -448,14 +454,35 @@ impl OLEDProtectShell {
                     if let Some(err) = view.config_writer.take_last_error() {
                         view.show_status_toast(format!("Save error: {err}"), cx);
                     }
+                    let detailed =
+                        view.active_tab == TabId::LiveActivity || view.add_app_picker_open;
+                    let allow_local_audio = view.active_tab == TabId::LiveActivity;
+                    let quiet_standby =
+                        !detailed && !view.local_paused && view.guard_progress().in_buffer;
                     (
                         view.profile.clone(),
                         view.config.clone(),
-                        view.active_tab == TabId::LiveActivity,
+                        detailed,
+                        allow_local_audio,
+                        quiet_standby,
+                        view.telemetry.is_installed,
                     )
                 });
-                let Ok((prof, cfg_snapshot, allow_local_audio)) = inputs else {
+                let Ok((
+                    prof,
+                    cfg_snapshot,
+                    detailed_scan,
+                    allow_local_audio,
+                    quiet_standby,
+                    prev_installed,
+                )) = inputs
+                else {
                     break;
+                };
+                next_delay = if quiet_standby {
+                    Duration::from_secs(3)
+                } else {
+                    Duration::from_secs(1)
                 };
 
                 if TELEMETRY_IN_FLIGHT
@@ -481,7 +508,13 @@ impl OLEDProtectShell {
                             None
                         };
                         (
-                            collect_telemetry_snapshot(&prof, &cfg_snapshot, allow_local_audio),
+                            collect_telemetry_snapshot(
+                                &prof,
+                                &cfg_snapshot,
+                                detailed_scan,
+                                allow_local_audio,
+                                prev_installed,
+                            ),
                             bounds,
                         )
                     })
@@ -499,14 +532,19 @@ impl OLEDProtectShell {
         })
         .detach();
 
-        // 30 Hz (33 ms) smooth UI interpolation & Live Activities pulse loop (0 repaints while paused/exempt).
+        // 30 Hz (33 ms) smooth UI interpolation & Live Activities pulse loop (0 repaints while
+        // Paused, Exempt, Idle Protected, or in quiet Standby buffer).
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(LIVE_INTERPOLATION_INTERVAL)
                     .await;
                 let keep_going = this.update(cx, |view, cx| {
-                    if !view.local_paused && !view.telemetry.report.exempt {
+                    if !view.local_paused
+                        && !view.telemetry.report.exempt
+                        && !view.is_idle_protected()
+                        && !view.guard_progress().in_buffer
+                    {
                         cx.notify();
                     }
                 });
@@ -949,15 +987,25 @@ impl OLEDProtectShell {
         self.idle_clock.current_secs(max_secs, Instant::now())
     }
 
+    /// Returns `true` when the daemon is currently in idle-protected Guarding state.
+    pub fn is_idle_protected(&self) -> bool {
+        self.telemetry
+            .daemon_state
+            .as_ref()
+            .is_some_and(|st| st.status_text.starts_with("Protected"))
+    }
+
     /// Splits the smooth idle clock into either the quiet Activity Buffer phase or the active
     /// Guarding countdown phase (`00:00 / timeout`).
     pub fn guard_progress(&self) -> GuardProgress {
         let idle = self.smooth_idle_secs();
         let buffer_u = self.config.activity_buffer_seconds;
+        let buffer_mins = (buffer_u / 60).max(u32::from(buffer_u > 0));
         let timeout_u = self.config.idle_timeout_seconds.max(10);
         if buffer_u > 0 && idle < f64::from(buffer_u) {
             GuardProgress {
                 in_buffer: true,
+                buffer_mins,
                 elapsed_secs: idle.floor() as u32,
                 target_secs: buffer_u,
                 ratio: (idle / f64::from(buffer_u)).clamp(0.0, 1.0) as f32,
@@ -966,6 +1014,7 @@ impl OLEDProtectShell {
             let countdown = (idle - f64::from(buffer_u)).clamp(0.0, f64::from(timeout_u));
             GuardProgress {
                 in_buffer: false,
+                buffer_mins,
                 elapsed_secs: countdown.floor() as u32,
                 target_secs: timeout_u,
                 ratio: (countdown / f64::from(timeout_u)).clamp(0.0, 1.0) as f32,
@@ -1016,10 +1065,11 @@ impl OLEDProtectShell {
 
         let now = Instant::now();
         let max_secs = self.total_idle_window_secs();
-        let frozen = self.local_paused || self.telemetry.report.exempt;
+        let frozen = self.local_paused || self.telemetry.report.exempt || self.is_idle_protected();
 
         if self.telemetry.daemon_connected
             && let Some(ref st) = self.telemetry.daemon_state
+            && ipc::is_daemon_state_fresh_for(st, u64::from(self.config.poll_interval_seconds))
         {
             self.idle_clock.sync_daemon(
                 st.idle_secs,
@@ -1429,6 +1479,8 @@ impl OLEDProtectShell {
         }
         let prof = self.profile.clone();
         let cfg = self.config.clone();
+        let allow_local_audio = self.active_tab == TabId::LiveActivity;
+        let prev_installed = self.telemetry.is_installed;
         cx.spawn(async move |this, cx| {
             let snap = cx
                 .background_executor()
@@ -1440,7 +1492,9 @@ impl OLEDProtectShell {
                         }
                     }
                     let _reset = ResetGuard;
-                    collect_telemetry_snapshot(&prof, &cfg, true)
+                    let _ = ipc::send_daemon_command(&prof, WM_OP_SYNC_STATE, 0);
+                    std::thread::sleep(Duration::from_millis(25));
+                    collect_telemetry_snapshot(&prof, &cfg, true, allow_local_audio, prev_installed)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -4625,8 +4679,16 @@ impl OLEDProtectShell {
         let gp = self.guard_progress();
         let is_paused = self.local_paused;
         let is_exempt = !is_paused && self.telemetry.report.exempt;
-        let paused_or_exempt = is_paused || is_exempt;
-        let ratio = if is_paused { 0.0 } else { gp.ratio };
+        let is_protected = !is_paused && !is_exempt && self.is_idle_protected();
+        let is_standby = !is_paused && !is_exempt && !is_protected && gp.in_buffer;
+        let is_actively_guarding = !is_paused && !is_exempt && !is_protected && !is_standby;
+        let ratio = if is_paused || is_standby {
+            0.0
+        } else if is_protected {
+            1.0
+        } else {
+            gp.ratio
+        };
 
         let (dot_col, state_label, readout) = if is_paused {
             (
@@ -4651,15 +4713,17 @@ impl OLEDProtectShell {
                     format_mm_ss(gp.target_secs)
                 ),
             )
-        } else if gp.in_buffer {
+        } else if is_protected {
             (
                 p.live_accent,
-                "Buffer".to_string(),
-                format!(
-                    "{} / {}",
-                    format_mm_ss(gp.elapsed_secs),
-                    format_mm_ss(gp.target_secs)
-                ),
+                "Protected".to_string(),
+                "Desktop clear".to_string(),
+            )
+        } else if is_standby {
+            (
+                p.text_secondary,
+                "Standby".to_string(),
+                format!("{}m buffer", gp.buffer_mins),
             )
         } else {
             (
@@ -4807,7 +4871,7 @@ impl OLEDProtectShell {
             .gap(px(14.0))
             .tooltip(build_tooltip(
                 "OLED Guard",
-                "Live idle countdown. Pause for 1 hour or minimize idle windows now.",
+                "Stays quietly asleep during your activity buffer, then runs the guarding countdown automatically.",
                 p,
             ))
             .child(
@@ -4818,7 +4882,7 @@ impl OLEDProtectShell {
                     .child(render_live_dot(
                         dot_col,
                         7.5,
-                        !paused_or_exempt,
+                        is_actively_guarding,
                         pulse_phase,
                     ))
                     .child(
@@ -4849,7 +4913,7 @@ impl OLEDProtectShell {
                                     .w(relative(ratio))
                                     .rounded_full()
                                     .when(is_exempt, |d| d.bg(p.warning))
-                                    .when(!paused_or_exempt, |d| {
+                                    .when(is_actively_guarding || is_protected, |d| {
                                         d.bg(linear_gradient(
                                             90.0,
                                             linear_color_stop(Hsla::from(p.live_bar_start), 0.0),
@@ -5142,15 +5206,33 @@ fn path_like_to_string(p: impl AsRef<Path>) -> String {
     p.as_ref().to_string_lossy().into_owned()
 }
 
+fn parse_exempt_reason_from_status(status_text: &str) -> Vec<String> {
+    if let Some(inner) = status_text
+        .strip_prefix("Exempt (")
+        .and_then(|s| s.strip_suffix(')'))
+        && !inner.trim().is_empty()
+    {
+        return vec![inner.trim().to_string()];
+    }
+    vec!["Active session".to_string()]
+}
+
 fn collect_telemetry_snapshot(
     profile: &RuntimeProfile,
     cfg: &AppConfig,
+    detailed_scan: bool,
     allow_local_audio: bool,
+    prev_installed: bool,
 ) -> TelemetrySnapshot {
     let daemon_state = ipc::read_runtime_state(profile);
+    let poll_u64 = u64::from(cfg.poll_interval_seconds);
     let daemon_connected = daemon_state
         .as_ref()
-        .map(|s| ipc::is_daemon_state_fresh_for(s, u64::from(cfg.poll_interval_seconds)))
+        .map(|s| ipc::is_daemon_alive(profile, s, poll_u64))
+        .unwrap_or(false);
+    let daemon_fresh = daemon_state
+        .as_ref()
+        .map(|s| ipc::is_daemon_state_fresh_for(s, poll_u64))
         .unwrap_or(false);
 
     if !daemon_connected && !platform::is_raw_input_tracker_active() {
@@ -5158,39 +5240,66 @@ fn collect_telemetry_snapshot(
     }
 
     let (report, taskbar_auto_hide) = if daemon_connected && let Some(ref st) = daemon_state {
-        (evaluate_activity_from_daemon(cfg, st), st.taskbar_auto_hide)
-    } else if allow_local_audio {
+        let rep = if detailed_scan {
+            evaluate_activity_from_daemon(cfg, st)
+        } else {
+            ActivityReport {
+                exempt: st.is_exempt_active,
+                reasons: if st.is_exempt_active {
+                    parse_exempt_reason_from_status(&st.status_text)
+                } else {
+                    Vec::new()
+                },
+                audio_degraded: st.audio_degraded,
+                ..ActivityReport::default()
+            }
+        };
+        (rep, st.taskbar_auto_hide)
+    } else if detailed_scan && allow_local_audio {
         (
             evaluate_activity_with_config(cfg),
             platform::get_taskbar_auto_hide(),
         )
-    } else {
+    } else if detailed_scan {
         (
             evaluate_activity_without_audio(cfg),
             platform::get_taskbar_auto_hide(),
         )
+    } else {
+        (ActivityReport::default(), platform::get_taskbar_auto_hide())
     };
 
-    let is_installed = if profile.allow_os_integration() {
+    let is_installed = if detailed_scan && profile.allow_os_integration() {
         installer::is_installed()
     } else {
-        false
+        prev_installed
     };
     let (debug_log_exists, debug_log_bytes) = inspect_debug_log(&profile.debug_log_path);
     let data_dir_exists = profile.data_dir.exists();
-    let running_tasks = platform::enumerate_running_tasks(&report.active_audio_sessions);
+    let running_tasks = if detailed_scan {
+        platform::enumerate_running_tasks(&report.active_audio_sessions)
+    } else {
+        Vec::new()
+    };
 
-    // Sample local idle counters last (after slow Win32/COM probes) so local fallback has zero lag.
-    let (idle_secs, os_idle_secs, filtered_phantom_count) =
-        if daemon_connected && let Some(ref st) = daemon_state {
-            (st.idle_secs, st.os_idle_secs, st.filtered_phantom_count)
-        } else {
-            (
-                platform::get_input_idle_seconds(),
-                platform::get_os_last_input_seconds(),
-                platform::get_filtered_phantom_input_count(),
-            )
-        };
+    // Sample local idle counters last (after Win32/COM probes) so local fallback has zero lag.
+    // When the daemon is quietly asleep in Standby/Idle Protected, read OS GetLastInputInfo
+    // directly so local activity keeps the UI calm without waking the daemon.
+    let (idle_secs, os_idle_secs, filtered_phantom_count) = if daemon_connected
+        && daemon_fresh
+        && let Some(ref st) = daemon_state
+    {
+        (st.idle_secs, st.os_idle_secs, st.filtered_phantom_count)
+    } else if daemon_connected && let Some(ref st) = daemon_state {
+        let os_idle = platform::get_os_last_input_seconds();
+        (os_idle, os_idle, st.filtered_phantom_count)
+    } else {
+        (
+            platform::get_input_idle_seconds(),
+            platform::get_os_last_input_seconds(),
+            platform::get_filtered_phantom_input_count(),
+        )
+    };
 
     TelemetrySnapshot {
         idle_secs,

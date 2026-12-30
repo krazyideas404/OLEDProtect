@@ -22,6 +22,7 @@ pub const WM_OP_STARTUP_STATE: u32 = 0x8006; // WM_APP + 6 (async Task Scheduler
 pub const WM_OP_STATE_CHANGED: u32 = 0x8007; // WM_APP + 7 (engine -> tray UI sync)
 pub const WM_OP_TASKBAR_STATE: u32 = 0x8008; // WM_APP + 8 (async taskbar worker result)
 pub const WM_OP_FOCUS_SETTINGS: u32 = 0x8009; // WM_APP + 9 (non-blocking focus signal)
+pub const WM_OP_SYNC_STATE: u32 = 0x800A; // WM_APP + 10 (on-demand SHM refresh for Settings)
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeState {
@@ -106,6 +107,21 @@ pub fn is_daemon_state_fresh_for(state: &RuntimeState, poll_interval_secs: u64) 
     now_unix_ms().saturating_sub(state.updated_unix_ms) <= window_ms
 }
 
+/// Returns `true` if the background tray daemon is currently alive. Uses the hidden tray host
+/// window class so the daemon can sleep quietly through 10-minute activity buffers and 15-minute
+/// idle intervals without falsely appearing offline.
+pub fn is_daemon_alive(
+    profile: &RuntimeProfile,
+    state: &RuntimeState,
+    poll_interval_secs: u64,
+) -> bool {
+    if state.daemon_pid == 0 {
+        return false;
+    }
+    crate::platform::is_named_window_present(profile.tray_wnd_class())
+        || is_daemon_state_fresh_for(state, poll_interval_secs)
+}
+
 fn copy_utf8_truncated<const N: usize>(src: &str, dst: &mut [u8; N]) -> u32 {
     let mut end = src.len().min(N);
     while end > 0 && !src.is_char_boundary(end) {
@@ -164,8 +180,7 @@ fn decode_words(words: [u64; PAYLOAD_WORDS]) -> RuntimeState {
         audio_degraded: p.audio_degraded != 0,
         is_exempt_active: p.is_exempt_active != 0,
         taskbar_auto_hide: p.taskbar_auto_hide != 0,
-        paused_until_unix_secs: (p.paused_until_unix_secs != 0)
-            .then_some(p.paused_until_unix_secs),
+        paused_until_unix_secs: (p.paused_until_unix_secs != 0).then_some(p.paused_until_unix_secs),
         idle_secs: if p.idle_secs.is_finite() {
             p.idle_secs
         } else {

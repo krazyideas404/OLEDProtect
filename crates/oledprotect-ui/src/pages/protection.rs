@@ -29,8 +29,16 @@ pub fn render_protection_page(
     let gp = shell.guard_progress();
     let is_paused = shell.local_paused;
     let is_exempt = !is_paused && shell.telemetry.report.exempt;
-    let paused_or_exempt = is_paused || is_exempt;
-    let progress_ratio = if is_paused { 0.0 } else { gp.ratio };
+    let is_protected = !is_paused && !is_exempt && shell.is_idle_protected();
+    let is_standby = !is_paused && !is_exempt && !is_protected && gp.in_buffer;
+    let is_actively_guarding = !is_paused && !is_exempt && !is_protected && !is_standby;
+    let progress_ratio = if is_paused || is_standby {
+        0.0
+    } else if is_protected {
+        1.0
+    } else {
+        gp.ratio
+    };
 
     let (state_label, dot_col, readout) = if is_paused {
         (
@@ -55,15 +63,17 @@ pub fn render_protection_page(
                 format_mm_ss(gp.target_secs)
             ),
         )
-    } else if gp.in_buffer {
+    } else if is_protected {
         (
-            "Buffer".to_string(),
+            "Protected".to_string(),
             p.live_accent,
-            format!(
-                "{} / {}",
-                format_mm_ss(gp.elapsed_secs),
-                format_mm_ss(gp.target_secs)
-            ),
+            "Desktop clear".to_string(),
+        )
+    } else if is_standby {
+        (
+            "Standby".to_string(),
+            p.text_secondary,
+            format!("{}m buffer", gp.buffer_mins),
         )
     } else {
         (
@@ -79,7 +89,7 @@ pub fn render_protection_page(
     let pulse_phase = shell.live_pulse_phase();
 
     let hero_tip_title = "OLED Protection";
-    let hero_tip_body = "Waits quietly through your activity buffer after input, then runs the guarding countdown and checks exemptions once at the threshold (zero background audio polling).";
+    let hero_tip_body = "Stays completely asleep during your activity buffer after mouse or keyboard input (zero audio or background polling). Starts the guarding countdown automatically once the buffer finishes.";
     let pause_title = if is_paused {
         "Resume protection"
     } else {
@@ -120,7 +130,7 @@ pub fn render_protection_page(
                         .child(render_live_dot(
                             dot_col,
                             8.0,
-                            !paused_or_exempt,
+                            is_actively_guarding,
                             pulse_phase,
                         ))
                         .child(
@@ -223,7 +233,7 @@ pub fn render_protection_page(
                         .w(relative(progress_ratio))
                         .rounded_full()
                         .when(is_exempt, |d| d.bg(p.warning))
-                        .when(!paused_or_exempt, |d| {
+                        .when(is_actively_guarding || is_protected, |d| {
                             d.bg(linear_gradient(
                                 90.0,
                                 linear_color_stop(Hsla::from(p.live_bar_start), 0.0),

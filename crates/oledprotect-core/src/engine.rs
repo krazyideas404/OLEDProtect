@@ -91,6 +91,79 @@ pub(crate) fn classify_quiet_guard_phase(
     }
 }
 
+/// Returns `true` if genuine mouse/keyboard input occurred at any point while the daemon was
+/// sleeping in idle-protected state (even if the user returned briefly and walked away again
+/// before the 15-minute wakeup).
+pub(crate) fn did_user_return_while_protected(
+    now: Instant,
+    input_idle_secs: f64,
+    reset_threshold_secs: f64,
+    protected_since: Option<Instant>,
+) -> bool {
+    if input_idle_secs < reset_threshold_secs {
+        return true;
+    }
+    if let Some(since) = protected_since {
+        let elapsed_since_protected = now.saturating_duration_since(since).as_secs_f64();
+        return input_idle_secs + 2.0 < elapsed_since_protected;
+    }
+    false
+}
+
+/// Computes how long the daemon worker thread should sleep before its next tick so the daemon
+/// genuinely sleeps through Activity Buffer, Exemption Quiet, and Idle Protected intervals
+/// instead of waking every `poll_interval_seconds`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_quiet_sleep_duration(
+    now: Instant,
+    is_manual_paused: bool,
+    paused_until: Option<Instant>,
+    phase: QuietGuardPhase,
+    effective_idle_secs: f64,
+    buffer_secs: u32,
+    poll_interval_secs: u32,
+    idle_taskbar_check_secs: u32,
+    last_idle_taskbar_check: Option<Instant>,
+    exemption_quiet_until: Option<Instant>,
+) -> Duration {
+    let poll = Duration::from_secs(u64::from(poll_interval_secs.max(1)));
+
+    if is_manual_paused {
+        return paused_until
+            .map(|until| {
+                until
+                    .saturating_duration_since(now)
+                    .clamp(Duration::from_secs(1), Duration::from_secs(60))
+            })
+            .unwrap_or(Duration::from_secs(60));
+    }
+
+    match phase {
+        QuietGuardPhase::ActiveBuffer => {
+            let remaining = (f64::from(buffer_secs) - effective_idle_secs)
+                .ceil()
+                .max(1.0) as u64;
+            Duration::from_secs(remaining)
+        }
+        QuietGuardPhase::ExemptionQuiet => exemption_quiet_until
+            .map(|until| {
+                until
+                    .saturating_duration_since(now)
+                    .max(Duration::from_secs(1))
+            })
+            .unwrap_or(poll),
+        QuietGuardPhase::IdleProtectedSilent | QuietGuardPhase::IdleProtectedTaskbarCheck => {
+            let interval = f64::from(idle_taskbar_check_secs.max(60));
+            let elapsed = last_idle_taskbar_check
+                .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                .unwrap_or(0.0);
+            let remaining = (interval - elapsed).ceil().max(1.0) as u64;
+            Duration::from_secs(remaining)
+        }
+        QuietGuardPhase::Countdown { .. } | QuietGuardPhase::EvaluateThreshold => poll,
+    }
+}
+
 pub struct MonitorEngine {
     profile: RuntimeProfile,
     config_last_write: Option<SystemTime>,
@@ -104,8 +177,11 @@ pub struct MonitorEngine {
     pub paused_until: Option<Instant>,
     pub last_sweep_unix_secs: Option<u64>,
     pub last_sweep_count: usize,
+    protected_since: Option<Instant>,
     last_idle_taskbar_check: Option<Instant>,
     exemption_quiet_until: Option<Instant>,
+    last_phase: QuietGuardPhase,
+    last_effective_idle: f64,
     consecutive_audio_only_ticks: u32,
     action_epoch: u64,
     status_text: String,
@@ -129,8 +205,11 @@ impl MonitorEngine {
             paused_until: None,
             last_sweep_unix_secs: None,
             last_sweep_count: 0,
+            protected_since: None,
             last_idle_taskbar_check: None,
             exemption_quiet_until: None,
+            last_phase: QuietGuardPhase::ActiveBuffer,
+            last_effective_idle: 0.0,
             consecutive_audio_only_ticks: 0,
             action_epoch: 0,
             status_text: "Starting".to_string(),
@@ -153,6 +232,23 @@ impl MonitorEngine {
 
     pub fn action_epoch(&self) -> u64 {
         self.action_epoch
+    }
+
+    /// Dynamic sleep duration for `engine_worker_loop`: sleeps straight through quiet Activity
+    /// Buffer, Exemption Quiet, and Idle Protected windows instead of waking every 5 seconds.
+    pub fn next_sleep_duration(&self) -> Duration {
+        compute_quiet_sleep_duration(
+            Instant::now(),
+            self.is_manual_paused,
+            self.paused_until,
+            self.last_phase,
+            self.last_effective_idle,
+            self.config.activity_buffer_seconds,
+            self.config.poll_interval_seconds,
+            self.config.idle_taskbar_check_seconds,
+            self.last_idle_taskbar_check,
+            self.exemption_quiet_until,
+        )
     }
 
     pub fn log(&self, message: &str) {
@@ -229,10 +325,11 @@ impl MonitorEngine {
         self.exemption_quiet_until = None;
         self.last_exempt_active = false;
         if !self.has_minimized_current_idle {
+            self.protected_since = None;
             self.last_idle_taskbar_check = None;
         }
         self.action_epoch = self.action_epoch.saturating_add(1);
-        self.status_text = "Active".to_string();
+        self.status_text = "Standby (quiet buffer)".to_string();
         self.log("INFO User resumed protection.");
     }
 
@@ -298,6 +395,7 @@ impl MonitorEngine {
         self.consecutive_audio_only_ticks = 0;
         if self.has_minimized_current_idle {
             self.has_minimized_current_idle = false;
+            self.protected_since = None;
             self.last_idle_taskbar_check = None;
             self.log("INFO User activity detected; reset idle state.");
         }
@@ -340,9 +438,15 @@ impl MonitorEngine {
         let input_idle = platform::get_input_idle_seconds();
         let reset_threshold = f64::from(self.config.poll_interval_seconds.max(3));
 
-        // Genuine mouse/keyboard activity immediately clears protected/exemption state so we
-        // stay completely quiet throughout the activity buffer.
-        if input_idle < reset_threshold {
+        // Detect genuine mouse/keyboard activity either right now OR at any point since we
+        // entered idle-protected sleep (so returning briefly during a 15-min sleep always resets
+        // idle state cleanly before any periodic taskbar sweep runs).
+        let user_returned = if self.has_minimized_current_idle {
+            did_user_return_while_protected(now, input_idle, reset_threshold, self.protected_since)
+        } else {
+            input_idle < reset_threshold
+        };
+        if user_returned {
             self.reset_active_usage_state();
         }
 
@@ -370,6 +474,7 @@ impl MonitorEngine {
             .map(|t| now.saturating_duration_since(t).as_secs_f64())
             .unwrap_or(f64::MAX);
         let effective_idle = input_idle.min(media_idle);
+        self.last_effective_idle = effective_idle;
 
         let phase = classify_quiet_guard_phase(
             now,
@@ -381,13 +486,13 @@ impl MonitorEngine {
             self.last_idle_taskbar_check,
             self.exemption_quiet_until,
         );
+        self.last_phase = phase;
 
         match phase {
             QuietGuardPhase::ActiveBuffer => {
-                let status = format!(
-                    "Buffer (idle {effective_idle:.0}s / {}s)",
-                    self.config.activity_buffer_seconds
-                );
+                // Static calm status — daemon sleeps for the full remaining buffer duration with
+                // zero 5-second wakeups or tray tooltip churn.
+                let status = "Standby (quiet buffer)".to_string();
                 self.status_text = status.clone();
                 status
             }
@@ -407,7 +512,7 @@ impl MonitorEngine {
                 // completely untouched until the countdown finishes.
                 self.last_exempt_active = false;
                 let status = format!(
-                    "Active (idle {elapsed_secs}s / {}s)",
+                    "Guarding ({elapsed_secs}s / {}s)",
                     self.config.idle_timeout_seconds
                 );
                 self.status_text = status.clone();
@@ -440,6 +545,7 @@ impl MonitorEngine {
                         )
                         .max(60);
                         self.exemption_quiet_until = Some(now + Duration::from_secs(rebuffer_secs));
+                        self.last_phase = QuietGuardPhase::ExemptionQuiet;
                     }
                     let status = format!("Exempt ({summary})");
                     self.status_text = status.clone();
@@ -452,8 +558,10 @@ impl MonitorEngine {
 
                 let minimized = self.run_minimize_sweep();
                 self.last_minimize_time = Some(now);
+                self.protected_since = Some(now);
                 self.last_idle_taskbar_check = Some(now);
                 self.has_minimized_current_idle = true;
+                self.last_phase = QuietGuardPhase::IdleProtectedSilent;
 
                 if minimized > 0 {
                     self.log(&format!(
@@ -473,6 +581,7 @@ impl MonitorEngine {
             }
             QuietGuardPhase::IdleProtectedTaskbarCheck => {
                 self.last_idle_taskbar_check = Some(now);
+                self.last_phase = QuietGuardPhase::IdleProtectedSilent;
                 self.run_periodic_idle_cleanup(now);
                 if !self.status_text.starts_with("Protected") {
                     self.status_text = "Protected (apps minimized)".to_string();
@@ -1180,5 +1289,109 @@ mod tests {
             ),
             QuietGuardPhase::IdleProtectedTaskbarCheck
         );
+    }
+
+    #[test]
+    fn compute_quiet_sleep_duration_truly_sleeps_through_buffer_exemption_and_idle_windows() {
+        let t0 = Instant::now();
+
+        // Active buffer (10m = 600s, idle = 2s): sleeps 598s instead of waking every 5s.
+        assert_eq!(
+            compute_quiet_sleep_duration(
+                t0,
+                false,
+                None,
+                QuietGuardPhase::ActiveBuffer,
+                2.0,
+                600,
+                5,
+                900,
+                None,
+                None,
+            ),
+            Duration::from_secs(598)
+        );
+
+        // Countdown phase: uses configured 5s poll interval.
+        assert_eq!(
+            compute_quiet_sleep_duration(
+                t0,
+                false,
+                None,
+                QuietGuardPhase::Countdown { elapsed_secs: 45 },
+                645.0,
+                600,
+                5,
+                900,
+                None,
+                None,
+            ),
+            Duration::from_secs(5)
+        );
+
+        // Exemption quiet re-buffer: sleeps until quiet window expires (600s).
+        assert_eq!(
+            compute_quiet_sleep_duration(
+                t0,
+                false,
+                None,
+                QuietGuardPhase::ExemptionQuiet,
+                900.0,
+                600,
+                5,
+                900,
+                None,
+                Some(t0 + Duration::from_secs(600)),
+            ),
+            Duration::from_secs(600)
+        );
+
+        // Idle protected: sleeps full 15m (900s) until next periodic taskbar badge check.
+        assert_eq!(
+            compute_quiet_sleep_duration(
+                t0,
+                false,
+                None,
+                QuietGuardPhase::IdleProtectedSilent,
+                900.0,
+                600,
+                5,
+                900,
+                Some(t0),
+                None,
+            ),
+            Duration::from_secs(900)
+        );
+    }
+
+    #[test]
+    fn did_user_return_while_protected_detects_return_during_long_sleep() {
+        let protected_at = Instant::now();
+        let wake_15m_later = protected_at + Duration::from_secs(900);
+
+        // Nobody touched PC for the full 15m sleep (input_idle = 1800s > 900s): still protected.
+        assert!(!did_user_return_while_protected(
+            wake_15m_later,
+            1800.0,
+            5.0,
+            Some(protected_at)
+        ));
+
+        // User came back at +3m, used PC for 2m, walked away at +5m -> at +15m input_idle = 600s (< 900s):
+        // must detect the return and reset idle-protected state!
+        assert!(did_user_return_while_protected(
+            wake_15m_later,
+            600.0,
+            5.0,
+            Some(protected_at)
+        ));
+
+        // User is actively using PC right now (input_idle = 1s): detects immediately.
+        assert!(did_user_return_while_protected(
+            wake_15m_later,
+            1.0,
+            5.0,
+            Some(protected_at)
+        ));
     }
 }
