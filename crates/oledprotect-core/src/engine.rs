@@ -52,6 +52,7 @@ impl Default for TaskbarWatchdog {
 
 impl TaskbarWatchdog {
     const SOFT_COOLDOWN_SECS: f64 = 10.0;
+    const IDLE_FLASH_SOFT_COOLDOWN_SECS: f64 = 2.0;
     const ACTIVE_SOFT_DELAY_SECS: f64 = 4.0;
     const IDLE_HARD_DELAY_SECS: f64 = 10.0;
     const ACTIVE_HARD_DELAY_SECS: f64 = 20.0;
@@ -84,6 +85,7 @@ impl TaskbarWatchdog {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate(
         &mut self,
         now: Instant,
@@ -92,6 +94,7 @@ impl TaskbarWatchdog {
         input_idle_secs: f64,
         is_idle_protected: bool,
         is_d3d_fullscreen: bool,
+        has_new_flash: bool,
     ) -> TaskbarWatchdogAction {
         if !auto_hide_enabled || !probe.any_popped_up {
             self.reset();
@@ -152,16 +155,21 @@ impl TaskbarWatchdog {
             }
         }
 
-        // Stage 1: Zero-flicker flash clear + XAML/Explorer dismiss messages + ABM_GETSTATE check.
+        // Stage 1: Zero-flicker flash clear + ITaskbarList reset + XAML/Explorer dismiss messages.
         let soft_delay = if is_idle_protected {
             0.0
         } else {
             Self::ACTIVE_SOFT_DELAY_SECS
         };
+        let soft_cooldown = if is_idle_protected && has_new_flash {
+            Self::IDLE_FLASH_SOFT_COOLDOWN_SECS
+        } else {
+            Self::SOFT_COOLDOWN_SECS
+        };
         if stuck_for >= soft_delay {
             let soft_ready = self
                 .last_soft_attempt
-                .map(|t| now.saturating_duration_since(t).as_secs_f64() >= Self::SOFT_COOLDOWN_SECS)
+                .map(|t| now.saturating_duration_since(t).as_secs_f64() >= soft_cooldown)
                 .unwrap_or(true);
             if soft_ready {
                 self.last_soft_attempt = Some(now);
@@ -484,6 +492,22 @@ impl MonitorEngine {
         status
     }
 
+    /// Proactively clears a flashing orange taskbar button (e.g. Steam/Discord message) that
+    /// popped up the auto-hidden taskbar while OLEDProtect is already in Guarding (idle-protected)
+    /// state, without waiting for the next poll tick or window re-minimize cooldown.
+    pub fn handle_shell_flash_check(&mut self) {
+        if self.is_manual_paused || !self.has_minimized_current_idle || self.last_exempt_active {
+            return;
+        }
+        let input_idle = platform::get_input_idle_seconds();
+        if input_idle < f64::from(self.config.poll_interval_seconds.max(3)) {
+            return;
+        }
+        let is_d3d_fullscreen =
+            self.config.check_d3d_fullscreen && platform::get_user_notification_state() == 3;
+        self.enforce_taskbar_autohide(Instant::now(), input_idle, true, is_d3d_fullscreen);
+    }
+
     fn enforce_taskbar_autohide(
         &mut self,
         now: Instant,
@@ -497,6 +521,7 @@ impl MonitorEngine {
             return;
         }
         let probe = platform::probe_taskbar();
+        let has_new_flash = platform::has_tracked_flashing_hwnds();
         match self.taskbar_watchdog.evaluate(
             now,
             auto_hide_enabled,
@@ -504,12 +529,13 @@ impl MonitorEngine {
             input_idle_secs,
             is_idle_protected,
             is_d3d_fullscreen,
+            has_new_flash,
         ) {
             TaskbarWatchdogAction::None => {}
             TaskbarWatchdogAction::SoftDismiss { focus_desktop } => {
                 platform::dismiss_popped_up_taskbar(focus_desktop);
                 self.log(if is_idle_protected {
-                    "INFO Taskbar popped up while idle; cleared flashes and dismissed taskbar."
+                    "INFO Taskbar popped up while idle; cleared orange attention badges and dismissed taskbar."
                 } else {
                     "INFO Taskbar stayed popped up without hover; cleared flashes and dismissed taskbar."
                 });
@@ -517,7 +543,7 @@ impl MonitorEngine {
             TaskbarWatchdogAction::HardRehideCycle { focus_desktop } => {
                 platform::force_rehide_stuck_taskbar(focus_desktop);
                 self.log(
-                    "INFO Taskbar remained stuck popped up after soft dismiss; cycled Explorer auto-hide state.",
+                    "INFO Taskbar remained stuck popped up after soft dismiss; reset taskbar tabs and cycled Explorer auto-hide state.",
                 );
             }
         }
@@ -1035,12 +1061,20 @@ mod tests {
 
         // First sighting while active waits for Windows' own hide animation (4s grace).
         assert_eq!(
-            wd.evaluate(t0, true, stuck, 10.0, false, false),
+            wd.evaluate(t0, true, stuck, 10.0, false, false, false),
             TaskbarWatchdogAction::None
         );
         // After 5s continuously stuck with cursor away -> Stage 1 SoftDismiss (no focus steal).
         assert_eq!(
-            wd.evaluate(t0 + Duration::from_secs(5), true, stuck, 15.0, false, false),
+            wd.evaluate(
+                t0 + Duration::from_secs(5),
+                true,
+                stuck,
+                15.0,
+                false,
+                false,
+                false
+            ),
             TaskbarWatchdogAction::SoftDismiss {
                 focus_desktop: false
             }
@@ -1053,6 +1087,7 @@ mod tests {
                 stuck,
                 20.0,
                 false,
+                false,
                 false
             ),
             TaskbarWatchdogAction::None
@@ -1064,6 +1099,7 @@ mod tests {
                 true,
                 stuck,
                 31.0,
+                false,
                 false,
                 false
             ),
@@ -1079,6 +1115,7 @@ mod tests {
                 stuck,
                 45.0,
                 false,
+                false,
                 false
             ),
             TaskbarWatchdogAction::SoftDismiss {
@@ -1092,6 +1129,7 @@ mod tests {
                 true,
                 hidden,
                 50.0,
+                false,
                 false,
                 false
             ),
@@ -1116,12 +1154,28 @@ mod tests {
 
         // Idle-protected triggers Stage 1 immediately with desktop focus.
         assert_eq!(
-            wd.evaluate(t0, true, stuck, 300.0, true, false),
+            wd.evaluate(t0, true, stuck, 300.0, true, false, false),
             TaskbarWatchdogAction::SoftDismiss {
                 focus_desktop: true
             }
         );
-        // If Explorer stayed stuck 11s later -> Stage 2 HardRehideCycle.
+        // New HSHELL_FLASH arriving 3s later while idle-protected fast-tracks SoftDismiss
+        // instead of waiting for the full 10s cooldown.
+        assert_eq!(
+            wd.evaluate(
+                t0 + Duration::from_secs(3),
+                true,
+                stuck,
+                303.0,
+                true,
+                false,
+                true
+            ),
+            TaskbarWatchdogAction::SoftDismiss {
+                focus_desktop: true
+            }
+        );
+        // If Explorer stayed stuck 11s after first detection -> Stage 2 HardRehideCycle.
         assert_eq!(
             wd.evaluate(
                 t0 + Duration::from_secs(11),
@@ -1129,6 +1183,7 @@ mod tests {
                 stuck,
                 311.0,
                 true,
+                false,
                 false
             ),
             TaskbarWatchdogAction::HardRehideCycle {
@@ -1149,7 +1204,7 @@ mod tests {
             taskbar_foreground: false,
         };
         assert_eq!(
-            wd.evaluate(t0, true, hovered, 300.0, true, false),
+            wd.evaluate(t0, true, hovered, 300.0, true, false, true),
             TaskbarWatchdogAction::None
         );
 
@@ -1160,7 +1215,7 @@ mod tests {
             taskbar_foreground: false,
         };
         assert_eq!(
-            wd.evaluate(t0, true, start_open, 10.0, false, false),
+            wd.evaluate(t0, true, start_open, 10.0, false, false, false),
             TaskbarWatchdogAction::None
         );
 
@@ -1171,7 +1226,7 @@ mod tests {
             taskbar_foreground: true,
         };
         assert_eq!(
-            wd.evaluate(t0, true, clicked_tb, 3.0, false, false),
+            wd.evaluate(t0, true, clicked_tb, 3.0, false, false, false),
             TaskbarWatchdogAction::None
         );
 
@@ -1183,17 +1238,33 @@ mod tests {
             taskbar_foreground: false,
         };
         assert_eq!(
-            wd.evaluate(t0, true, stuck, 10.0, false, true),
+            wd.evaluate(t0, true, stuck, 10.0, false, true, false),
             TaskbarWatchdogAction::None
         );
         assert_eq!(
-            wd.evaluate(t0 + Duration::from_secs(5), true, stuck, 15.0, false, true),
+            wd.evaluate(
+                t0 + Duration::from_secs(5),
+                true,
+                stuck,
+                15.0,
+                false,
+                true,
+                false
+            ),
             TaskbarWatchdogAction::SoftDismiss {
                 focus_desktop: false
             }
         );
         assert_eq!(
-            wd.evaluate(t0 + Duration::from_secs(25), true, stuck, 35.0, false, true),
+            wd.evaluate(
+                t0 + Duration::from_secs(25),
+                true,
+                stuck,
+                35.0,
+                false,
+                true,
+                false
+            ),
             TaskbarWatchdogAction::SoftDismiss {
                 focus_desktop: false
             }

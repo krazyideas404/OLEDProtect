@@ -103,6 +103,55 @@ pub struct TaskbarProbe {
     pub taskbar_foreground: bool,
 }
 
+const MAX_TRACKED_FLASHING_HWNDS: usize = 64;
+static FLASHING_HWNDS: std::sync::OnceLock<std::sync::Mutex<HashSet<isize>>> =
+    std::sync::OnceLock::new();
+
+fn flashing_hwnd_set() -> &'static std::sync::Mutex<HashSet<isize>> {
+    FLASHING_HWNDS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+/// Records an HWND reported via `HSHELL_FLASH` as requesting orange taskbar attention.
+pub fn record_flashing_hwnd(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let mut set = flashing_hwnd_set()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if set.len() >= MAX_TRACKED_FLASHING_HWNDS && !set.contains(&raw_hwnd) {
+        set.clear();
+    }
+    set.insert(raw_hwnd);
+}
+
+/// Removes an HWND once it becomes active or is destroyed.
+pub fn clear_flashing_hwnd(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let mut set = flashing_hwnd_set()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set.remove(&raw_hwnd);
+}
+
+/// Returns `true` when at least one window has been observed flashing via `HSHELL_FLASH`.
+pub fn has_tracked_flashing_hwnds() -> bool {
+    let set = flashing_hwnd_set()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    !set.is_empty()
+}
+
+/// Drains and returns all currently tracked flashing HWNDs.
+pub fn drain_tracked_flashing_hwnds() -> Vec<isize> {
+    let mut set = flashing_hwnd_set()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set.drain().collect()
+}
+
 /// Stateful filter that separates genuine human mouse/keyboard activity from
 /// phantom 0-pixel synthetic moves, 1-3 px optical mouse jitter, vendor HID spam,
 /// and software-injected keep-awake keystrokes.
@@ -242,8 +291,8 @@ mod win_impl {
     use windows::Win32::UI::Shell::{
         ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, FOS_FILEMUSTEXIST,
         FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-        IFileOpenDialog, IShellItem, SHAppBarMessage, SHCreateItemFromParsingName,
-        SHQueryUserNotificationState, SIGDN_FILESYSPATH,
+        IFileOpenDialog, IShellItem, ITaskbarList, SHAppBarMessage, SHCreateItemFromParsingName,
+        SHQueryUserNotificationState, SIGDN_FILESYSPATH, TaskbarList,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
@@ -1271,11 +1320,17 @@ mod win_impl {
     // Taskbar Auto-Hide: Fast StuckRects3 Read + Single-Flight Guarded Worker
     // =========================================================================
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone)]
     enum TaskbarOp {
         Set(bool),
         EnsureHidden,
-        CycleAutoHide,
+        ClearFlashesAndDismiss {
+            flashing_hwnds: Vec<isize>,
+        },
+        CycleAutoHide {
+            flashing_hwnds: Vec<isize>,
+            clear_all_tabs: bool,
+        },
     }
 
     struct TaskbarWorkerState {
@@ -1291,6 +1346,7 @@ mod win_impl {
     static TASKBAR_WORKER: OnceLock<Arc<TaskbarWorker>> = OnceLock::new();
 
     fn enumerate_taskbar_hwnds() -> Vec<HWND> {
+        // SAFETY: Invoked synchronously by EnumWindows with a valid stack pointer to Vec<HWND>.
         unsafe extern "system" fn collect_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             // SAFETY: `lparam` points to a valid `Vec<HWND>` owned by `enumerate_taskbar_hwnds`
             // for the synchronous duration of `EnumWindows`.
@@ -1337,6 +1393,145 @@ mod win_impl {
                 Some(&mut probe_result),
             );
             res.0 != 0
+        }
+    }
+
+    fn is_eligible_taskbar_tab_window(hwnd: HWND) -> bool {
+        // SAFETY: Queries read-only window validity, visibility, class, style, and owner state.
+        unsafe {
+            if hwnd.0.is_null()
+                || !IsWindow(Some(hwnd)).as_bool()
+                || IsHungAppWindow(hwnd).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+            {
+                return false;
+            }
+            let cls = get_window_class(hwnd);
+            if is_shell_class(&cls) {
+                return false;
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_APPWINDOW.0) != 0 {
+                return true;
+            }
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return false;
+            }
+            !matches!(GetWindow(hwnd, GW_OWNER), Ok(owner) if !owner.0.is_null())
+        }
+    }
+
+    fn collect_eligible_taskbar_tab_hwnds() -> Vec<HWND> {
+        // SAFETY: Invoked synchronously by EnumWindows with a valid stack pointer to Vec<HWND>.
+        unsafe extern "system" fn collect_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if is_eligible_taskbar_tab_window(hwnd) {
+                // SAFETY: `lparam` points to `Vec<HWND>` pinned on caller's stack for EnumWindows.
+                unsafe {
+                    let list = &mut *(lparam.0 as *mut Vec<HWND>);
+                    list.push(hwnd);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut list: Vec<HWND> = Vec::with_capacity(16);
+        // SAFETY: `list` remains pinned on the stack for the entire synchronous EnumWindows call.
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_cb),
+                LPARAM((&mut list as *mut Vec<HWND>) as isize),
+            );
+        }
+        list
+    }
+
+    /// Clears persistent Windows 11 orange taskbar attention highlights without restoring or
+    /// focusing any app window. `FlashWindowEx(FLASHW_STOP)` alone stops blinking while leaving
+    /// the solid orange highlight active in Explorer's Taskband (which locks the auto-hide taskbar
+    /// open). Re-registering the affected tab via COM `ITaskbarList::DeleteTab` -> `AddTab`
+    /// atomically resets Explorer's attention counter while keeping pinned/open icons intact.
+    fn reset_taskbar_tabs_via_com(raw_targets: &[isize], clear_all_if_empty: bool) {
+        let class = to_wide("Shell_TrayWnd");
+        // SAFETY: Verifies Shell_TrayWnd responds within 50ms before invoking Shell COM RPCs.
+        let tray_ok = unsafe {
+            FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null())
+                .ok()
+                .is_some_and(is_shell_tray_responsive)
+        };
+        if !tray_ok {
+            return;
+        }
+
+        let mut seen: HashSet<isize> = HashSet::new();
+        let mut work: Vec<(HWND, bool)> = Vec::new();
+
+        for &raw in raw_targets {
+            if raw == 0 {
+                continue;
+            }
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            // SAFETY: Validates HWND and optionally includes its taskbar-owning GW_OWNER window.
+            unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+                    continue;
+                }
+                let cls = get_window_class(hwnd);
+                if !is_shell_class(&cls) && seen.insert(raw) {
+                    let readd = is_eligible_taskbar_tab_window(hwnd);
+                    work.push((hwnd, readd));
+                }
+                if let Ok(owner) = GetWindow(hwnd, GW_OWNER)
+                    && !owner.0.is_null()
+                    && IsWindow(Some(owner)).as_bool()
+                    && !IsHungAppWindow(owner).as_bool()
+                {
+                    let owner_raw = owner.0 as isize;
+                    if seen.insert(owner_raw) {
+                        let owner_readd = is_eligible_taskbar_tab_window(owner);
+                        work.push((owner, owner_readd));
+                    }
+                }
+            }
+        }
+
+        if work.is_empty() && clear_all_if_empty {
+            for hwnd in collect_eligible_taskbar_tab_hwnds() {
+                if seen.insert(hwnd.0 as isize) {
+                    work.push((hwnd, true));
+                }
+            }
+        }
+
+        if work.is_empty() {
+            return;
+        }
+
+        // SAFETY: Runs exclusively on `taskbar-worker` (STA COM initialized); Shell_TrayWnd was
+        // verified responsive above. DeleteTab clears Explorer's orange attention flag and AddTab
+        // immediately restores eligible visible/minimized tabs in their clean non-flashing state.
+        unsafe {
+            let Ok(taskbar) =
+                CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+            else {
+                return;
+            };
+            if taskbar.HrInit().is_err() {
+                return;
+            }
+
+            for &(hwnd, _) in &work {
+                stop_window_flash(hwnd);
+                let _ = taskbar.DeleteTab(hwnd);
+            }
+
+            std::thread::sleep(Duration::from_millis(35));
+
+            for &(hwnd, should_readd) in &work {
+                if should_readd && IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool()
+                {
+                    let _ = taskbar.AddTab(hwnd);
+                }
+            }
         }
     }
 
@@ -1410,7 +1605,7 @@ mod win_impl {
         }
     }
 
-    fn cycle_stuck_taskbar_autohide() {
+    fn cycle_stuck_taskbar_autohide(flashing_hwnds: &[isize], clear_all_tabs: bool) {
         if !get_taskbar_auto_hide() {
             return;
         }
@@ -1418,6 +1613,23 @@ mod win_impl {
         if !probe.any_popped_up || probe.cursor_over_taskbar || probe.shell_flyout_foreground {
             return;
         }
+
+        // First clear any persistent orange taskbar attention badge via ITaskbarList so Explorer's
+        // auto-hide state machine is no longer locked open by a flashing app (Steam/Discord/etc.).
+        reset_taskbar_tabs_via_com(flashing_hwnds, clear_all_tabs);
+        post_taskbar_dismiss_messages();
+        std::thread::sleep(Duration::from_millis(160));
+
+        // If clearing the orange badge already let Windows tuck the taskbar away, skip the cycle.
+        let after_reset = probe_taskbar();
+        if !after_reset.any_popped_up
+            || after_reset.cursor_over_taskbar
+            || after_reset.shell_flyout_foreground
+        {
+            ensure_explorer_autohide_synced();
+            return;
+        }
+
         let class = to_wide("Shell_TrayWnd");
         // SAFETY: `class` is NUL-terminated UTF-16; probes responsive Shell_TrayWnd before cycling.
         let tray_hwnd = unsafe {
@@ -1454,6 +1666,8 @@ mod win_impl {
             let _ = std::thread::Builder::new()
                 .name("taskbar-worker".to_string())
                 .spawn(move || {
+                    // SAFETY: Dedicated persistent STA COM thread for ITaskbarList & SHAppBarMessage.
+                    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                     loop {
                         let op = {
                             let mut guard = bg.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1469,7 +1683,19 @@ mod win_impl {
                             match op {
                                 TaskbarOp::Set(enable) => apply_taskbar_appbar_state(enable),
                                 TaskbarOp::EnsureHidden => ensure_explorer_autohide_synced(),
-                                TaskbarOp::CycleAutoHide => cycle_stuck_taskbar_autohide(),
+                                TaskbarOp::ClearFlashesAndDismiss { flashing_hwnds } => {
+                                    if !flashing_hwnds.is_empty() {
+                                        reset_taskbar_tabs_via_com(&flashing_hwnds, false);
+                                    }
+                                    ensure_explorer_autohide_synced();
+                                    post_taskbar_dismiss_messages();
+                                }
+                                TaskbarOp::CycleAutoHide {
+                                    flashing_hwnds,
+                                    clear_all_tabs,
+                                } => {
+                                    cycle_stuck_taskbar_autohide(&flashing_hwnds, clear_all_tabs);
+                                }
                             }
                         }
                     }
@@ -1502,7 +1728,7 @@ mod win_impl {
     }
 
     /// Enqueues a single-flight auto-hide drift check on `taskbar-worker` without overriding
-    /// a pending explicit `Set(bool)` or `CycleAutoHide` request.
+    /// a pending explicit `Set(bool)`, `ClearFlashesAndDismiss`, or `CycleAutoHide` request.
     pub fn ensure_taskbar_autohide_hidden() {
         let worker = taskbar_worker();
         if let Ok(mut guard) = worker.state.lock()
@@ -1513,14 +1739,56 @@ mod win_impl {
         }
     }
 
-    /// Enqueues a verified Stage-2 Explorer auto-hide cycle on `taskbar-worker` without overriding
-    /// a pending explicit `Set(bool)` toggle.
-    fn enqueue_stuck_taskbar_cycle() {
+    /// Enqueues targeted `ITaskbarList` orange-badge reset + taskbar dismissal on `taskbar-worker`
+    /// without overriding an explicit `Set(bool)` toggle or pending Stage-2 `CycleAutoHide`.
+    fn enqueue_clear_flashes_and_dismiss(flashing_hwnds: Vec<isize>) {
+        let worker = taskbar_worker();
+        if let Ok(mut guard) = worker.state.lock() {
+            match &mut guard.pending {
+                Some(TaskbarOp::Set(_)) => {}
+                Some(TaskbarOp::CycleAutoHide {
+                    flashing_hwnds: existing,
+                    ..
+                }) => {
+                    existing.extend(flashing_hwnds);
+                }
+                Some(TaskbarOp::ClearFlashesAndDismiss {
+                    flashing_hwnds: existing,
+                }) => {
+                    existing.extend(flashing_hwnds);
+                }
+                Some(TaskbarOp::EnsureHidden) | None => {
+                    guard.pending = Some(TaskbarOp::ClearFlashesAndDismiss { flashing_hwnds });
+                    worker.cv.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Enqueues a verified Stage-2 Explorer auto-hide cycle (preceded by `ITaskbarList` tab reset)
+    /// on `taskbar-worker` without overriding a pending explicit `Set(bool)` toggle.
+    fn enqueue_stuck_taskbar_cycle(flashing_hwnds: Vec<isize>, clear_all_tabs: bool) {
         let worker = taskbar_worker();
         if let Ok(mut guard) = worker.state.lock()
             && !matches!(guard.pending, Some(TaskbarOp::Set(_)))
         {
-            guard.pending = Some(TaskbarOp::CycleAutoHide);
+            let mut merged = flashing_hwnds;
+            if let Some(
+                TaskbarOp::ClearFlashesAndDismiss {
+                    flashing_hwnds: prev,
+                }
+                | TaskbarOp::CycleAutoHide {
+                    flashing_hwnds: prev,
+                    ..
+                },
+            ) = guard.pending.take()
+            {
+                merged.extend(prev);
+            }
+            guard.pending = Some(TaskbarOp::CycleAutoHide {
+                flashing_hwnds: merged,
+                clear_all_tabs,
+            });
             worker.cv.notify_one();
         }
     }
@@ -2715,13 +2983,8 @@ mod win_impl {
         }
     }
 
-    /// Stage-1 zero-flicker dismissal: clears orange taskbar flash states on all non-hung,
-    /// non-shell top-level windows (including minimized/cloaked/owned app windows), optionally
-    /// focuses the desktop (only when `focus_desktop` is true so active user work is never
-    /// disturbed), posts `WM_MOUSELEAVE` / `WM_CANCELMODE` / `WM_ACTIVATE(WA_INACTIVE)` to
-    /// primary + secondary taskbars and their XAML child windows, and checks Explorer `ABM_GETSTATE`
-    /// drift on `taskbar-worker`.
-    pub fn dismiss_popped_up_taskbar(focus_desktop: bool) {
+    fn stop_all_window_flashes() {
+        // SAFETY: Invoked synchronously by EnumWindows to stop Win32 flash timers cleanly.
         unsafe extern "system" fn stop_flash_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
             // SAFETY: Non-activating FLASHW_STOP on any non-hung, non-shell top-level window.
             unsafe {
@@ -2746,16 +3009,27 @@ mod win_impl {
             BOOL(1)
         }
 
-        // SAFETY: Synchronously enumerates top-level windows to clear pending taskbar flashes.
+        // SAFETY: Synchronously enumerates top-level windows to clear active flash timers.
         unsafe {
             let _ = EnumWindows(Some(stop_flash_cb), LPARAM(0));
         }
+    }
+
+    /// Stage-1 zero-flicker dismissal: stops active Win32 flash timers, drains any `HSHELL_FLASH`
+    /// HWNDs captured by the tray shell hook and clears their persistent solid-orange Windows 11
+    /// taskbar attention badges via COM `ITaskbarList::DeleteTab` -> `AddTab` on `taskbar-worker`,
+    /// optionally focuses the desktop (when idle-protected), posts `WM_MOUSELEAVE` /
+    /// `WM_CANCELMODE` / `WM_ACTIVATE(WA_INACTIVE)` to primary + secondary taskbars and XAML child
+    /// windows, and checks Explorer `ABM_GETSTATE` drift.
+    pub fn dismiss_popped_up_taskbar(focus_desktop: bool) {
+        stop_all_window_flashes();
+        let flashing = super::drain_tracked_flashing_hwnds();
 
         if focus_desktop {
             focus_desktop_if_responsive();
         }
         post_taskbar_dismiss_messages();
-        ensure_taskbar_autohide_hidden();
+        enqueue_clear_flashes_and_dismiss(flashing);
     }
 
     /// Backwards-compatible helper used by idle window sweeps (Stage-1 dismiss + desktop focus).
@@ -2764,11 +3038,18 @@ mod win_impl {
     }
 
     /// Stage-2 verified fallback when Windows 11 Explorer's auto-hide taskbar remains stuck popped
-    /// up even after Stage-1 flash clearing & dismissal messages. Clears flashes and queues a
-    /// guarded `CycleAutoHide` reset on `taskbar-worker`.
+    /// up even after Stage-1 dismissal (e.g. an app was already flashing orange before OLEDProtect
+    /// launched). Stops active flash timers, resets eligible taskbar tabs via COM `ITaskbarList`
+    /// when idle-protected (`focus_desktop`), and only cycles `ABM_SETSTATE` if still stuck.
     pub fn force_rehide_stuck_taskbar(focus_desktop: bool) {
-        dismiss_popped_up_taskbar(focus_desktop);
-        enqueue_stuck_taskbar_cycle();
+        stop_all_window_flashes();
+        let flashing = super::drain_tracked_flashing_hwnds();
+
+        if focus_desktop {
+            focus_desktop_if_responsive();
+        }
+        post_taskbar_dismiss_messages();
+        enqueue_stuck_taskbar_cycle(flashing, focus_desktop);
     }
 
     pub fn open_file_in_notepad(path: &Path) {
@@ -3137,5 +3418,26 @@ mod tests {
         assert!(RawInputFilter::accept_keyboard(0x0D, false, false));
         assert!(RawInputFilter::accept_keyboard(0x10, false, false));
         assert!(RawInputFilter::accept_keyboard(0x41, false, true));
+    }
+
+    #[test]
+    fn flashing_hwnd_tracker_records_clears_and_drains_cleanly() {
+        let _ = super::drain_tracked_flashing_hwnds();
+        assert!(!super::has_tracked_flashing_hwnds());
+
+        // Zero HWND is ignored.
+        super::record_flashing_hwnd(0);
+        assert!(!super::has_tracked_flashing_hwnds());
+
+        super::record_flashing_hwnd(0x1001);
+        super::record_flashing_hwnd(0x2002);
+        super::record_flashing_hwnd(0x1001); // deduplicated
+        assert!(super::has_tracked_flashing_hwnds());
+
+        super::clear_flashing_hwnd(0x1001);
+        let mut drained = super::drain_tracked_flashing_hwnds();
+        drained.sort_unstable();
+        assert_eq!(drained, vec![0x2002]);
+        assert!(!super::has_tracked_flashing_hwnds());
     }
 }
